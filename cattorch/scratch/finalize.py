@@ -1,26 +1,18 @@
-"""
-finalize_sprite.py
-------------------
-Takes a completed sprite dict, adds Scratch metadata, writes sprite.json,
-copies in the costume SVG (renamed to a unique ID to avoid conflicts),
-and zips both into a .sprite3 file.
+"""Finish a compiled sprite and write it as a ``.sprite3``.
 
-Usage
------
-    from cattorch.scratch.finalize_sprite import finalize_sprite
+``finalize_sprite`` takes a completed sprite dict, adds Scratch's metadata
+and the costume (named by a unique asset ID, to avoid conflicts), and writes
+the archive::
+
+    from cattorch.scratch.finalize import finalize_sprite
     finalize_sprite(data, "my_model.sprite3")
 """
 
 import copy
 import hashlib
-import json
 import logging
-import math
 import re
-import shutil
-import tempfile
 import uuid
-import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +22,7 @@ from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import warn
 from cattorch.storage.codecs import BASE92_ALPHABET
 from cattorch.projects.templates.template import TEMPLATE_DIR
+from cattorch.scratch.archive import write_archive
 from cattorch.scratch.dataflow import check_list_dataflow
 from cattorch.scratch.globals import globalize
 from cattorch.scratch.ids import compact_sprite_ids
@@ -74,23 +67,6 @@ def online_json_size_warning(byte_count: int, subject: str) -> str | None:
         )
     return None
 
-
-def _json_safe_numbers(value):
-    """Encode non-finite Scratch numbers without emitting invalid JSON.
-
-    Scratch casts these strings back to their numeric meanings when a numeric
-    reporter consumes them. Python's default ``json`` encoder instead writes
-    bare Infinity/NaN tokens, which the official Scratch parser rejects.
-    """
-    if isinstance(value, float) and not math.isfinite(value):
-        if math.isnan(value):
-            return "NaN"
-        return "Infinity" if value > 0 else "-Infinity"
-    if isinstance(value, dict):
-        return {key: _json_safe_numbers(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_json_safe_numbers(item) for item in value]
-    return value
 
 def _make_asset_id(sprite_name: str) -> str:
     """
@@ -346,29 +322,8 @@ def finalize_sprite(
                 f"which exceeds Scratch's limit of {SCRATCH_LIST_LIMIT:,}"
             )
 
-    # Write into a temp dir then zip
-    with tempfile.TemporaryDirectory() as temporary_directory:
-        temporary_path = Path(temporary_directory)
-
-        # Write sprite.json
-        sprite_json_path = temporary_path / "sprite.json"
-        with open(sprite_json_path, "w") as f:
-            json.dump(
-                _json_safe_numbers(sprite),
-                f,
-                allow_nan=False,
-                separators=(",", ":"),
-            )
-        raw_json_size = sprite_json_path.stat().st_size
-
-        # Copy SVG with the new asset ID filename
-        svg_dest = temporary_path / md5ext
-        shutil.copy(source_svg, svg_dest)
-
-        # Zip both into the output .sprite3
-        with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.write(sprite_json_path, "sprite.json")
-            zf.write(svg_dest, md5ext)
+    text = write_archive(output_path, sprite, {md5ext: source_svg.read_bytes()})
+    raw_json_size = len(text.encode())
 
     warning_messages = []
     json_warning = online_json_size_warning(raw_json_size, "Raw sprite JSON")
