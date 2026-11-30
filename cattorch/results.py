@@ -8,6 +8,7 @@ import math
 
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
+from cattorch.util.validation import is_int
 
 if TYPE_CHECKING:
     from cattorch.storage.quantization import QuantizationReport
@@ -29,8 +30,7 @@ class BoundedDimension:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("bounded dimension name must be non-empty")
         if (
-            isinstance(self.minimum, bool) or not isinstance(self.minimum, int)
-            or isinstance(self.maximum, bool) or not isinstance(self.maximum, int)
+            not is_int(self.minimum) or not is_int(self.maximum)
             or self.minimum < 0 or self.maximum < self.minimum
         ):
             raise ValueError("bounded dimension requires 0 <= minimum <= maximum")

@@ -43,6 +43,7 @@ from cattorch.scratch.dsl import (
     var,
 )
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
+from cattorch.util.validation import is_int
 
 
 # Costume-name lookup in vanilla Scratch is case-sensitive even though its
@@ -185,7 +186,7 @@ def _quantize_arrays(
     """``quantize_values`` as int64 codes and float64 scales."""
     if precision not in {"int8", "int6", "int4"}:
         raise ValueError("precision must be 'int8', 'int6', or 'int4'")
-    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
+    if not is_int(group_size) or group_size < 1:
         raise ValueError("group_size must be a positive integer")
     if scale_precision not in {"float32", "float16"}:
         raise ValueError("scale_precision must be 'float32' or 'float16'")

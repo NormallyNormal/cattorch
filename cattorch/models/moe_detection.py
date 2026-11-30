@@ -19,6 +19,7 @@ import torch
 from torch import nn
 
 from cattorch.errors import CattorchWarning, UnsupportedModelError, warn
+from cattorch.util.validation import is_int
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +66,7 @@ def _top_k_order(module: nn.Module, experts: int) -> list[int]:
     preferred = []
     for name in _TOP_K_NAMES:
         value = getattr(module, name, None)
-        if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= experts:
+        if is_int(value) and 1 <= value <= experts:
             preferred.append(value)
     rest = [value for value in range(1, experts + 1) if value not in preferred]
     return list(dict.fromkeys(preferred)) + rest

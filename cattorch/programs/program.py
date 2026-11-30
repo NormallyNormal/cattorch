@@ -17,6 +17,7 @@ from typing import Literal
 import torch
 
 from cattorch import interface
+from cattorch.util.validation import is_int
 
 
 def _name(value: str, field: str) -> str:
@@ -44,14 +45,14 @@ def dynamic_dimension(value, example: torch.Tensor, where: str) -> dict[int, tup
         dimension, bounds = 0, value
     if (
         not isinstance(bounds, (tuple, list)) or len(bounds) != 2
-        or any(isinstance(item, bool) or not isinstance(item, int) for item in bounds)
+        or any(not is_int(item) for item in bounds)
         or not 1 <= bounds[0] <= bounds[1]
     ):
         raise ValueError(
             f"dynamic bounds for {where} must be (minimum, maximum), or "
             "{dimension: (minimum, maximum)}, with 1 <= minimum <= maximum"
         )
-    if isinstance(dimension, bool) or not isinstance(dimension, int) or not (
+    if not is_int(dimension) or not (
         0 <= dimension < example.ndim
     ):
         raise ValueError(f"{where} has no dimension {dimension!r}")
@@ -329,7 +330,7 @@ class GenerationProgram:
     top_k: int | None = None
 
     def __post_init__(self) -> None:
-        if isinstance(self.max_context, bool) or not isinstance(self.max_context, int):
+        if not is_int(self.max_context):
             raise TypeError(
                 "GenerationProgram.max_context must be an integer; the other "
                 "fields are keyword-only, as in GenerationProgram(64, method=...)"
@@ -345,7 +346,7 @@ class GenerationProgram:
         if not isinstance(self.hidden_prefill, bool):
             raise TypeError("GenerationProgram.hidden_prefill must be a boolean")
         if self.top_k is not None:
-            if isinstance(self.top_k, bool) or not isinstance(self.top_k, int):
+            if not is_int(self.top_k):
                 raise TypeError("GenerationProgram.top_k must be an integer or None")
             if not 1 <= self.top_k <= 64:
                 raise ValueError("GenerationProgram.top_k must be between 1 and 64")
@@ -391,14 +392,14 @@ class RecurrentGenerationProgram:
                 "states, the Hugging Face model's adapter supplies all three"
             )
         if self.max_context is not None:
-            if isinstance(self.max_context, bool) or not isinstance(self.max_context, int):
+            if not is_int(self.max_context):
                 raise TypeError("RecurrentGenerationProgram.max_context must be an integer or None")
             if self.max_context < 1:
                 raise ValueError("RecurrentGenerationProgram.max_context must be positive")
         if not isinstance(self.hidden_prefill, bool):
             raise TypeError("RecurrentGenerationProgram.hidden_prefill must be a boolean")
         if self.top_k is not None:
-            if isinstance(self.top_k, bool) or not isinstance(self.top_k, int):
+            if not is_int(self.top_k):
                 raise TypeError("RecurrentGenerationProgram.top_k must be an integer or None")
             if not 1 <= self.top_k <= 64:
                 raise ValueError("RecurrentGenerationProgram.top_k must be between 1 and 64")

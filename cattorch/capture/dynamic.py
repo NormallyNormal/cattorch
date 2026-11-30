@@ -9,6 +9,7 @@ import torch
 
 from cattorch.errors import UnsupportedModelError
 from cattorch.interface import FORWARD, input_name, output_name
+from cattorch.util.validation import is_int
 
 
 def normalize_dynamic(dynamic, flat_inputs, kwarg_names) -> dict[int, tuple[str, int, int, int]]:
@@ -27,7 +28,7 @@ def normalize_dynamic(dynamic, flat_inputs, kwarg_names) -> dict[int, tuple[str,
             if key not in kwarg_names:
                 raise ValueError(f"dynamic names {key!r}, which isn't a tensor keyword input")
             index = positional + kwarg_names.index(key)
-        elif isinstance(key, int) and not isinstance(key, bool) and 0 <= key < len(flat_inputs):
+        elif is_int(key) and 0 <= key < len(flat_inputs):
             index = key
         else:
             raise ValueError(f"dynamic key {key!r} is not an input position or keyword name")
@@ -38,7 +39,7 @@ def normalize_dynamic(dynamic, flat_inputs, kwarg_names) -> dict[int, tuple[str,
             ((axis, bounds),) = bounds.items()
         else:
             axis = 0
-        if isinstance(axis, bool) or not isinstance(axis, int) or not 0 <= axis < value.ndim:
+        if not is_int(axis) or not 0 <= axis < value.ndim:
             raise ValueError(f"input {key!r} has no dimension {axis!r}")
         if math.prod(value.shape[:axis]) != 1:
             raise ValueError(
@@ -46,7 +47,7 @@ def normalize_dynamic(dynamic, flat_inputs, kwarg_names) -> dict[int, tuple[str,
             )
         if (
             not isinstance(bounds, tuple) or len(bounds) != 2
-            or any(isinstance(item, bool) or not isinstance(item, int) for item in bounds)
+            or any(not is_int(item) for item in bounds)
             or not 1 <= bounds[0] <= bounds[1]
         ):
             raise ValueError(f"dynamic bounds for {key!r} must be (minimum, maximum) with 1 <= minimum <= maximum")

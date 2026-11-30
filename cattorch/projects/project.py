@@ -77,6 +77,7 @@ from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch import interface
 from cattorch.interface import STATUS_VARIABLE, completion, global_name, message, shard_chunks, shard_name
+from cattorch.util.validation import is_int
 
 
 _INDEX = "_cattorch demo index"
@@ -766,7 +767,7 @@ def _check_examples(model: TranspileResult, example_inputs) -> None:
 
 
 def _check_generation_options(model, *, max_new_tokens, temperature, eos_token_id, prompt):
-    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int):
+    if not is_int(max_new_tokens):
         raise TypeError(f"max_new_tokens must be an integer, not {type(max_new_tokens).__name__}")
     if max_new_tokens < 1:
         raise ValueError("max_new_tokens must be positive")
@@ -775,7 +776,7 @@ def _check_generation_options(model, *, max_new_tokens, temperature, eos_token_i
     if not math.isfinite(temperature) or temperature < 0:
         raise ValueError(f"temperature must be a finite number of 0 or more, not {temperature!r}")
     if eos_token_id is not None:
-        if isinstance(eos_token_id, bool) or not isinstance(eos_token_id, int):
+        if not is_int(eos_token_id):
             raise TypeError(
                 f"eos_token_id must be an integer or None, not {type(eos_token_id).__name__}"
             )

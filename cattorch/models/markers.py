@@ -21,6 +21,7 @@ from torch import nn
 from cattorch.models.adapters import AdapterContext, ModuleAdapter
 from cattorch.errors import UnsupportedModelError, warn
 from cattorch.interface import output_name
+from cattorch.util.validation import is_int
 
 if TYPE_CHECKING:
     from cattorch.programs.program import ExportProgram
@@ -101,7 +102,7 @@ def entrypoint(
         ):
             raise TypeError(f"@entrypoint {label} must be a dict keyed by name")
     for buffer, length in (capacity or {}).items():
-        if isinstance(length, bool) or not isinstance(length, int) or length < 1:
+        if not is_int(length) or length < 1:
             raise ValueError(
                 f"@entrypoint capacity for {buffer!r} must be a positive integer, not {length!r}"
             )
@@ -179,7 +180,7 @@ def moe(
         raise TypeError(f"normalize must be True or False, not {normalize!r}")
     if scoring not in {"softmax", "sigmoid", "raw"}:
         raise ValueError("scoring must be 'softmax', 'sigmoid', or 'raw'")
-    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+    if not is_int(top_k) or top_k < 1:
         raise ValueError("top_k must be a positive integer")
     options = {
         "router": router, "experts": experts, "top_k": top_k, "normalize": normalize,

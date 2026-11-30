@@ -41,6 +41,7 @@ from cattorch.scratch.symbols import read_logical_list
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch.interface import input_name
 from cattorch.interface import TOKEN_IDS
+from cattorch.util.validation import is_int
 
 
 # The public names of a benchmark project, which analyze_benchmark and the
@@ -334,7 +335,7 @@ def _export_options(
 
 def _check_counts(repeats: int, warmups: int) -> None:
     for label, value, least in (("repeats", repeats, 1), ("warmups", warmups, 0)):
-        if isinstance(value, bool) or not isinstance(value, int) or value < least:
+        if not is_int(value) or value < least:
             raise ValueError(
                 f"{label} must be {'a positive' if least else 'a non-negative'} integer"
             )

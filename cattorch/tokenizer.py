@@ -70,6 +70,7 @@ from cattorch.scratch.dsl import (
 from cattorch.scratch.finalize import finalize_sprite
 from cattorch.scratch.symbols import rename_lists, rename_procedure, rename_variables
 from cattorch.scratch.ids import uniquify_data_ids
+from cattorch.util.validation import is_int
 
 # The Scratch interface; see ``docs/scratch-interface.md``.
 TEXT_VARIABLE = interface.TEXT
@@ -348,7 +349,7 @@ class _TokenizerBase(ABC):
     def _unknown_id(self) -> int | None:
         """Return the tokenizer's valid unknown ID, when it defines one."""
         value = getattr(self.tokenizer, "unk_token_id", None)
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        if is_int(value) and value >= 0:
             return value
 
         unknown = getattr(self.tokenizer, "unk_token", None)

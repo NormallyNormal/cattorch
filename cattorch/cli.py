@@ -27,6 +27,7 @@ from cattorch import __version__
 from cattorch.errors import CattorchError, warn
 from cattorch.util.paths import output_file
 from cattorch.scratch.archive import dumps
+from cattorch.util.validation import is_int
 
 
 # Exit statuses, documented in docs/projects-and-cli.md.
@@ -465,7 +466,7 @@ def _eos_token_id(args, tokenizer, vocabulary: int) -> tuple[int | None, list[st
             )
         return args.eos_token_id, []
     eos = getattr(tokenizer, "eos_token_id", None)
-    if not isinstance(eos, int) or isinstance(eos, bool):
+    if not is_int(eos):
         return None, []
     if 0 <= eos < vocabulary:
         return eos, []

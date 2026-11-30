@@ -16,6 +16,7 @@ from typing import Mapping, Sequence
 
 import torch
 from torch import nn
+from cattorch.util.validation import is_int
 
 
 _ACTIVE_EXPERT_FAMILIES: ContextVar[Mapping[int, "ExpertFamily"]] = ContextVar(
@@ -63,7 +64,7 @@ def select_routes(scores: RoutingScores, top_k: int) -> tuple[torch.Tensor, torc
     if combination.shape != selection.shape:
         raise ValueError("selection and combination score tensors must have equal shapes")
     experts = selection.shape[-1]
-    if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= experts:
+    if not is_int(top_k) or not 1 <= top_k <= experts:
         raise ValueError(f"top_k must be between 1 and {experts}")
     # Stable sorting preserves the original ascending expert order for ties.
     expert_ids = torch.argsort(
@@ -435,7 +436,7 @@ class ExpertFamily(nn.Module):
         return self
 
     def forward(self, expert_id: int, value: torch.Tensor) -> torch.Tensor:
-        if isinstance(expert_id, bool) or not isinstance(expert_id, int):
+        if not is_int(expert_id):
             raise TypeError("expert_id must be an integer")
         if not 0 <= expert_id < self.expert_count:
             raise IndexError("expert_id is outside the expert bank")
@@ -746,7 +747,7 @@ class SparseMoE(nn.Module):
             raise TypeError("router must be an nn.Module")
         if not isinstance(experts, ExpertFamily):
             raise TypeError("experts must be an ExpertFamily")
-        if isinstance(top_k, bool) or not isinstance(top_k, int):
+        if not is_int(top_k):
             raise TypeError("top_k must be an integer")
         if not 1 <= top_k <= experts.expert_count:
             raise ValueError(f"top_k must be between 1 and {experts.expert_count}")

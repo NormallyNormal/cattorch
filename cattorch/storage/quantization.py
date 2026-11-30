@@ -19,6 +19,7 @@ from torch.utils.weak import WeakIdKeyDictionary
 
 from cattorch.storage.codecs import _quantize_arrays, group_scales, integer_storage_bytes
 from cattorch.kernels.registry import OperatorRegistry, default_registry
+from cattorch.util.validation import is_int
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,7 @@ class QuantizationConfig:
             raise ValueError("scale_precision must be 'float32' or 'float16'")
         for name in ("min_quantized_values", "block_size", "min_calibration_rows"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            if not is_int(value) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         if (
             isinstance(self.damp_percent, bool)
@@ -139,7 +140,7 @@ class QuantizationConfig:
                     f"quantization override key {key!r} must be a module path or "
                     "parameter name"
                 )
-            if value is None or (isinstance(value, int) and not isinstance(value, bool)):
+            if value is None or is_int(value):
                 value = QuantizationOverride(bits=cast(Literal[4, 6, 8] | None, value))
             elif not isinstance(value, QuantizationOverride):
                 raise TypeError(
