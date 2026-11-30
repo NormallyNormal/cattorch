@@ -421,7 +421,7 @@ class _TokenizerBase(ABC):
                 entry[1] = ""
 
         uniquify_data_ids(sprite)
-        output_path = Path(output_file(output_path, ".sprite3"))
+        output_path = output_file(output_path, ".sprite3")
         sprite_name = interface.check_export(
             output_path.stem if name is None else name, (interface.TOKENIZE, interface.DETOKENIZE),
         )

@@ -302,7 +302,7 @@ class ExportProgram:
                         f"the declared {state.mode!r} state mode"
                     )
         for name in public_names:
-            if re.search(r" shard [2-9][0-9]*$| shard 1[0-9]+$", name):
+            if interface.SHARD_SUFFIX.search(name):
                 raise ValueError(f"public list name uses a reserved shard suffix: {name!r}")
 
 

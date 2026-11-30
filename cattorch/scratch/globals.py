@@ -26,7 +26,6 @@ Applied to a sprite that is already global, it changes nothing.
 
 from __future__ import annotations
 
-import re
 import uuid
 
 from cattorch import interface
@@ -41,7 +40,6 @@ _STATUS_OF_LIST = (
 # The status the blocks keep while they run; ``NAME status`` is set from it
 # when a call ends.
 _LOCAL_STATUS = interface.internal_name(interface.STATUS_VARIABLE)
-_SHARD_SUFFIX = re.compile(r" shard (?:[2-9]|[1-9][0-9]+)$")
 
 
 def _fresh_id(kind: str, taken: set[str]) -> str:
@@ -179,7 +177,7 @@ def globalize(
     # A status names a list by its global name.
     statuses = {
         status(old): status(new)
-        for old, new in renamed.items() if not _SHARD_SUFFIX.search(old)
+        for old, new in renamed.items() if not interface.SHARD_SUFFIX.search(old)
         for status in _STATUS_OF_LIST
     }
     if statuses:

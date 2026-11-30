@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 
 from cattorch.errors import UnsupportedModelError
-from cattorch.interface import shard_name, shard_variables
+from cattorch.interface import SHARD_SUFFIX_PATTERN, shard_name, shard_variables
 
 
 def logical_list_names(lists, name: str) -> tuple[str, ...]:
@@ -74,7 +74,7 @@ def _rename_variable_entry(sprite: dict, old: str, new: str, names: dict[str, st
 
 
 def _rename_list_entries(sprite: dict, old: str, new: str, names: dict[str, str]) -> None:
-    pattern = re.compile(re.escape(old) + r"( shard (?:[2-9][0-9]*|1[0-9]+))?$")
+    pattern = re.compile(re.escape(old) + f"({SHARD_SUFFIX_PATTERN})?$")
     for identifier, entry in sprite.get("lists", {}).items():
         match = pattern.fullmatch(entry[0])
         if match:

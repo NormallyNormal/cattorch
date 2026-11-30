@@ -34,7 +34,7 @@ from cattorch.results import (
     GenerationResult, ProgramCallVerifyResult, ProgramResult, ProgramVerifyResult,
     TranspileResult, VerifyResult, MultiOutputVerifyResult,
 )
-from cattorch.util.paths import output_file
+from cattorch.util.paths import input_file
 from cattorch.scratch.archive import SPRITE_JSON, read_json, read_user_archive
 from cattorch.scratch.emulator import ScratchEmulator
 from cattorch import interface
@@ -951,9 +951,7 @@ def _sprite_json(sprite, result_type, kind: str) -> dict:
     if isinstance(sprite, result_type):
         return read_json(sprite.path)
     if isinstance(sprite, (str, os.PathLike)) and not isinstance(sprite, bytes):
-        path = output_file(sprite, ".sprite3", parameter="sprite")
-        if not path.exists() and Path(sprite).is_file():
-            path = Path(sprite)
+        path = input_file(sprite, ".sprite3", parameter="sprite")
         return read_user_archive(path, SPRITE_JSON, parameter="sprite")
     raise TypeError(
         f"{kind} sprite is a {result_type.__name__} or a path, not a {type(sprite).__name__}"

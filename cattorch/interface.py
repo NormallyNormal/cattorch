@@ -227,7 +227,22 @@ def shard_name(list_name: str, position: int) -> str:
     return list_name if position == 0 else f"{list_name} shard {position + 1}"
 
 
-_SHARD = re.compile(r"(.+) shard (?:[2-9]|[1-9][0-9]+)")
+def shard_chunks(list_name: str, values: list, limit: int) -> dict[str, list]:
+    """``values`` split over ``list_name``'s shards of at most ``limit`` items, by shard name.
+
+    The first shard is always there, empty when there are no values.
+    """
+    return {
+        shard_name(list_name, position): values[position * limit:(position + 1) * limit]
+        for position in range(max(1, -(-len(values) // limit)))
+    }
+
+
+# What ``shard_name`` adds to a list's name for its second and later shards.
+SHARD_SUFFIX_PATTERN = r" shard (?:[2-9]|[1-9][0-9]+)"
+# Search a name with this to tell whether it ends in a shard's suffix.
+SHARD_SUFFIX = re.compile(SHARD_SUFFIX_PATTERN + "$")
+_SHARD = re.compile("(.+)" + SHARD_SUFFIX_PATTERN)
 _SHARD_VARIABLE = re.compile(r"cattorch (.+) (?:shard count|logical length)")
 _MODEL_LIST = re.compile(r"(?:input|output)(?:_[1-9][0-9]*)?")
 

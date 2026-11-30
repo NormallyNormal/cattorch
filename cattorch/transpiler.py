@@ -2808,7 +2808,7 @@ def _transpile(
     ``prepared_model``, and so on) and ``_unit_inputs``, which
     ``_finalize_sprite`` takes.
     """
-    output_path = Path(output_file(output_path, ".sprite3"))
+    output_path = output_file(output_path, ".sprite3")
     sprite_name = interface.check_export(
         output_path.stem if name is None else name,
         (

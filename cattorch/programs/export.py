@@ -717,7 +717,7 @@ def transpile_program(
         storage=storage, quantization=quantization, codegen=codegen,
         sig_figs=sig_figs, adapters=adapters,
     )
-    output_path = Path(output_file(output_path, ".sprite3"))
+    output_path = output_file(output_path, ".sprite3")
     sprite_name = interface.check_export(
         output_path.stem if name is None else name,
         (*interface.PROGRAM_LIFECYCLE,

@@ -76,10 +76,7 @@ def _input_values(sprite_name: str, example_inputs: tuple[torch.Tensor, ...]) ->
     for index, tensor in enumerate(example_inputs):
         flat = tensor.detach().cpu().flatten().tolist()
         name = interface.global_name(sprite_name, input_name(index))
-        for position in range(max(1, -(-len(flat) // SCRATCH_LIST_LIMIT))):
-            values[interface.shard_name(name, position)] = (
-                flat[position * SCRATCH_LIST_LIMIT:(position + 1) * SCRATCH_LIST_LIMIT]
-            )
+        values.update(interface.shard_chunks(name, flat, SCRATCH_LIST_LIMIT))
     return values
 
 
@@ -481,7 +478,7 @@ def _build_suite(
             name, model, _normalise_inputs(model, raw_inputs, f"case {name!r}: "), case_options,
         ))
     _check_names([case[0] for case in normalized_cases])
-    output_path = Path(output_file(output_path, ".sb3"))
+    output_path = output_file(output_path, ".sb3")
 
     project = _Project()
     controller_cases: list[dict] = []
@@ -610,7 +607,7 @@ def build_generation_benchmark_suite(
                 f"use max_context={needed} or more"
             )
     _check_names([case[0] for case in cases])
-    output_path = Path(output_file(output_path, ".sb3"))
+    output_path = output_file(output_path, ".sb3")
     project = _Project()
     controller_cases = []
     optimization = "fast" if fast_config is not None else "exact"
@@ -706,7 +703,7 @@ def build_storage_benchmark_suite(
         for name, model, raw_inputs in cases
     ]
 
-    output_path = Path(output_file(output_path, ".sb3"))
+    output_path = output_file(output_path, ".sb3")
     variants = {
         "plain-f32": (StorageConfig(compression=False, precision="float32"), None),
         "base92-f32": (StorageConfig(compression=True, precision="float32"), None),
@@ -806,7 +803,7 @@ def build_paired_benchmark(
         kernels=kernels,
     )
     example_inputs = _normalise_inputs(model, example_inputs)
-    output_path = Path(output_file(output_path, ".sb3"))
+    output_path = output_file(output_path, ".sb3")
 
     project = _Project()
     with tempfile.TemporaryDirectory() as temp_dir:

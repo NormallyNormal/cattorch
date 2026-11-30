@@ -97,5 +97,5 @@ def write_archive(
 
 __all__ = [
     "PROJECT_JSON", "SPRITE_JSON", "dumps", "json_safe_numbers", "read_archive", "read_json",
-    "write_archive",
+    "read_user_archive", "write_archive",
 ]

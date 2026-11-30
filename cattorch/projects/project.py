@@ -39,7 +39,7 @@ from cattorch.projects.templates.template import TEMPLATE_DIR
 from cattorch.scratch.archive import (
     PROJECT_JSON, SPRITE_JSON, read_archive, read_user_archive, write_archive,
 )
-from cattorch.util.paths import output_file
+from cattorch.util.paths import input_file, output_file
 from cattorch.scratch.dsl import (
     Program,
     answer,
@@ -74,7 +74,7 @@ from cattorch.scratch.references import BROADCASTS, iter_references
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch import interface
-from cattorch.interface import STATUS_VARIABLE, completion, global_name, message, shard_name
+from cattorch.interface import STATUS_VARIABLE, completion, global_name, message, shard_chunks, shard_name
 
 
 _INDEX = "_cattorch demo index"
@@ -448,10 +448,7 @@ def _starting_values(specs, examples) -> dict:
     values = {}
     for spec, example in zip(specs, examples):
         flat = _example_values(spec, example)
-        for position in range(max(1, math.ceil(len(flat) / SCRATCH_LIST_LIMIT))):
-            values[shard_name(spec.list_name, position)] = (
-                flat[position * SCRATCH_LIST_LIMIT:(position + 1) * SCRATCH_LIST_LIMIT]
-            )
+        values.update(shard_chunks(spec.list_name, flat, SCRATCH_LIST_LIMIT))
     return values
 
 
@@ -825,7 +822,7 @@ def build_project(
         raise TypeError(
             f"model must be the result of cattorch.transpile, not a {type(model).__name__}"
         )
-    output_path = Path(output_file(output_path, ".sb3"))
+    output_path = output_file(output_path, ".sb3")
     if isinstance(example_inputs, torch.Tensor):
         example_inputs = (example_inputs,)
     _check_options(
@@ -880,9 +877,7 @@ def _user_file(source, suffix: str, document: str, *, parameter: str) -> Path:
     when that file doesn't exist. A missing file or one of the wrong kind
     raises ``ValueError``.
     """
-    path = output_file(source, suffix, parameter=parameter)
-    if not path.exists() and Path(source).is_file():
-        path = Path(source)
+    path = input_file(source, suffix, parameter=parameter)
     read_user_archive(path, document, parameter=parameter)
     return path
 
