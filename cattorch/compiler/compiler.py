@@ -13,6 +13,7 @@ from cattorch.capture.graph import _GraphInfo, _unsupported_operation
 from cattorch.capture.op_sets import _get_dtype, _get_shape
 from cattorch.errors import UnsupportedModelError
 from cattorch.interface import PROJECT_OUTPUT
+from cattorch.kernels.api import _kernel_instruction
 from cattorch.kernels.elementwise import (
     ARITHMETIC_EXPRESSION_KERNEL, PAIRED_LINEAR_SWIGLU_KERNEL, SWIGLU_KERNEL,
 )
@@ -20,10 +21,11 @@ from cattorch.kernels.generic import INDEX_MAP_KERNEL, index_map
 from cattorch.kernels.linear import (
     CAUSAL_SCORE_KERNEL, CAUSAL_SOFTMAX_KERNEL, CAUSAL_VALUE_MATMUL_KERNEL,
     FAST_CAUSAL_SOFTMAX_KERNEL, LINEAR_KERNEL, LOW_RANK_MATMUL_KERNEL, QKV_LINEAR_KERNEL,
-    grouped_linear, matmul_kernel, pruned_matmul_blocks, pruned_matmul_kernel,
+    grouped_linear, linear_arguments, linear_instruction, matmul_kernel, pruned_matmul_blocks,
+    pruned_matmul_kernel, weight_shards,
 )
 from cattorch.kernels.moe import EXPERT_FAMILY_MOE_KERNEL, ROUTED_EXPERTS_KERNEL
-from cattorch.kernels.registry import INDEX_MAP_OPS, MATMUL_OPS
+from cattorch.kernels.registry import INDEX_MAP_OPS, MATMUL_OPS, default_registry
 from cattorch.kernels.tensor import (
     CAT_KERNEL, EMBEDDING_ADD_KERNEL, GETITEM_KERNEL, STRIDED_SLICE_KERNEL,
 )
@@ -39,6 +41,8 @@ from cattorch.config.storage import StorageConfig
 from cattorch.storage.static import _static_storage_shard_limits
 from cattorch.util.argument import Argument
 from cattorch.util.scope import ScopeManager
+from cattorch.kernels.row_loop import captured_programs, row_loop
+from cattorch.models.fast import prepare_fast_matmul_weights
 
 log = logging.getLogger(__name__)
 
@@ -81,7 +85,6 @@ class _Compiler:
         self.static_lists: dict[str, torch.Tensor | None] = {}
         self.static_effective_ndims: dict[str, int] = {}
         self.sprite: dict | None = None
-        self.last_target_list: str | None = None
         self._static_tensor_names: dict[tuple, str] = {}
         self.logical_sizes: dict[str, int] = {}
         self.active_node: str | None = None
@@ -192,7 +195,6 @@ class _Compiler:
         it that way. Any other reader, or a user's kernel for either
         operation, needs the plain layout.
         """
-        from cattorch.kernels.registry import default_registry
 
         graph = self.graph
         registry, fast, config = graph.registry, graph.fast, graph.fast_config
@@ -271,47 +273,6 @@ class _Compiler:
             static=name.startswith("W_"),
         )
 
-    @staticmethod
-    def _kernel_instruction(kernel, output, *args, options=None):
-        """An instruction running ``kernel``, a ``Kernel`` the compiler calls itself."""
-        instruction = kernel.instruction_class()(kernel.target_name, output, *args)
-        if options:
-            instruction.options = options
-        return instruction
-
-    def _linear_instruction(self, output, args, *, interleaved=False, epilogue=(), fast=False):
-        """The library Linear kernel on ``args``: the input, each weight
-        shard, the bias, and a residual for the epilogue."""
-        return self._kernel_instruction(
-            LINEAR_KERNEL,
-            output,
-            *args,
-            options={"interleaved": interleaved, "epilogue": tuple(epilogue), "fast": fast},
-        )
-
-    @staticmethod
-    def _weight_shards(names, shard_rows, inner):
-        """Arguments for weight lists of ``shard_rows`` whole rows each."""
-        return [
-            Argument(name, torch.Size((rows, inner)), static=name.startswith("W_"))
-            for name, rows in zip(names, shard_rows)
-        ]
-
-    def _linear_arguments(self, args, input_lists, shard_rows):
-        """Linear's arguments after ``_prepare_linear_weight`` laid out its weight.
-
-        ``args`` are the input, weight, bias and residual; ``input_lists``
-        holds one list per weight shard in place of the weight.
-        """
-        source, weight, *rest = args
-        shard_count = len(input_lists) - len(rest) - 1
-        names = input_lists[1 : 1 + shard_count]
-        if len(names) == 1:
-            shards = [Argument(names[0], weight.shape, static=names[0].startswith("W_"))]
-        else:
-            shards = self._weight_shards(names, shard_rows, weight.shape[-1])
-        return [source, *shards, *rest]
-
     def _instantiate(self, kernel, lowering_target, node, target_list, args):
         """Create a kernel instruction; context kernels also get output info."""
         output = target_list
@@ -381,11 +342,6 @@ class _Compiler:
         return self.sprite
 
     @property
-    def output_list(self) -> str | None:
-        """Name of the list that holds the declared model output tensor."""
-        return self._compiled_output_lists[0] if self._compiled_output_lists else None
-
-    @property
     def output_lists(self) -> tuple[str, ...]:
         """Scratch lists holding tensor return leaves in pytree order."""
         return self._compiled_output_lists
@@ -428,13 +384,12 @@ class _Compiler:
                     Argument("C_skip", torch.Size([]), value=0),
                     Argument("C_offset", torch.Size([]), value=0),
                 )
-                instruction = self._kernel_instruction(GETITEM_KERNEL, target_list, *args)
+                instruction = _kernel_instruction(GETITEM_KERNEL, target_list, *args)
                 self._emit(instruction, [source_list], target_list)
             else:
                 target_list = source_list
             result.append(target_list)
             seen.add(target_list)
-            self.last_target_list = target_list
         self._compiled_output_lists = tuple(result)
 
     # ── node dispatch ────────────────────────────────────────────────────
@@ -476,7 +431,6 @@ class _Compiler:
             return
 
         target_list = self.scope.get_list_for_node(node)
-        self.last_target_list = target_list
 
         if aten_op == "aten.cat.default":
             self._compile_cat(node, target_list)
@@ -562,7 +516,6 @@ class _Compiler:
         final_node, q, k = fusion.mask, fusion.query, fusion.key
         scale, transposed_k, scale_node = fusion.scale, fusion.transposed_key, fusion.scale_node
         target_list = self.scope.get_list_for_node(final_node)
-        self.last_target_list = target_list
         input_lists = [self._resolve_name(q.name), self._resolve_name(k.name)]
         args = [
             Argument(input_lists[0], _get_shape(q)),
@@ -579,7 +532,7 @@ class _Compiler:
                 value=self.graph.qkv_offsets.get(k.name, 0),
             ),
         ]
-        instruction = self._kernel_instruction(CAUSAL_SCORE_KERNEL, target_list, *args)
+        instruction = _kernel_instruction(CAUSAL_SCORE_KERNEL, target_list, *args)
         self._emit(instruction, input_lists, target_list)
 
         # Mirror the dependency releases of the materialized chain that this
@@ -594,7 +547,6 @@ class _Compiler:
         projection = self.graph.qkv_linear_fusions[node.name]
         query_heads, kv_heads = projection.query_heads, projection.kv_heads
         target_list = self.scope.get_list_for_node(node)
-        self.last_target_list = target_list
         node_args = list(node.args)
         input_lists = self._resolve_args(node)
         if len(node_args) == 2:
@@ -612,18 +564,17 @@ class _Compiler:
                 Argument("C_kv_heads", torch.Size([]), value=kv_heads),
             )
         )
-        instruction = self._kernel_instruction(QKV_LINEAR_KERNEL, target_list, *args)
+        instruction = _kernel_instruction(QKV_LINEAR_KERNEL, target_list, *args)
         self._emit(instruction, input_lists, target_list)
         self.scope.release_dependencies(node)
 
     def _compile_embedding_add(self, node):
         first, second = self.graph.embedding_add_fusions[node.name]
         target_list = self.scope.get_list_for_node(node)
-        self.last_target_list = target_list
         tensor_nodes = (first.args[0], first.args[1], second.args[0], second.args[1])
         input_lists = [self._resolve_name(value.name) for value in tensor_nodes]
         args = [self._argument(name, value) for name, value in zip(input_lists, tensor_nodes)]
-        instruction = self._kernel_instruction(EMBEDDING_ADD_KERNEL, target_list, *args)
+        instruction = _kernel_instruction(EMBEDDING_ADD_KERNEL, target_list, *args)
         instruction.options = {
             "interleaved_sides": (
                 self._uses_grouped_tied_weight(first),
@@ -638,10 +589,9 @@ class _Compiler:
     def _compile_silu_mul(self, node):
         silu, gate, value = self.graph.silu_mul_fusions[node.name]
         target_list = self.scope.get_list_for_node(node)
-        self.last_target_list = target_list
         input_lists = [self._resolve_name(gate.name), self._resolve_name(value.name)]
         args = [self._argument(input_lists[0], gate), self._argument(input_lists[1], value)]
-        instruction = self._kernel_instruction(SWIGLU_KERNEL, target_list, *args)
+        instruction = _kernel_instruction(SWIGLU_KERNEL, target_list, *args)
         self._emit(instruction, input_lists, target_list)
         self.scope.release_dependencies(silu)
         self.scope.release_dependencies(node)
@@ -649,7 +599,6 @@ class _Compiler:
     def _compile_paired_swiglu(self, node):
         silu, gate, value = self.graph.paired_swiglu_fusions[node.name]
         target_list = self.scope.get_list_for_node(node)
-        self.last_target_list = target_list
 
         source = gate.args[0]
         gate_bias = gate.args[2] if len(gate.args) > 2 else None
@@ -679,7 +628,7 @@ class _Compiler:
         else:
             shapes = [args[1].shape, args[3].shape]
         weights = [Argument(name, shape) for name, shape in zip(input_lists[1:-2], shapes)]
-        instruction = self._kernel_instruction(
+        instruction = _kernel_instruction(
             PAIRED_LINEAR_SWIGLU_KERNEL,
             target_list,
             args[0],
@@ -697,7 +646,6 @@ class _Compiler:
     def _compile_fused_arithmetic(self, node):
         chain = self.graph.elementwise_fusions[node.name]
         target_list = self.scope.get_list_for_node(node)
-        self.last_target_list = target_list
 
         external_nodes = []
         external_slots = {}
@@ -727,7 +675,7 @@ class _Compiler:
 
         input_lists = [self._resolve_name(value.name) for value in external_nodes]
         args = [self._argument(name, value) for name, value in zip(input_lists, external_nodes)]
-        instruction = self._kernel_instruction(
+        instruction = _kernel_instruction(
             ARITHMETIC_EXPRESSION_KERNEL,
             target_list,
             *args,
@@ -741,7 +689,6 @@ class _Compiler:
         fusion = self.graph.linear_fusions[node.name]
         final_node, epilogue, chain = fusion.final, fusion.epilogue, fusion.chain
         target_list = self.scope.get_list_for_node(final_node)
-        self.last_target_list = target_list
 
         input_lists = self._resolve_args(node)
         node_args = list(node.args)
@@ -777,9 +724,9 @@ class _Compiler:
             node,
             input_lists,
         )
-        instruction = self._linear_instruction(
+        instruction = linear_instruction(
             target_list,
-            self._linear_arguments(args, input_lists, weight_shard_rows),
+            linear_arguments(args, input_lists, weight_shard_rows),
             interleaved=interleaved,
             epilogue=epilogue,
             fast=self.graph.fast and self.graph.fast_config.activations,
@@ -826,7 +773,7 @@ class _Compiler:
             else:
                 kernel = EXPERT_FAMILY_MOE_KERNEL
                 options.update(top_k=int(node.args[5]), normalize_selected=bool(node.args[6]))
-            instruction = self._kernel_instruction(kernel, target_list, *args, options=options)
+            instruction = _kernel_instruction(kernel, target_list, *args, options=options)
             family = self.graph.registry.expert_family(handle)
             template_state = {}
             template_state.update(
@@ -967,7 +914,7 @@ class _Compiler:
                 key = f"matmul_{node.name}_weight_t"
                 weight = rhs.transpose(-1, -2).contiguous()
                 self.static_lists[key] = weight
-                instruction = self._kernel_instruction(
+                instruction = _kernel_instruction(
                     matmul_kernel(aten_op),
                     target_list,
                     args[0],
@@ -987,7 +934,7 @@ class _Compiler:
                 node,
                 input_lists,
             )
-            args = self._linear_arguments(args, input_lists, weight_shard_rows)
+            args = linear_arguments(args, input_lists, weight_shard_rows)
         static_rhs = None
         if (
             self.graph.fast
@@ -1002,8 +949,6 @@ class _Compiler:
                 static_rhs = candidate
 
         if static_rhs is not None:
-            from cattorch.models.fast import prepare_fast_matmul_weights
-
             factors = prepare_fast_matmul_weights(
                 static_rhs,
                 self.graph.fast_config.layers,
@@ -1026,7 +971,7 @@ class _Compiler:
                         )
                         // _get_shape(left)[-1]
                     )
-                instruction = self._kernel_instruction(
+                instruction = _kernel_instruction(
                     LOW_RANK_MATMUL_KERNEL,
                     target_list,
                     args[0],
@@ -1046,21 +991,21 @@ class _Compiler:
             input_lists[1] = f"W_{key}"
             args[1] = Argument(f"W_{key}", factors[0].shape, static=True)
             pruned = pruned_matmul_blocks(factors[0]) is not None
-            instruction = self._kernel_instruction(
+            instruction = _kernel_instruction(
                 (pruned_matmul_kernel if pruned else matmul_kernel)(aten_op),
                 target_list,
                 *args,
             )
         elif node.name in self.graph.causal_softmaxes:
             if self.graph.fast and self.graph.fast_config.softmax:
-                instruction = self._kernel_instruction(
+                instruction = _kernel_instruction(
                     FAST_CAUSAL_SOFTMAX_KERNEL,
                     target_list,
                     *args,
                 )
                 self.approximate[aten_op] += 1
             else:
-                instruction = self._kernel_instruction(CAUSAL_SOFTMAX_KERNEL, target_list, *args)
+                instruction = _kernel_instruction(CAUSAL_SOFTMAX_KERNEL, target_list, *args)
         elif aten_op == "aten.embedding.default":
             kernel = self.graph.registry.kernel(
                 aten_op,
@@ -1080,7 +1025,7 @@ class _Compiler:
             }
         elif node.name in self.graph.causal_value_matmuls:
             value_offset = self.graph.qkv_offsets.get(node.args[1].name, 0)
-            instruction = self._kernel_instruction(
+            instruction = _kernel_instruction(
                 CAUSAL_VALUE_MATMUL_KERNEL,
                 target_list,
                 *args,
@@ -1092,7 +1037,7 @@ class _Compiler:
             if self.graph.fast and rule is not None and kernel is rule.fast_kernel:
                 self.approximate[aten_op] += 1
             if library_linear:
-                instruction = self._linear_instruction(target_list, args, interleaved=interleaved)
+                instruction = linear_instruction(target_list, args, interleaved=interleaved)
             else:
                 instruction = self._instantiate(
                     kernel,
@@ -1131,7 +1076,7 @@ class _Compiler:
                 Argument("C_skip", torch.Size([]), value=0),
                 Argument("C_offset", torch.Size([]), value=0),
             )
-            instruction = self._kernel_instruction(GETITEM_KERNEL, target_list, *args)
+            instruction = _kernel_instruction(GETITEM_KERNEL, target_list, *args)
             self._emit(instruction, [source_list], target_list)
             return
 
@@ -1178,7 +1123,7 @@ class _Compiler:
                 Argument("C_chunk_1", torch.Size([]), value=chunk_1),
                 Argument("C_chunk_2", torch.Size([]), value=chunk_2),
             ]
-            instruction = self._kernel_instruction(CAT_KERNEL, cat_target, *cat_args)
+            instruction = _kernel_instruction(CAT_KERNEL, cat_target, *cat_args)
             self._emit(instruction, cat_inputs, cat_target, output_row=output_size)
 
             out_shape = list(cur_shape)
@@ -1223,7 +1168,7 @@ class _Compiler:
                 Argument("C_offset", torch.Size([]), value=start * trailing),
                 Argument("C_step_skip", torch.Size([]), value=(step - 1) * trailing),
             ]
-            instruction = self._kernel_instruction(STRIDED_SLICE_KERNEL, target_list, *args)
+            instruction = _kernel_instruction(STRIDED_SLICE_KERNEL, target_list, *args)
             self._emit(instruction, input_lists, target_list)
             return
 
@@ -1251,7 +1196,7 @@ class _Compiler:
             Argument("C_skip", torch.Size([]), value=skip),
             Argument("C_offset", torch.Size([]), value=offset),
         ]
-        instruction = self._kernel_instruction(GETITEM_KERNEL, target_list, *args)
+        instruction = _kernel_instruction(GETITEM_KERNEL, target_list, *args)
         self._emit(instruction, input_lists, target_list)
 
     # ── getitem on split/chunk ───────────────────────────────────────────
@@ -1299,7 +1244,7 @@ class _Compiler:
             Argument("C_skip", torch.Size([]), value=skip),
             Argument("C_offset", torch.Size([]), value=offset),
         ]
-        instruction = self._kernel_instruction(GETITEM_KERNEL, target_list, *args)
+        instruction = _kernel_instruction(GETITEM_KERNEL, target_list, *args)
         self._emit(instruction, input_lists, target_list)
 
     # ── helpers ──────────────────────────────────────────────────────────
@@ -1472,9 +1417,9 @@ class _Compiler:
 
         matrix_inputs = [left_arg.name, *names, "_none", "_none"]
         empty = Argument("_none", torch.Size([]), value=None)
-        instruction = self._linear_instruction(
+        instruction = linear_instruction(
             target_list,
-            (left_arg, *self._weight_shards(names, row_counts, inner), empty, empty),
+            (left_arg, *weight_shards(names, row_counts, inner), empty, empty),
             interleaved=interleaved,
         )
         return instruction, matrix_inputs
@@ -1538,7 +1483,6 @@ class _Compiler:
 
     def _row_looped(self, instruction, input_lists, target_list, output_row=None) -> dict:
         """Run a one-row kernel once per row of its runtime-length inputs."""
-        from cattorch.kernels.row_loop import captured_programs, row_loop
 
         node = next(node for node in self.graph.nodes if node.name == self.active_node)
         with captured_programs() as programs:

@@ -476,6 +476,14 @@ class _KernelInstruction:
         ))
 
 
+def _kernel_instruction(kernel: Kernel, output, *args, options=None):
+    """An instruction running ``kernel``, a ``Kernel`` the compiler calls itself."""
+    instruction = kernel.instruction_class()(kernel.target_name, output, *args)
+    if options:
+        instruction.options = options
+    return instruction
+
+
 def active_kernel_targets(kernels, *, fast: bool, config: FastConfig) -> frozenset[str]:
     """The operations ``kernels``, or kernels attached to declared operations,
     lower in this mode; tracing keeps them whole."""

@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from cattorch.kernels.api import Kernel, KernelContext
+from cattorch.kernels.api import Kernel, KernelContext, _kernel_instruction
 from cattorch.scratch.dsl import (
     add,
     append,
@@ -26,6 +26,7 @@ from cattorch.scratch.dsl import (
 )
 
 
+from cattorch.util.argument import Argument
 from cattorch.kernels.common import (
     _unrolled_dot_statements,
     argument_at,
@@ -296,6 +297,41 @@ def _emit_linear(ctx: KernelContext):
 
 
 LINEAR_KERNEL = Kernel("cattorch.linear", _emit_linear, name="linear_optimized")
+
+
+def linear_instruction(output, args, *, interleaved=False, epilogue=(), fast=False):
+    """The library Linear kernel on ``args``: the input, each weight
+    shard, the bias, and a residual for the epilogue."""
+    return _kernel_instruction(
+        LINEAR_KERNEL,
+        output,
+        *args,
+        options={"interleaved": interleaved, "epilogue": tuple(epilogue), "fast": fast},
+    )
+
+
+def weight_shards(names, shard_rows, inner):
+    """Arguments for weight lists of ``shard_rows`` whole rows each."""
+    return [
+        Argument(name, torch.Size((rows, inner)), static=name.startswith("W_"))
+        for name, rows in zip(names, shard_rows)
+    ]
+
+
+def linear_arguments(args, input_lists, shard_rows):
+    """Linear's arguments after the compiler laid out its weight.
+
+    ``args`` are the input, weight, bias and residual; ``input_lists``
+    holds one list per weight shard in place of the weight.
+    """
+    source, weight, *rest = args
+    shard_count = len(input_lists) - len(rest) - 1
+    names = input_lists[1 : 1 + shard_count]
+    if len(names) == 1:
+        shards = [Argument(names[0], weight.shape, static=names[0].startswith("W_"))]
+    else:
+        shards = weight_shards(names, shard_rows, weight.shape[-1])
+    return [source, *shards, *rest]
 
 
 class _MatMulLayout:
