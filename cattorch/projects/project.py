@@ -130,6 +130,63 @@ def _sample(logits: str, temperature: str) -> tuple:
     )
 
 
+def _claim(
+    sprite: dict, global_owners: list[tuple[str, str]], message_owners: list[tuple[str, str]],
+) -> dict[str, dict[str, str]]:
+    """Note the globals and messages an exported ``sprite`` uses, refusing a clash.
+
+    The two lists hold who uses each global and who sends each message so
+    far; the sprite's are added, and a name or message two sprites would
+    share raises. Returns the sprite's ``global_references``.
+    """
+    owner = f"sprite {sprite['name']!r}"
+    references = global_references(sprite)
+    global_owners.extend(
+        (owner, used) for section in ("variables", "lists")
+        for used in references[section].values()
+    )
+    message_owners.extend(
+        (owner, text) for text in sorted(set(references["broadcasts"].values()))
+    )
+    interface.check_global_names(global_owners)
+    interface.check_messages(
+        (owner, text) for owner, text in message_owners
+        if text not in interface.SHARED_MESSAGES
+    )
+    return references
+
+
+def _install(stage: dict, sprite: dict, values=None) -> dict[str, list[str]]:
+    """``install`` an exported sprite: its status and a tokenizer's text start empty.
+
+    ``values`` are the values its other globals start with, by name.
+    """
+    name = sprite["name"]
+    return install(stage, sprite, {
+        global_name(name, STATUS_VARIABLE): interface.INITIAL_STATUS,
+        global_name(name, interface.TEXT): "",
+        **(values or {}),
+    })
+
+
+def _list_messages(messages: list[str], sent) -> None:
+    """Add a sprite's public messages to ``messages``, given every message it sends.
+
+    Each call it answers, in order, followed by its completion broadcast;
+    then the prepare for save all sprites share, unless it is there already.
+    """
+    sent = set(sent)
+    for text in sorted(
+        text for text in sent
+        if text not in interface.SHARED_MESSAGES and not text.endswith(" complete")
+    ):
+        messages += [text, completion(text)]
+    if interface.SHARED_PREPARE_FOR_SAVE in sent and (
+        interface.SHARED_PREPARE_FOR_SAVE not in messages
+    ):
+        messages.append(interface.SHARED_PREPARE_FOR_SAVE)
+
+
 class _Builder:
     def __init__(self) -> None:
         backdrop = hashlib.md5(_BACKDROP).hexdigest()
@@ -172,23 +229,8 @@ class _Builder:
                 f"two of the project's sprites would be named {name!r}; export one with "
                 "another name="
             )
-        owner = f"sprite {name!r}"
-        references = global_references(sprite)
-        for section in ("variables", "lists"):
-            self._global_owners += [(owner, used) for used in references[section].values()]
-        sent = set(references["broadcasts"].values())
-        self._message_owners += [(owner, text) for text in sorted(sent)]
-        interface.check_global_names(self._global_owners)
-        interface.check_messages(
-            (owner, text) for owner, text in self._message_owners
-            if text not in interface.SHARED_MESSAGES
-        )
-        starting = {
-            global_name(name, STATUS_VARIABLE): interface.INITIAL_STATUS,
-            global_name(name, interface.TEXT): "",
-            **(values or {}),
-        }
-        used = install(self.stage, sprite, starting)
+        references = _claim(sprite, self._global_owners, self._message_owners)
+        used = _install(self.stage, sprite, values)
         for list_name in used["lists"]:
             entry = next(entry for entry in self.stage["lists"].values() if entry[0] == list_name)
             self.global_lists.setdefault(list_name, entry[1])
@@ -197,16 +239,7 @@ class _Builder:
                 entry for entry in self.stage["variables"].values() if entry[0] == variable
             )
             self.global_variables.setdefault(variable, entry[1])
-        calls = sorted(
-            text for text in sent
-            if text not in interface.SHARED_MESSAGES and not text.endswith(" complete")
-        )
-        for text in calls:
-            self.messages += [text, completion(text)]
-        if interface.SHARED_PREPARE_FOR_SAVE in sent and (
-            interface.SHARED_PREPARE_FOR_SAVE not in self.messages
-        ):
-            self.messages.append(interface.SHARED_PREPARE_FOR_SAVE)
+        _list_messages(self.messages, references["broadcasts"].values())
         sprite.update(visible=visible)
         self.sprites.append(sprite)
         self.assets.update(assets)
@@ -1097,19 +1130,8 @@ def add_to_project(
                 "project's, or export the sprite with another name="
             )
         files[name] = path
-        owner = f"sprite {name!r}"
-        references = global_references(sprite)
-        global_owners += [
-            (owner, used) for section in ("variables", "lists")
-            for used in references[section].values()
-        ]
-        message_owners += [(owner, text) for text in sorted(set(references["broadcasts"].values()))]
-        interface.check_global_names(global_owners)
-        interface.check_messages(
-            (owner, text) for owner, text in message_owners
-            if text not in interface.SHARED_MESSAGES
-        )
-        _check_kinds(stage, owner, references)
+        references = _claim(sprite, global_owners, message_owners)
+        _check_kinds(stage, f"sprite {name!r}", references)
         added.append(sprite)
         assets.update(sprite_assets)
 
@@ -1150,24 +1172,10 @@ def add_to_project(
         for position, sprite in enumerate(added):
             sprite = added[position] = _fresh_ids(sprite, taken)
             taken |= _ids(sprite)
-            name = sprite["name"]
-            starting = {
-                global_name(name, STATUS_VARIABLE): interface.INITIAL_STATUS,
-                global_name(name, interface.TEXT): "",
-            }
-            used = install(stage, sprite, starting)
+            used = _install(stage, sprite)
             lists += [list_name for list_name in used["lists"] if list_name not in lists]
             variables += [variable for variable in used["variables"] if variable not in variables]
-            sent = set(global_references(sprite)["broadcasts"].values())
-            for text in sorted(
-                text for text in sent
-                if text not in interface.SHARED_MESSAGES and not text.endswith(" complete")
-            ):
-                broadcasts += [text, completion(text)]
-            if interface.SHARED_PREPARE_FOR_SAVE in sent and (
-                interface.SHARED_PREPARE_FOR_SAVE not in broadcasts
-            ):
-                broadcasts.append(interface.SHARED_PREPARE_FOR_SAVE)
+            _list_messages(broadcasts, global_references(sprite)["broadcasts"].values())
             sprite["visible"] = False
         new = {
             section: set(_names(stage, section)) - before[section]
