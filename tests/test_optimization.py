@@ -21,7 +21,7 @@ from cattorch import (
     UnsupportedOperationError,
     verify,
 )
-from cattorch.transpiler import _prepare_graph
+from cattorch.capture.graph import _prepare_graph
 from cattorch.models.fast import prepare_fast_matmul_weights, prepare_fast_model
 from cattorch.projects.benchmark import (
     EXACT_TIMINGS,

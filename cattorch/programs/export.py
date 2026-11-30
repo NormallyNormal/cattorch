@@ -20,6 +20,8 @@ from cattorch.config.export_options import validate_export_options
 from cattorch.models.fast import FastConfig, prepare_fast_model
 from cattorch.capture.graph import JointLengthError
 from cattorch.capture.graph_transforms import fold_eval_batch_norms
+from cattorch.compiler.input_checks import _checked_index_inputs, refuse_runtime_index_checks
+from cattorch.compiler.pipeline import _compile_sprite
 from cattorch.kernels.registry import default_registry
 from cattorch.programs.program import (
     EntryPoint, ExportProgram, Input, Output, ProgramCall, StateInput, StateUpdate,
@@ -793,10 +795,6 @@ def transpile_program(
     interface_capacities: dict[str, int] = {}
     payload_names: set[str] = set()
     storage_warnings: list[str] = []
-
-    from cattorch.transpiler import (
-        _checked_index_inputs, _compile_sprite, refuse_runtime_index_checks,
-    )
 
     split_checks: list = []
     # Every entry point is traced from the model as prepared, whatever the

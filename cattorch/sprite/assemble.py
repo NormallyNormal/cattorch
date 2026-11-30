@@ -35,7 +35,7 @@ from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import ListLayout
 
 if TYPE_CHECKING:
-    from cattorch.transpiler import _Compiler
+    from cattorch.compiler.compiler import _Compiler
 
 log = logging.getLogger(__name__)
 

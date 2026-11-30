@@ -29,7 +29,10 @@ Where things live:
 | `cattorch.capture.decompositions` | Rewrites operations without a kernel into ones that have one. |
 | `cattorch.capture.graph` | Constant folding, aliases, validation, and recognizing fusable patterns. |
 | `cattorch.kernels.registry` | Operation validation, exact/fast kernel selection, quantization hooks, and internal module adapters. |
-| `cattorch.transpiler` | `transpile` itself, and the two stages of one graph's export: `_compile_sprite` turns graph nodes into instruction programs (`_Compiler`), stores the weights and shards the lists; `_finalize_sprite` adds a standalone sprite's input checks and guards, marks internal names, gives the sprite its global interface and writes the file. |
+| `cattorch.transpiler` | `transpile` itself, and the dispatch to each kind of export. |
+| `cattorch.compiler.pipeline` | The two stages of one graph's export: `_compile_sprite` turns graph nodes into instruction programs (`_Compiler`), stores the weights and shards the lists; `_finalize_sprite` adds a standalone sprite's input checks and guards, marks internal names, gives the sprite its global interface and writes the file. |
+| `cattorch.compiler.compiler` | `_Compiler`: walks the prepared graph, lays out each node's weights and emits its kernel. |
+| `cattorch.compiler.input_checks` | What `cattorch forward` checks in its input lists, and the index inputs a sprite checks as it runs. |
 | `cattorch.programs.export` | Exports an `ExportProgram`: one compiled graph per entry point, joined into one sprite with its state lists. |
 | `cattorch.capture.autoregressive` | Derives a `GenerationProgram`'s one-token step and caches from the model, and checks it against the model. |
 | `cattorch.programs.recurrent_generation` | Exports a `RecurrentGenerationProgram` around the model's step. |

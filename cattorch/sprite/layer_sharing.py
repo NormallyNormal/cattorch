@@ -27,6 +27,8 @@ from cattorch.scratch.dsl import (
 )
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.tensor_adder import StaticValues
+from cattorch.capture.graph import _GraphInfo
+
 
 log = logging.getLogger(__name__)
 
@@ -835,3 +837,42 @@ def _share_repeated_transformer_layers(
     if layer_tail is not None:
         merge_variables_by_name(sprite, set(layer_tail))
     return None
+
+
+def _bank_generation_caches(graph: _GraphInfo) -> bool:
+    """Interleave layer caches so one shared layer body can address them.
+
+    Rows are appended token-major and layer-minor. A shared transformer
+    procedure selects its layer with ``_LAYER_CACHE_BASE``; cached attention
+    advances between tokens by the complete per-token bank width.
+    """
+    generation = graph.generation
+    score_entries = list(generation.score_caches.items())
+    value_entries = list(generation.value_caches.items())
+    if len(score_entries) < 2 or len(score_entries) != len(value_entries):
+        return False
+    widths = [generation.cache_widths[cache] for _, cache in (*score_entries, *value_entries)]
+    if len(set(widths)) != 1:
+        log.info("Banked generation caches skipped: per-layer widths differ")
+        return False
+
+    layer_width = widths[0]
+    layers = len(score_entries)
+    bank_width = layers * layer_width
+    key_bank = "cattorch K cache"
+    value_bank = "cattorch V cache"
+    generation.score_caches = {name: key_bank for name, _ in score_entries}
+    generation.value_caches = {name: value_bank for name, _ in value_entries}
+    generation.cache_widths = {key_bank: bank_width, value_bank: bank_width}
+    generation.first_cache = (key_bank, bank_width)
+    generation.banked_caches = True
+    generation.cache_layers = layers
+    generation.cache_layer_width = layer_width
+    return True
+
+
+def _layers_can_share_caches(graph: _GraphInfo) -> bool:
+    """Whether each automatic attention block sits in its own ``blocks.N`` layer."""
+    by_name = {node.name: node for node in graph.nodes}
+    layers = [_graph_layer(by_name[name]) for name in graph.generation.score_caches]
+    return None not in layers and layers == list(range(len(layers)))

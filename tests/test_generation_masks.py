@@ -114,14 +114,14 @@ def _project_output_guards(sprite) -> int:
 
 @torch.no_grad()
 def test_hidden_prefill_skips_the_final_query_projection(tmp_path, monkeypatch):
-    import cattorch.transpiler as transpiler
+    import cattorch.sprite.hidden_prefill as hidden_prefill
 
     model = nano()
     options = dict(codegen=CodegenConfig(layer_sharing=False))
     guarded = load_sprite(transpile(
         model, GenerationProgram(max_context=12), tmp_path / "hidden", **options,
     ).path)
-    monkeypatch.setattr(transpiler, "_query_only_nodes", lambda graph, attention: set())
+    monkeypatch.setattr(hidden_prefill, "_query_only_nodes", lambda graph, attention: set())
     unguarded = load_sprite(transpile(
         model, GenerationProgram(max_context=12), tmp_path / "plain", **options,
     ).path)
