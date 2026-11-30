@@ -35,6 +35,7 @@ from cattorch.scratch.dsl import (
     Expr,
     Program,
     Statement,
+    copy_list,
     add,
     append,
     call,
@@ -49,7 +50,6 @@ from cattorch.scratch.dsl import (
     index_of,
     item,
     join,
-    for_each,
     length,
     letter,
     lt,
@@ -485,9 +485,7 @@ def _add_tokenizer_interface(
             if_(current, (
                 clear(TOKEN_IDS_LIST),
                 *(append(TOKEN_IDS_LIST, token_id) for token_id in prefix),
-                for_each(copy, length(_TOKENIZED), (
-                    append(TOKEN_IDS_LIST, item(_TOKENIZED, var(copy))),
-                )),
+                *copy_list(_TOKENIZED, TOKEN_IDS_LIST, copy, clear_first=False),
                 *(append(TOKEN_IDS_LIST, token_id) for token_id in suffix),
             )),
             *overtaken,

@@ -44,6 +44,7 @@ from cattorch.scratch.dsl import (
     Program,
     answer,
     append,
+    copy_list,
     ask,
     broadcast_and_wait,
     change_var,
@@ -84,13 +85,6 @@ _BACKDROP = (
     b'<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360" viewBox="0 0 480 360">'
     b'<rect width="480" height="360" fill="#ffffff"/></svg>'
 )
-
-
-def _copy(source: str, target: str) -> tuple:
-    return (
-        clear(target),
-        for_each(_INDEX, length(source), (append(target, item(source, var(_INDEX))),)),
-    )
 
 
 def _argmax(values: str) -> tuple:
@@ -580,9 +574,9 @@ def _generation_project(builder, result, tokenizer, *, max_new_tokens, temperatu
     generated = "_cattorch demo generated"
     count, done, seed = "_cattorch demo count", "_cattorch demo done", "_cattorch demo prompt"
     problem = "_cattorch demo problem"
-    builder.procedure(demo, "_cattorch demo prompt tokens", _copy(ids, tokens),
+    builder.procedure(demo, "_cattorch demo prompt tokens", copy_list(ids, tokens, _INDEX),
                       lists=(ids, tokens), variables=(_INDEX,))
-    builder.procedure(demo, "_cattorch demo generated tokens", _copy(generated, ids),
+    builder.procedure(demo, "_cattorch demo generated tokens", copy_list(generated, ids, _INDEX),
                       lists=(generated, ids), variables=(_INDEX,))
     stop = -1 if eos_token_id is None else int(eos_token_id)
 

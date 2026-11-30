@@ -398,6 +398,18 @@ def for_each(variable: str, times, body: Iterable[Statement]) -> ForEach:
     return ForEach(variable, value(times), tuple(body))
 
 
+def copy_list(
+    source: str, target: str, index: str, *, clear_first: bool = True,
+) -> tuple[Statement, ...]:
+    """Statements that copy list ``source`` to ``target``, item by item.
+
+    ``index`` names the loop variable, which the program must declare. With
+    ``clear_first=False`` the items are appended to what ``target`` holds.
+    """
+    loop = for_each(index, length(source), (append(target, item(source, var(index))),))
+    return (clear(target), loop) if clear_first else (loop,)
+
+
 def if_(condition, body: Iterable[Statement]) -> If:
     return If(value(condition), tuple(body))
 

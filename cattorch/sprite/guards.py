@@ -87,8 +87,8 @@ from cattorch.sprite.procedures import (
     _owning_definitions, _procedure_arguments, _procedure_mutation,
 )
 from cattorch.scratch.dsl import (
-    Program, Statement, append, argument, argument_id, broadcast_and_wait, call, change_var,
-    clear, eq, for_each, if_, if_else, item, length, not_, set_var, var,
+    Program, Statement, argument, argument_id, broadcast_and_wait, call, change_var,
+    clear, copy_list, eq, if_, if_else, not_, set_var, var,
 )
 from cattorch.scratch.symbols import refresh_data_display_names
 
@@ -537,10 +537,7 @@ def _guard_plain_calls(sprite: dict, outputs: Sequence[str]) -> dict:
     commit = tuple(
         statement
         for public, private in staged.items()
-        for statement in (
-            clear(public),
-            for_each(copy, length(private), (append(public, item(private, var(copy))),)),
-        )
+        for statement in copy_list(private, public, copy)
     )
     mixed = tuple(clear(public) for public in staged)
     _add_to_procedure(sprite, forward, Program(

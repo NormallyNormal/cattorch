@@ -16,6 +16,7 @@ from cattorch.scratch.dsl import (
     Program,
     Statement,
     add,
+    copy_list,
     append,
     change_var,
     clear,
@@ -1034,17 +1035,6 @@ def build_decoder_programs(specs: list[EncodedList]) -> dict[str, Program]:
     return programs
 
 
-def _copy_decoded(destination: str):
-    return (
-        clear(destination),
-        for_each(
-            "decode copy index",
-            length(_DECODED_VALUES),
-            (append(destination, item(_DECODED_VALUES, var("decode copy index"))),),
-        ),
-    )
-
-
 def build_shared_unpack_program(specs: list[EncodedList]) -> Program:
     """Build the init program that decodes ``specs`` through the shared
     per-precision decoders, from each list's raw ``payload_bytes``."""
@@ -1253,7 +1243,7 @@ def _build_banked_unpack_program(specs: list[EncodedList]) -> Program:
                     ))
                 else:
                     body.append(call(f"cattorch decode {precision}"))
-                body.extend(_copy_decoded(spec.name))
+                body.extend(copy_list(_DECODED_VALUES, spec.name, "decode copy index"))
                 byte_offset += len(spec.payload_bytes)
 
     # Leave no copy of a payload behind: a saved project would store it.

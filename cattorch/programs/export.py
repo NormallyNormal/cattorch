@@ -48,8 +48,8 @@ from cattorch.sprite.procedures import (
 from cattorch.util.paths import output_file
 from cattorch.scratch.block_combiner import _merge_slots
 from cattorch.scratch.dsl import (
-    Program, Statement, add, append, argument, broadcast_and_wait, call, change_var, clear, eq,
-    for_each, gt, if_, if_else, item, length, mod, mul, not_, repeat, set_var, var,
+    Program, Statement, add, append, argument, broadcast_and_wait, call, change_var, clear,
+    copy_list, eq, gt, if_, if_else, length, mod, mul, not_, repeat, set_var, var,
 )
 from cattorch.scratch.finalize import finalize_sprite
 from cattorch.scratch.symbols import (
@@ -235,13 +235,6 @@ _input_list = interface.entry_list
 
 def _temporary_return(entrypoint: str, index: int) -> str:
     return f"_cattorch {entrypoint} return {index}"
-
-
-def _copy_list(source: str, destination: str, index_name: str):
-    return (
-        clear(destination),
-        for_each(index_name, length(source), (append(destination, item(source, var(index_name))),)),
-    )
 
 
 _ENSURE_STATES = "_cattorch ensure states"
@@ -541,14 +534,12 @@ def _build_entry_wrapper(
             state = states[binding.name]
             destination = _state_list(state.name)
         if isinstance(binding, StateUpdate) and states[binding.name].mode == "append":
-            commits.append(for_each(
-                f"_cattorch {entrypoint.name} append {index}", length(temporary),
-                (append(destination, item(
-                    temporary, var(f"_cattorch {entrypoint.name} append {index}"),
-                )),),
+            commits.extend(copy_list(
+                temporary, destination, f"_cattorch {entrypoint.name} append {index}",
+                clear_first=False,
             ))
         else:
-            copy = _copy_list(temporary, destination, f"_cattorch {entrypoint.name} copy {index}")
+            copy = copy_list(temporary, destination, f"_cattorch {entrypoint.name} copy {index}")
             commits.extend((if_(eq(var(gate), 1), copy),) if index in hidden else copy)
     if not guarded:
         computation.append(if_(ok, tuple(commits)))
@@ -1070,7 +1061,7 @@ def transpile_program(
         if fills[state.name] is not None:
             reset_body.append(call(_fill_procedure(index)))
             continue
-        reset_body.extend(_copy_list(
+        reset_body.extend(copy_list(
             f"_cattorch initial state {state.name}",
             _state_list(state.name),
             f"_cattorch reset {index}",
@@ -1085,7 +1076,7 @@ def transpile_program(
         fill_empty = tuple(
             if_(eq(length(_state_list(state.name)), 0), (
                 (call(_fill_procedure(index)),) if fills[state.name] is not None
-                else _copy_list(
+                else copy_list(
                     f"_cattorch initial state {state.name}", _state_list(state.name),
                     f"_cattorch reset {index}",
                 )

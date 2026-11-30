@@ -831,7 +831,7 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
     """
     from cattorch.sprite.procedures import _add_warp_procedure, _procedure_mutation
     from cattorch.scratch.dsl import (
-        Program, add, append, call, change_var, clear, div, for_each, item, length, mul,
+        Program, add, append, call, change_var, clear, copy_list, div, for_each, item, length, mul,
         set_var, var,
     )
     from cattorch.scratch.symbols import rename_lists, rename_procedure
@@ -861,8 +861,9 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
             )),
             call("_cattorch forward unit"),
             *(
-                for_each(position, length(private), (append(public, item(private, var(position))),))
+                statement
                 for public, private in outputs
+                for statement in copy_list(private, public, position, clear_first=False)
             ),
             change_var(unit, 1),
         )),

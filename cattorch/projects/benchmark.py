@@ -28,10 +28,9 @@ from cattorch.projects.templates.template import TEMPLATE_DIR
 from cattorch.transpiler import transpile
 from cattorch.util.paths import output_file
 from cattorch.scratch.dsl import (
-    Program, append, broadcast_and_wait, change_var, clear, for_each, join, length, repeat,
+    Program, append, broadcast_and_wait, change_var, clear, copy_list, join, repeat,
     reset_timer, set_var, timer, var,
 )
-from cattorch.scratch.dsl import item as item_of
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.archive import (
     PROJECT_JSON, read_archive, read_user_archive, write_archive,
@@ -90,13 +89,6 @@ def _calls(sprite_name: str, actions) -> dict:
         label: (broadcast_and_wait(interface.message(sprite_name, block)),)
         for label, block in actions
     }
-
-
-def _copy_list(source: str, target: str) -> tuple:
-    return (
-        clear(target),
-        for_each(_COPY_INDEX, length(source), (append(target, item_of(source, var(_COPY_INDEX))),)),
-    )
 
 
 class _Project:
@@ -653,7 +645,7 @@ def build_generation_benchmark_suite(
             # The prefill, which decodes the weights, is outside the timer.
             controller["cached"] = {
                 "init": (
-                    *_copy_list(saved, ids),
+                    *copy_list(saved, ids, _COPY_INDEX),
                     broadcast_and_wait(interface.message(cached_name, interface.PREFILL)),
                 ),
                 "forward": (
@@ -753,7 +745,7 @@ def build_storage_benchmark_suite(
                 for physical, chunk in values.items():
                     saved = _SAVED_INPUT.format(physical)
                     project.stage_list(saved, chunk)
-                    restore += _copy_list(saved, physical)
+                    restore += copy_list(saved, physical, _COPY_INDEX)
                 controller[variant] = {
                     **_calls(sprite_name, (
                         ("prepare", interface.PREPARE_FOR_SAVE),

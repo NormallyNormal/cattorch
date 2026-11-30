@@ -22,7 +22,7 @@ from cattorch.sprite.procedures import (
     _merge_variables_by_name, _used_lists,
 )
 from cattorch.scratch.dsl import (
-    Program, append, broadcast_and_wait, call, change_var, clear, eq, for_each, gt, if_,
+    Program, append, broadcast_and_wait, call, change_var, clear, copy_list, eq, for_each, gt, if_,
     if_else, item, length, not_, repeat, repeat_until, replace, set_var, sub, var,
 )
 
@@ -261,8 +261,7 @@ def _add_generation_blocks(
     )
     copy = "_cattorch commit index"
     commit = (
-        clear(logits),
-        for_each(copy, length(step_logits), (append(logits, item(step_logits, var(copy))),)),
+        *copy_list(step_logits, logits, copy),
         *((call(_TOP_K_PROCEDURE),) if top_k is not None else ()),
     )
     # A call overtaken while it copies leaves the outputs mixed.
@@ -355,10 +354,7 @@ def _add_generation_blocks(
         lists=(tokens, buffer, step_tokens, *lifecycle_lists),
         body=(
             set_var(STATUS_VARIABLE, interface.OK),
-            clear(buffer),
-            for_each("prefill index", length(tokens), (
-                append(buffer, item(tokens, var("prefill index"))),
-            )),
+            *copy_list(tokens, buffer, "prefill index"),
             *interface.length_checks(tokens, max_items=capacity, lists=(buffer,)),
             if_(ok, check_tokens(buffer)),
             if_(ok, (if_(current, (call(reset),)), *steps)),

@@ -21,7 +21,7 @@ import torch
 from cattorch.sprite.procedures import _merge_variables_by_name, _procedure_mutation
 from cattorch.storage.codecs import StorageConfig
 from cattorch.scratch.dsl import (
-    Program, append, call, clear, for_each, item, length, set_var, var,
+    Program, call, copy_list, set_var, var,
 )
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.tensor_adder import StaticValues
@@ -798,16 +798,8 @@ def _share_repeated_transformer_layers(
     body: list = []
     copy_index = "cattorch shared layer copy index"
 
-    def copy_list(target: str, source: str) -> tuple:
-        return (
-            clear(target),
-            for_each(copy_index, length(source), (
-                append(target, item(source, var(copy_index))),
-            )),
-        )
-
     if carried != input_list:
-        body.extend(copy_list(carried, input_list))
+        body.extend(copy_list(input_list, carried, copy_index))
     cache_base = _LAYER_CACHE_BASE if compiler.graph.generation.banked_caches else None
     for layer in layers:
         body.extend(set_var(name, layer * size) for name, size in base_variables)
@@ -821,10 +813,10 @@ def _share_repeated_transformer_layers(
             ))
         body.append(call(procedure_name))
         if layer != layers[-1] and carried != output_list:
-            body.extend(copy_list(carried, output_list))
+            body.extend(copy_list(output_list, carried, copy_index))
     final_output_list = output_lists[-1]
     if final_output_list != output_list:
-        body.extend(copy_list(final_output_list, output_list))
+        body.extend(copy_list(output_list, final_output_list, copy_index))
     wrapper = Program(
         "shared_layer_calls",
         variables=(
