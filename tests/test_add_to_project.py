@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import zipfile
 
 import pytest
@@ -11,7 +10,7 @@ import torch
 from torch import nn
 
 from cattorch import ProjectResult, add_to_project, build_project, entrypoint, interface, transpile
-from cattorch.scratch.archive import PROJECT_JSON, read_archive, write_archive
+from cattorch.scratch.archive import PROJECT_JSON, read_archive, read_json, write_archive
 from cattorch.scratch.dsl import append, broadcast_and_wait, clear, for_each, item, length, var
 from cattorch.scratch.emulator import ProjectEmulator
 from cattorch.scratch.globals import _broadcast_references
@@ -20,8 +19,7 @@ FLAG = {"opcode": "event_whenflagclicked", "fields": {}}
 
 
 def project_json(path) -> dict:
-    with zipfile.ZipFile(path) as archive:
-        return json.loads(archive.read(PROJECT_JSON))
+    return read_json(path, PROJECT_JSON)
 
 
 def sprites_of(data) -> list[dict]:

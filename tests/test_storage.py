@@ -1,6 +1,4 @@
-import json
 import math
-import zipfile
 from collections import Counter
 
 import pytest
@@ -37,7 +35,7 @@ from cattorch.scratch.finalize import (
     online_json_size_warning,
 )
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT, shard_sprite_lists
-from sprite_helpers import SpriteEmulator, load_sprite
+from sprite_helpers import SpriteEmulator, load_project, load_sprite
 from storage_reference import build_unpack_program, encode_quantized_values
 
 
@@ -736,8 +734,7 @@ def test_storage_benchmark_bundles_all_variants(tmp_path):
         tmp_path / "storage_suite",
         repeats=2,
     )
-    with zipfile.ZipFile(project_path) as archive:
-        project = json.loads(archive.read("project.json"))
+    project = load_project(project_path)
     assert {target["name"] for target in project["targets"]} == {
         "Stage", "tiny plain-f32", "tiny base92-f32", "tiny base92-f16",
         "tiny base92-int8", "tiny base92-int6", "tiny base92-int4-huffman",

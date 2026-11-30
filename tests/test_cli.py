@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from cattorch.cli import main
-from sprite_helpers import load_sprite
+from sprite_helpers import load_project, load_sprite
 
 MODELS = '''
 import torch
@@ -493,8 +493,7 @@ def test_add_puts_sprites_after_the_projects_own(models, capsys):
     assert report["lists"] == ["net input", "net output", "other input", "other output"]
     assert report["variables"] == ["net status", "other status"]
     assert "net forward" in report["broadcasts"] and report["warnings"] == []
-    with zipfile.ZipFile(models / "out.sb3") as archive:
-        targets = json.loads(archive.read("project.json"))["targets"]
+    targets = load_project(models / "out.sb3")["targets"]
     assert [target["name"] for target in targets] == ["Stage", "Game", "net", "other"]
 
     # A sprite the project has is refused, unless replaced; the output may

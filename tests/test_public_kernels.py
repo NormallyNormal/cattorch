@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import zipfile
 
 import pytest
@@ -12,7 +11,7 @@ import torch.nn as nn
 from cattorch import GenerationProgram, UnsupportedOperationError, transpile, verify
 from cattorch import EntryPoint, ExportProgram, Input, Output
 from cattorch.experimental import Kernel, analyze, build_kernel_benchmark, check_kernel
-from sprite_helpers import SpriteEmulator
+from sprite_helpers import SpriteEmulator, load_project
 from cattorch.scratch import (
     add, append, change_var, clear, div, item, mathop, mul, render, repeat, set_var, sub, var,
 )
@@ -172,7 +171,6 @@ def test_render_shows_the_kernel_body():
 def test_build_kernel_benchmark_compares_builtin_and_kernel(tmp_path):
     model = nn.Mish().eval()
     path = build_kernel_benchmark(MISH, [("mish", model, (torch.randn(8),))], tmp_path / "bench")
-    with zipfile.ZipFile(path) as archive:
-        project = json.loads(archive.read("project.json"))
+    project = load_project(path)
     names = {target["name"] for target in project["targets"]}
     assert {"mish builtin", "mish kernel"} <= names

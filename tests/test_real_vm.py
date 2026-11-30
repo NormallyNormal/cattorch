@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -34,16 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RUNNER = ROOT / "benchmarks" / "run_project_vm.cjs"
 MODULES = ROOT / "benchmarks" / "node_modules"
 
-pytestmark = pytest.mark.vm
-
-
-@pytest.fixture(scope="module", autouse=True)
-def scratch_vm():
-    if shutil.which("node") is None or not (MODULES / "@scratch" / "scratch-vm").is_dir():
-        message = "needs Node.js and `npm ci` in benchmarks/"
-        if os.environ.get("CATTORCH_REQUIRE_VM"):
-            pytest.fail(message)
-        pytest.skip(message)
+pytestmark = [pytest.mark.vm, pytest.mark.usefixtures("scratch_vm")]
 
 
 def run_vm(project, tmp_path, *, answers=(), lists=None, calls=(), flag=True, sprites=()) -> dict:
