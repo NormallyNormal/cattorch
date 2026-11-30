@@ -57,9 +57,9 @@ from cattorch.sprite.procedures import (
     merge_lists_by_name, merge_variables_by_name, remove_canvas_calls,
 )
 from cattorch.config.storage import StorageConfig, quantized_storage
-from cattorch.storage.quantization import (
+from cattorch.storage.quantization import expert_bank_effective_ndims, quantize_model
+from cattorch.storage.provenance import (
     _StaticSourceRecorder, _quantized_list_sources, _storage_quantization_report,
-    expert_bank_effective_ndims, quantize_model,
 )
 from cattorch.storage.static import (
     StoredList, _apply_static_storage, _apply_tied_static_aliases, _deduplicate_static_tensors,

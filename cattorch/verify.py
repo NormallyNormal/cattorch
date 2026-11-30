@@ -24,7 +24,9 @@ from cattorch.capture.frontend import flat_example_inputs, model_failure, tensor
 from cattorch.models.huggingface import prepare_huggingface_models
 from cattorch.models.markers import interface_from_markers
 from cattorch.kernels.registry import default_registry, eval_mode_copy_warning
-from cattorch.storage.quantization import expert_bank_effective_ndims, quantize_model
+from cattorch.storage.quantization import (
+    _canonical_spec, expert_bank_effective_ndims, quantize_model,
+)
 from cattorch.config.quantization import QuantizationConfig
 from cattorch.config.storage import StorageConfig, quantized_storage
 from cattorch.programs.program import (
@@ -41,6 +43,7 @@ from cattorch.scratch.archive import SPRITE_JSON, read_json, read_user_archive
 from cattorch.scratch.emulator import ScratchEmulator
 from cattorch import interface
 from cattorch.interface import FORWARD, OK, input_name, output_name
+from cattorch.storage.computed_weights import _ComputedWeightHooks, _storage_numel
 
 
 def _normalise_inputs(example_inputs):
@@ -203,7 +206,6 @@ def _stored_tensors(model: torch.nn.Module) -> dict[tuple, torch.Tensor]:
     """The tensors a sprite stores matrices of, by a name that survives a
     copy of the model: its parameters, and the weights it computes from
     them as quantization stored them (see ``quantization._ComputedWeightHooks``)."""
-    from cattorch.storage.quantization import _ComputedWeightHooks
 
     found: dict[tuple, torch.Tensor] = {
         ("parameter", name): parameter for name, parameter in model.named_parameters()
@@ -248,7 +250,6 @@ class _StoredUses:
         that hold exactly ``layout``'s values. ``min_quantized_values``
         applies to ``tensor`` as a whole, as it does in export.
         """
-        from cattorch.storage.quantization import _storage_numel
         from cattorch.storage.static import _static_storage_cost, _static_storage_precision
 
         storage, source = self.storage, _storage_numel(tensor)
@@ -288,8 +289,6 @@ class _StoredUseMode(TorchDispatchMode):
         self.substitutes: dict[tuple, torch.Tensor | None] = {}
 
     def _substitute(self, weight: torch.Tensor, orientation: str) -> torch.Tensor | None:
-        from cattorch.storage.quantization import _canonical_spec, _storage_numel
-
         pointer = weight.untyped_storage().data_ptr()
         found = self.by_storage.get(pointer)
         if found is None:

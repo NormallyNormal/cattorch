@@ -28,7 +28,7 @@ from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from cattorch.errors import UnsupportedModelError
-from cattorch.storage.quantization import _parameter_elements
+from cattorch.storage.provenance import _parameter_elements
 from cattorch.capture.frontend import (
     FALLBACK_META, CapturedGraph, capture_model, tensor_output_leaves,
 )
