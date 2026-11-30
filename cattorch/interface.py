@@ -199,7 +199,6 @@ PUBLIC_DATA = frozenset({
     TOKEN_IDS, LOGITS, CACHE_LENGTH, MAX_CONTEXT, TOP_K_VALUES, TOP_K_IDS, TEXT,
     *STORAGE_VARIABLES,
 })
-PUBLIC_BROADCASTS = frozenset(completion(block) for block in PUBLIC_PROCEDURES)
 # A program sprite's blocks besides its entry points'.
 PROGRAM_LIFECYCLE = (INIT, RESET, PREPARE_FOR_SAVE)
 
@@ -275,13 +274,6 @@ def is_public_procedure(name: str, extra: frozenset[str] = frozenset()) -> bool:
 def internal_name(name: str) -> str:
     """The name an internal list, variable or block gets: ``_`` and its name."""
     return name if name.startswith(INTERNAL_PREFIX) else INTERNAL_PREFIX + name
-
-
-def final_data_name(
-    name: str, extra: frozenset[str] = frozenset(), *, is_list: bool = True,
-) -> str:
-    """The name a list or variable has in the finished sprite."""
-    return name if is_public_data(name, extra, is_list=is_list) else internal_name(name)
 
 
 # Only what a project reads or writes to use a sprite is global: every

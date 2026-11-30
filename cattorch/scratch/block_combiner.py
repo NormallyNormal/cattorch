@@ -14,6 +14,7 @@ Usage
     combined = combine(sprite_a, sprite_b)
 """
 
+from cattorch.scratch.remap import remap_ids
 from cattorch.sprite.procedures import chain_tail, detach_root, root_blocks
 
 
@@ -102,12 +103,6 @@ def _merge_slots(primary: dict, secondary: dict) -> tuple[dict, dict[str, str]]:
     return merged, remap
 
 
-def _apply_remap(blocks: dict, var_remap: dict, list_remap: dict) -> dict:
-    """Replace collapsed variable/list IDs in blocks with their winning IDs."""
-    from cattorch.scratch.remap import remap_ids
-    return remap_ids(blocks, {**var_remap, **list_remap})
-
-
 def combine(sprite_a: dict, sprite_b: dict, *, in_place: bool = False) -> dict:
     """
     Chain sprite_b's block chain onto the end of sprite_a's, merging
@@ -148,7 +143,7 @@ def combine(sprite_a: dict, sprite_b: dict, *, in_place: bool = False) -> dict:
     )
 
     # 3. Apply remaps to b's blocks so collapsed IDs point to the winning slots
-    blocks_b = _apply_remap(blocks_b, var_remap, list_remap)
+    blocks_b = remap_ids(blocks_b, {**var_remap, **list_remap})
 
     # 4. Wire the chain: last block of a -> root of b
     blocks_a[last_a]["next"] = root_b

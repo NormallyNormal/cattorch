@@ -67,10 +67,6 @@ STORAGE_VARIANTS = (
 )
 
 
-def _load_sprite(path: Path) -> tuple[dict, dict[str, bytes]]:
-    return read_archive(path)
-
-
 def _input_values(sprite_name: str, example_inputs: tuple[torch.Tensor, ...]) -> dict:
     """The values the sprite's input globals start with, shard by shard, by name."""
     values = {}
@@ -355,7 +351,7 @@ def _export_variant(
         options.pop("fast_config")
     options["kernels"] = (*options["kernels"], *extra_kernels)
     transpile(model, example_inputs, str(base), name=name, optimization=optimization, **options)
-    return _load_sprite(base.with_suffix(".sprite3"))
+    return read_archive(base.with_suffix(".sprite3"))
 
 
 def _stage_settings(repeats: int, warmups: int, comparison: str | None = None) -> dict:

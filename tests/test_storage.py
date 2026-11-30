@@ -24,8 +24,6 @@ from cattorch.storage.codecs import (
     _huffman_prefix_table,
     _length_limited_huffman_lengths,
     build_shared_unpack_program,
-    build_unpack_program,
-    encode_quantized_values,
     quantize_codebook_values,
     quantize_values,
     quantized_storage,
@@ -40,6 +38,7 @@ from cattorch.scratch.finalize import (
 )
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT, shard_sprite_lists
 from sprite_helpers import SpriteEmulator, load_sprite
+from storage_reference import build_unpack_program, encode_quantized_values
 
 
 class TinyLinear(torch.nn.Module):

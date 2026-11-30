@@ -820,14 +820,6 @@ class ScratchEmulator:
             wrapped = index - float(math.floor(index / count)) * count
             self._current_costume = int(wrapped) if abs(wrapped) <= _EXACT_INTEGER else wrapped
 
-    def _eval_input(self, input_spec):
-        """Evaluate a Scratch input specification and return a Python value."""
-        return self._compile_input(input_spec)()
-
-    def _eval_literal(self, spec):
-        """Evaluate a literal value spec like [4, "10"] or [12, "var", "id"]."""
-        return self._compile_literal(spec)()
-
     def _eval_reporter(self, block_id: str):
         """Evaluate a reporter block (one that returns a value)."""
         return self._compile_reporter(block_id)()

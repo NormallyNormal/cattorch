@@ -49,6 +49,7 @@ from cattorch.scratch.dsl import (
     copy_list,
     ask,
     broadcast_and_wait,
+    call,
     change_var,
     clear,
     div,
@@ -378,7 +379,7 @@ class _Builder:
         self.script(target, {
             "opcode": "event_whenbroadcastreceived",
             "fields": {"BROADCAST_OPTION": [text, f"cattorch_message_{text}"]},
-        }, (*_call(procedure),), y=200 * len(self.messages))
+        }, (call(procedure),), y=200 * len(self.messages))
         self.messages += [text, completion(text)]
 
     # ── output ─────────────────────────────────────────────────────────────
@@ -444,12 +445,6 @@ class _Builder:
         text = write_archive(path, project, self.assets, PROJECT_JSON)
         warning = online_json_size_warning(len(text.encode("utf-8")), "project JSON")
         return [] if warning is None else [warning]
-
-
-def _call(procedure: str) -> tuple:
-    from cattorch.scratch.dsl import call
-
-    return (call(procedure),)
 
 
 def _example_values(spec, example) -> list:
@@ -638,7 +633,7 @@ def _generation_project(builder, result, tokenizer, *, max_new_tokens, temperatu
             broadcast_and_wait(message(tokenizer_name, interface.TOKENIZE)),
             *failed(tokenizer_name, interface.TOKENIZE, words_status),
             if_(eq(var(problem), ""), (
-                *_call("_cattorch demo prompt tokens"),
+                call("_cattorch demo prompt tokens"),
                 say(join(var(seed), "...")),
                 set_var(text, ""),
                 broadcast_and_wait(message(name, interface.PREFILL)),
@@ -649,7 +644,7 @@ def _generation_project(builder, result, tokenizer, *, max_new_tokens, temperatu
                 *check,
                 repeat_until(eq(var(done), 1), (
                     append(generated, var(next_token)),
-                    *_call("_cattorch demo generated tokens"),
+                    call("_cattorch demo generated tokens"),
                     broadcast_and_wait(message(tokenizer_name, interface.DETOKENIZE)),
                     *failed(tokenizer_name, interface.DETOKENIZE, words_status),
                     if_(eq(var(problem), ""), (

@@ -40,12 +40,6 @@ def read_logical_list(lists, name: str) -> list:
     return [value for physical in logical_list_names(lists, name) for value in lists[physical]]
 
 
-def write_sprite_list(sprite: dict, name: str, values: list) -> None:
-    entries = {entry[0]: entry for entry in sprite.get("lists", {}).values()}
-    for physical, chunk in logical_list_chunks(entries, name, values):
-        entries[physical][1] = chunk
-
-
 def refresh_data_display_names(blocks: dict, names: Mapping[str, str]) -> None:
     """Write each ID's name next to it wherever ``blocks`` refers to it.
 
