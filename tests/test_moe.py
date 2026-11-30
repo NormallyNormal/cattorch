@@ -10,9 +10,9 @@ from cattorch import (
     CodegenConfig, FastConfig, FastLayerConfig, QuantizationConfig, transpile,
     verify,
 )
-from cattorch.quantization import quantize_model
-from cattorch.fast import prepare_fast_model
-from cattorch.operator_registry import default_registry
+from cattorch.storage.quantization import quantize_model
+from cattorch.models.fast import prepare_fast_model
+from cattorch.kernels.registry import default_registry
 from cattorch.experimental import (
     ExpertFamily, RoutingScores, SparseMoE, StackedSwiGLUMoE, select_routes,
 )

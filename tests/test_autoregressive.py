@@ -1,4 +1,4 @@
-"""Sequence analysis for automatic cached generation (``cattorch.autoregressive``)."""
+"""Sequence analysis for automatic cached generation (``cattorch.capture.autoregressive``)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cattorch import UnsupportedModelError
-from cattorch.autoregressive import (
+from cattorch.capture.autoregressive import (
     analyze_sequence, build_generation_step, build_step_module,
     check_step_equivalence, prepare_sequence_model,
 )
-from cattorch.frontend import capture_model
+from cattorch.capture.frontend import capture_model
 from shared_models import CONTEXT, VOCAB, NanoGPT, NanoMQA, RopeLM, tiny_decoder
 
 

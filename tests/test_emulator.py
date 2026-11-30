@@ -6,7 +6,7 @@ import math
 
 import pytest
 
-from cattorch.util.scratch.emulator import ScratchEmulator
+from cattorch.scratch.emulator import ScratchEmulator
 
 
 def _literal(value):
@@ -191,9 +191,9 @@ def test_item_number_of_uses_scratch_comparison():
 
 
 def test_procedure_arguments_are_local_to_each_call():
-    from cattorch.procedures import _add_warp_procedure
-    from cattorch.util.scratch.dsl import Program, add, append, argument, call, gt, if_
-    from cattorch.util.scratch.finalize_scratch import _compact_internal_display_names
+    from cattorch.sprite.procedures import _add_warp_procedure
+    from cattorch.scratch.dsl import Program, add, append, argument, call, gt, if_
+    from cattorch.scratch.finalize import _compact_internal_display_names
 
     sprite = {"blocks": {}, "variables": {}, "lists": {}, "broadcasts": {}}
     # Counts down from its argument, recording it before and after the call
@@ -219,8 +219,8 @@ def test_procedure_arguments_are_local_to_each_call():
 
 
 def test_stop_this_script_returns_from_the_procedure_running_it():
-    from cattorch.procedures import _add_warp_procedure
-    from cattorch.util.scratch.dsl import Program, append, call, eq, if_
+    from cattorch.sprite.procedures import _add_warp_procedure
+    from cattorch.scratch.dsl import Program, append, call, eq, if_
 
     sprite = {"blocks": {}, "variables": {}, "lists": {}, "broadcasts": {}}
     _add_warp_procedure(sprite, "inner", Program("inner", lists=("seen",), body=(
@@ -340,7 +340,7 @@ def test_switch_costume_follows_scratch_vm(requested, costume):
 
 
 def test_for_each_reads_its_count_before_every_iteration():
-    from cattorch.util.scratch.dsl import Program, append, for_each, if_else, length, lt
+    from cattorch.scratch.dsl import Program, append, for_each, if_else, length, lt
 
     program = Program("grow", lists=("grow",), variables=("k",), list_values={"grow": [1, 2]},
                       body=(for_each("k", length("grow"), (

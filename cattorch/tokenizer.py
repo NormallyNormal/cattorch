@@ -25,13 +25,13 @@ from contextlib import contextmanager
 from typing import Iterator, Sequence
 
 from cattorch import interface
-from cattorch.codegen import CodegenConfig
+from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import collect_warnings, with_warnings
 from cattorch.results import TokenizerResult
-from cattorch.guards import _EPOCH, _add_epoch_procedure, _epoch_current, _overtaken
-from cattorch.procedures import _add_warp_procedure, _merge_variables_by_name, _procedure_mutation
+from cattorch.sprite.guards import _EPOCH, _add_epoch_procedure, _epoch_current, _overtaken
+from cattorch.sprite.procedures import _add_warp_procedure, _merge_variables_by_name, _procedure_mutation
 from cattorch.util.paths import output_file
-from cattorch.util.scratch.dsl import (
+from cattorch.scratch.dsl import (
     Expr,
     Program,
     Statement,
@@ -64,9 +64,9 @@ from cattorch.util.scratch.dsl import (
     switch_costume,
     var,
 )
-from cattorch.util.scratch.finalize_scratch import finalize_sprite
-from cattorch.util.scratch.interface import rename_lists, rename_procedure, rename_variables
-from cattorch.util.scratch.ids import uniquify_data_ids
+from cattorch.scratch.finalize import finalize_sprite
+from cattorch.scratch.symbols import rename_lists, rename_procedure, rename_variables
+from cattorch.scratch.ids import uniquify_data_ids
 
 # The Scratch interface; see ``docs/scratch-interface.md``.
 TEXT_VARIABLE = interface.TEXT
@@ -195,7 +195,7 @@ def _check_codegen(name, codegen) -> None:
     A tokenizer has no layers or loops to generate, so ``CodegenConfig``'s
     ``layer_sharing`` and ``unrolling`` can't apply and raise when set.
     """
-    from cattorch.export_options import validate_export_options
+    from cattorch.config.export_options import validate_export_options
 
     validate_export_options(name=name, codegen=codegen)
     if codegen is not None:

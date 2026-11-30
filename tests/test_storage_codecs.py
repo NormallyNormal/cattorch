@@ -12,10 +12,10 @@ import numpy as np
 import pytest
 import torch
 
-import cattorch.storage as storage_module
+import cattorch.storage.codecs as storage_module
 from cattorch import QuantizationConfig
-from cattorch.quantization import _symmetric_matrix, effective_group_size
-from cattorch.storage import (
+from cattorch.storage.quantization import _symmetric_matrix, effective_group_size
+from cattorch.storage.codecs import (
     BASE92_ALPHABET,
     _encode_bytes,
     _float_bytes,

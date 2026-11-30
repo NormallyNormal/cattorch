@@ -44,7 +44,7 @@ cattorch = "cattorch.cli:main"
 include = ["cattorch*"]
 
 [tool.setuptools.package-data]
-cattorch = ["templates/sprite/*.svg", "py.typed"]
+cattorch = ["projects/templates/sprite/*.svg", "py.typed"]
 
 [tool.ruff]
 target-version = "py311"

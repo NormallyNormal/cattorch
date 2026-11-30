@@ -7,7 +7,7 @@ import zipfile
 
 import pytest
 
-from cattorch.benchmark import (
+from cattorch.projects.benchmark import (
     STORAGE_SIZES, STORAGE_VARIANTS, SUITE_RESULTS, analyze_benchmark,
 )
 

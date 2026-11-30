@@ -18,7 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cattorch import CattorchError, UnsupportedModelError, StorageConfig, transpile, verify
-from cattorch.graph import _prepare_graph
+from cattorch.capture.graph import _prepare_graph
 
 
 class Lambda(nn.Module):
@@ -412,7 +412,7 @@ def test_huggingface_decoder_needs_no_kwargs(tmp_path, kind):
 
 
 def test_huggingface_attention_switches_to_sdpa(tmp_path):
-    from cattorch.huggingface import prepare_huggingface_models
+    from cattorch.models.huggingface import prepare_huggingface_models
 
     model = _tiny_decoder("llama").eval()
     for current in ("eager", "flex_attention"):
@@ -436,7 +436,7 @@ def test_zero_dim_static_tensor(tmp_path):
 
 
 def test_huggingface_defaults_are_noop_without_transformers(tmp_path, monkeypatch):
-    from cattorch.huggingface import prepare_huggingface_models
+    from cattorch.models.huggingface import prepare_huggingface_models
 
     monkeypatch.delitem(sys.modules, "transformers", raising=False)
     assert not prepare_huggingface_models(nn.Linear(4, 4))

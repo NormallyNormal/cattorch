@@ -14,8 +14,8 @@ from cattorch import (
     State,
     UnsupportedModelError, build_project, transpile, verify,
 )
-from cattorch.util.scratch.emulator import ProjectEmulator
-from cattorch.util.scratch.interface import read_logical_list
+from cattorch.scratch.emulator import ProjectEmulator
+from cattorch.scratch.symbols import read_logical_list
 from cattorch.interface import TOKEN_IDS
 from shared_models import GRULM, LSTMLM, RECURRENT_MODELS, recurrent_model, reference_rows
 from sprite_helpers import SpriteEmulator, load_sprite, logits
@@ -393,9 +393,9 @@ def test_states_sharing_one_initial_tensor_each_keep_their_own_list(tmp_path):
 def test_the_reference_check_runs_the_traced_step(monkeypatch, tmp_path):
     # A trace that binds both states to one input must fail the check, not
     # export a wrong sprite: the check runs the traced graph, not the method.
-    import cattorch.frontend
+    import cattorch.capture.frontend
 
-    monkeypatch.setattr(cattorch.frontend, "distinct_example_inputs", lambda *args: args)
+    monkeypatch.setattr(cattorch.capture.frontend, "distinct_example_inputs", lambda *args: args)
     torch.manual_seed(0)
     with pytest.raises(UnsupportedModelError, match="the recurrent step disagrees with forward"):
         export(SharedZerosLSTM().eval(), tmp_path / "merged", reference="forward")
@@ -597,7 +597,7 @@ def test_gptq_calibrates_over_token_sequences(tmp_path):
 
 
 def test_gptq_resets_the_states_between_sequences(monkeypatch, tmp_path):
-    from cattorch import program_runtime
+    from cattorch.programs import runtime as program_runtime
 
     resets = []
     original = program_runtime.ProgramReplay.reset

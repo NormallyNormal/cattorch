@@ -22,8 +22,8 @@ from cattorch import (
     verify,
 )
 from cattorch.transpiler import _prepare_graph
-from cattorch.fast import prepare_fast_matmul_weights, prepare_fast_model
-from cattorch.benchmark import (
+from cattorch.models.fast import prepare_fast_matmul_weights, prepare_fast_model
+from cattorch.projects.benchmark import (
     EXACT_TIMINGS,
     FAST_TIMINGS,
     SUITE_RESULTS,
@@ -32,7 +32,7 @@ from cattorch.benchmark import (
     build_generation_benchmark_suite,
     build_paired_benchmark,
 )
-from cattorch.util.scratch.dsl import (
+from cattorch.scratch.dsl import (
     Program,
     add,
     append,
@@ -49,10 +49,10 @@ from cattorch.util.scratch.dsl import (
     switch_costume,
     var,
 )
-from cattorch.util.instruction import optimized_linear
+from cattorch.kernels import linear as optimized_linear
 from cattorch.interface import TOKEN_IDS
 from shared_models import CachedAttention, CachedLM, CachedMQALM
-from cattorch.util.scratch.globals import global_references
+from cattorch.scratch.globals import global_references
 from sprite_helpers import SpriteEmulator, load_sprite
 
 

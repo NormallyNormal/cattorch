@@ -9,11 +9,11 @@ import torch.nn as nn
 from cattorch import (
     FastConfig, StorageConfig, UnsupportedModelError, UnsupportedOperationError, transpile, verify,
 )
-from cattorch.kernel_api import Kernel, KernelContext, TensorInfo
-from cattorch.operator_registry import default_registry
+from cattorch.kernels.api import Kernel, KernelContext, TensorInfo
+from cattorch.kernels.registry import default_registry
 from cattorch.transpiler import _transpile
 from cattorch.util.argument import Argument
-from cattorch.util.scratch.dsl import (
+from cattorch.scratch.dsl import (
     add,
     append,
     change_var,

@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from cattorch.quantization import QuantizationReport
+    from cattorch.storage.quantization import QuantizationReport
 
 
 @dataclass(frozen=True)
@@ -179,7 +179,7 @@ def generation_result(
     them as a ``TranspileResult`` does.
     """
     from cattorch import interface
-    from cattorch.util.scratch.sharding import SCRATCH_LIST_LIMIT
+    from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 
     if logits is None:
         assert isinstance(result, TranspileResult)

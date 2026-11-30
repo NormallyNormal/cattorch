@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 
 from cattorch import StorageConfig, rotary_embedding, transpile, verify
-from cattorch.frontend import capture_model
+from cattorch.capture.frontend import capture_model
 
 
 class RotaryModel(nn.Module):
@@ -89,7 +89,7 @@ def _half_inputs():
 
 
 def test_rotate_half_is_recognized_as_one_operation():
-    from cattorch.graph import _fuse_rotate_half
+    from cattorch.capture.graph import _fuse_rotate_half
 
     captured = capture_model(HalfRotaryModel(), _half_inputs())
     _fuse_rotate_half(captured.graph)
@@ -98,7 +98,7 @@ def test_rotate_half_is_recognized_as_one_operation():
 
 
 def test_rotate_half_lookalikes_are_left_alone():
-    from cattorch.graph import _fuse_rotate_half
+    from cattorch.capture.graph import _fuse_rotate_half
 
     class Swapped(nn.Module):
         def forward(self, value, cosine, sine):

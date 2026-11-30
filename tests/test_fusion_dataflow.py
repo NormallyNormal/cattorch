@@ -6,13 +6,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cattorch import transpile, verify
-from cattorch.graph import (
+from cattorch.capture.graph import (
     _check_emission_plan,
     _check_fusions,
     _FusionRecord,
     _prepare_graph,
 )
-from cattorch.util.scratch.dataflow import check_list_dataflow
+from cattorch.scratch.dataflow import check_list_dataflow
 
 
 class FunctionModel(nn.Module):

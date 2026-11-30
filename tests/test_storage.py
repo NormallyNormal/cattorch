@@ -14,8 +14,8 @@ from cattorch import (
     transpile,
     verify,
 )
-from cattorch.static_storage import _static_storage_shard_limits
-from cattorch.storage import (
+from cattorch.storage.static import _static_storage_shard_limits
+from cattorch.storage.codecs import (
     BASE92_ALPHABET,
     EncodedList,
     _canonical_huffman_codes,
@@ -32,13 +32,13 @@ from cattorch.storage import (
     encode_values,
     rounded_values,
 )
-from cattorch.util.scratch.dsl import Program, append, delete, item, length, replace
-from cattorch.util.scratch.finalize_scratch import (
+from cattorch.scratch.dsl import Program, append, delete, item, length, replace
+from cattorch.scratch.finalize import (
     SCRATCH_ONLINE_JSON_LIMIT,
     SCRATCH_ONLINE_JSON_WARN_SIZE,
     online_json_size_warning,
 )
-from cattorch.util.scratch.sharding import SCRATCH_LIST_LIMIT, shard_sprite_lists
+from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT, shard_sprite_lists
 from sprite_helpers import SpriteEmulator, load_sprite
 
 
@@ -60,9 +60,9 @@ def _codec_sprite(program):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_integer_codec_grid_checks_every_chunk_and_notices_changes(monkeypatch, dtype):
-    import cattorch.static_storage as static_storage
+    import cattorch.storage.static as static_storage
     from cattorch import QuantizationConfig
-    from cattorch.storage import StorageConfig as Storage, quantized_storage
+    from cattorch.storage.codecs import StorageConfig as Storage, quantized_storage
 
     monkeypatch.setattr(static_storage, "_CODEC_GRID_CHUNK_GROUPS", 2)
     storage = quantized_storage(Storage(), QuantizationConfig(bits=8, group_size=4))
@@ -410,7 +410,7 @@ def test_quantization_scale_rounding_handles_underflow_and_rejects_overflow():
 
 
 def test_emulator_enforces_vanilla_scratch_list_item_limit(monkeypatch):
-    import cattorch.util.scratch.emulator as emulator_module
+    import cattorch.scratch.emulator as emulator_module
 
     monkeypatch.setattr(emulator_module, "SCRATCH_LIST_LIMIT", 2)
     program = Program(
@@ -755,10 +755,10 @@ def test_storage_benchmark_bundles_all_variants(tmp_path):
 def test_int4_huffman_banks_split_when_compressed_stream_exceeds_list_limit():
     import random
 
-    from cattorch.storage import (
+    from cattorch.storage.codecs import (
         BASE92_ALPHABET, EncodedList, _build_banked_unpack_program,
     )
-    from cattorch.util.scratch.sharding import SCRATCH_LIST_LIMIT
+    from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 
     def spec(index, symbols):
         packed = bytes(

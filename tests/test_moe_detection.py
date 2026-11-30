@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from cattorch import GenerationProgram, UnsupportedModelError, transpile, verify
 from cattorch import CustomMoEWarning
-from cattorch.operator_registry import default_registry
+from cattorch.kernels.registry import default_registry
 
 from sprite_helpers import SpriteEmulator, load_sprite, prefill_and_decode
 

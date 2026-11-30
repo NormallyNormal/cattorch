@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from cattorch.util.scratch.emulator import ProjectEmulator
+from cattorch.scratch.emulator import ProjectEmulator
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNNER = ROOT / "benchmarks" / "run_project_vm.cjs"
@@ -87,8 +87,8 @@ def _same(vm_value, emulated) -> bool:
 
 
 def test_mathop_round_and_counts_match_scratch_vm_exactly(tmp_path):
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import (
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import (
         append, change_var, clear, costume_number, div, for_each, gt, if_, item, length, lt,
         mathop, repeat, round_, set_var, switch_costume, var,
     )

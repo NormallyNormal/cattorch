@@ -17,7 +17,7 @@ from cattorch import (
     EntryPoint, ExportProgram, Input, Output, ProgramCall, UnsupportedModelError,
     UnsupportedOperationError, entrypoint, transpile, verify,
 )
-from cattorch.quantization import QuantizationConfig
+from cattorch.storage.quantization import QuantizationConfig
 
 from sprite_helpers import load_emulator
 

@@ -10,23 +10,23 @@ from cattorch import interface
 
 from torch import nn
 
-from cattorch.adapters import ModuleAdapter
-from cattorch.export_options import validate_export_options, validate_model_and_inputs
+from cattorch.models.adapters import ModuleAdapter
+from cattorch.config.export_options import validate_export_options, validate_model_and_inputs
 from cattorch.errors import UnsupportedModelError, UnsupportedOperationError
-from cattorch.fast import FastConfig
-from cattorch.frontend import capture_model, keep_operations
-from cattorch.kernel_api import active_kernel_targets, validate_kernels
-from cattorch.graph import _prepare_graph
-from cattorch.experts import (
+from cattorch.models.fast import FastConfig
+from cattorch.capture.frontend import capture_model, keep_operations
+from cattorch.kernels.api import active_kernel_targets, validate_kernels
+from cattorch.capture.graph import _prepare_graph
+from cattorch.models.experts import (
     ExpertFamily, SparseMoE, StackedSwiGLUMoE, _BankedSparseMoE, _expert_family_context,
 )
-from cattorch.operator_registry import default_registry
-from cattorch.program import ExportProgram, Output
-from cattorch.program_runtime import (
+from cattorch.kernels.registry import default_registry
+from cattorch.programs.program import ExportProgram, Output
+from cattorch.programs.runtime import (
     MethodModule, ModuleState, entry_examples, validate_entry_outputs,
 )
 from cattorch.results import TensorSpec, fallback_warning
-from cattorch.storage import StorageConfig
+from cattorch.storage.codecs import StorageConfig
 
 
 @dataclass(frozen=True)
@@ -102,9 +102,9 @@ def _forward_program(model: nn.Module, example_inputs) -> ExportProgram:
     """``forward`` on tensor inputs, as a one-entry-point program."""
     import torch
 
-    from cattorch.frontend import tensor_output_leaves
+    from cattorch.capture.frontend import tensor_output_leaves
     from cattorch.interface import input_name, output_name
-    from cattorch.program import EntryPoint, Input
+    from cattorch.programs.program import EntryPoint, Input
 
     inputs = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     if not inputs or any(not isinstance(value, torch.Tensor) for value in inputs):
@@ -138,7 +138,7 @@ def analyze(
     (its ``@entrypoint`` methods, or ``forward``'s ``@example_inputs``).
     ``kernels`` are the experimental ``Kernel`` lowerings the export would use.
     """
-    from cattorch.program import GenerationProgram, RecurrentGenerationProgram
+    from cattorch.programs.program import GenerationProgram, RecurrentGenerationProgram
 
     validate_model_and_inputs(model, example_inputs)
     if example_inputs is None:
@@ -168,7 +168,7 @@ def _analyze(model, program, adapters, storage, optimization, kernels) -> Analys
         model, state_names=frozenset(state.name for state in program.states),
     )
     generic_expert_errors = []
-    from cattorch.util.instruction.optimized_moe import expert_program
+    from cattorch.kernels.moe import expert_program
     probed = set()
     for path, module in owned.named_modules():
         # The expert program doesn't depend on how experts are routed.

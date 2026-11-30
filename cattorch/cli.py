@@ -26,7 +26,7 @@ from torch import nn
 from cattorch import __version__
 from cattorch.errors import CattorchError, warn
 from cattorch.util.paths import output_file
-from cattorch.util.scratch.archive import dumps
+from cattorch.scratch.archive import dumps
 
 
 # Exit statuses, documented in docs/projects-and-cli.md.
@@ -159,7 +159,7 @@ def _example_inputs(args, model):
     inputs += [torch.randint(0, args.vocab, shape) for shape in args.tokens]
     if inputs:
         return tuple(inputs)
-    from cattorch.markers import has_entrypoints, marked_example_inputs
+    from cattorch.models.markers import has_entrypoints, marked_example_inputs
 
     if has_entrypoints(model) or marked_example_inputs(model) is not None:
         return None
@@ -312,7 +312,7 @@ def _outputs(output: str | None, name: str) -> _Outputs:
 def _export(args) -> int:
     from cattorch.transpiler import transpile
     from cattorch.verify import verify
-    from cattorch.project import build_project
+    from cattorch.projects.project import build_project
 
     if args.labels is not None and not args.project:
         raise CommandError("--labels needs --project")
@@ -379,8 +379,8 @@ def _generate(args) -> int:
     from cattorch import (
         GenerationProgram, RecurrentGenerationProgram, transpile, transpile_tokenizer,
     )
-    from cattorch.huggingface_recurrent import recurrent_family
-    from cattorch.project import build_project
+    from cattorch.models.huggingface_recurrent import recurrent_family
+    from cattorch.projects.project import build_project
 
     if args.model and args.hf:
         raise CommandError("give MODEL or --hf REPO, not both")
@@ -502,7 +502,7 @@ def _analyze(args) -> int:
     import dataclasses
     import zipfile
 
-    from cattorch.benchmark import analyze_benchmark
+    from cattorch.projects.benchmark import analyze_benchmark
 
     if not Path(args.project).is_file():
         raise CommandError(f"no such file: {args.project}")
@@ -519,7 +519,7 @@ def _analyze(args) -> int:
 def _add(args) -> int:
     import dataclasses
 
-    from cattorch.project import add_to_project
+    from cattorch.projects.project import add_to_project
 
     project = add_to_project(args.project, args.sprites, args.output, replace=args.replace)
     report = dataclasses.asdict(project)

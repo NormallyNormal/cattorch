@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from cattorch.util.scratch.emulator import ProjectEmulator
+from cattorch.scratch.emulator import ProjectEmulator
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 

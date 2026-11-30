@@ -10,7 +10,7 @@ from cattorch import (
     CattorchWarning, CodegenConfig, EntryPoint, ExportProgram, Input, Output,
     QuantizationConfig, QuantizationOverride, transpile, verify,
 )
-from cattorch.quantization import _StaticSourceRecorder
+from cattorch.storage.quantization import _StaticSourceRecorder
 from sprite_helpers import SpriteEmulator, load_emulator, load_sprite
 
 SHARED = CodegenConfig(layer_sharing=True)

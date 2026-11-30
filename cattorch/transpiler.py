@@ -11,13 +11,13 @@ from typing import Any, Callable, Iterable, Literal, NamedTuple, Sequence
 
 import torch
 
-from cattorch.codegen import CodegenConfig
+from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import UnsupportedModelError, collect_warnings, warn, with_warnings
-from cattorch.decompositions import INDEX_BOUND_META
-from cattorch.export_options import validate_export_options, validate_model_and_inputs
-from cattorch.fast import FastConfig, prepare_fast_model
-from cattorch.frontend import flat_example_inputs, keep_operations, tensor_output_leaves
-from cattorch.graph import (
+from cattorch.capture.decompositions import INDEX_BOUND_META
+from cattorch.config.export_options import validate_export_options, validate_model_and_inputs
+from cattorch.models.fast import FastConfig, prepare_fast_model
+from cattorch.capture.frontend import flat_example_inputs, keep_operations, tensor_output_leaves
+from cattorch.capture.graph import (
     _NOOP_OPS,
     _GenerationSpec,
     _GraphInfo,
@@ -27,7 +27,7 @@ from cattorch.graph import (
     _prepare_graph,
     _unsupported_operation,
 )
-from cattorch.graph_transforms import fold_eval_batch_norms
+from cattorch.capture.graph_transforms import fold_eval_batch_norms
 from cattorch.results import (
     GenerationResult,
     ProgramResult,
@@ -37,20 +37,20 @@ from cattorch.results import (
     _tensor_spec as boundary_spec,
     fallback_warning,
 )
-from cattorch.program import (
+from cattorch.programs.program import (
     ExportProgram,
     GenerationProgram,
     ProgramCall,
     RecurrentGenerationProgram,
 )
-from cattorch.adapters import ModuleAdapter
-from cattorch.kernel_api import (
+from cattorch.models.adapters import ModuleAdapter
+from cattorch.kernels.api import (
     Kernel,
     active_kernel_targets,
     validate_kernels,
     warn_unused_kernels,
 )
-from cattorch.quantization import (
+from cattorch.storage.quantization import (
     QuantizationConfig,
     QuantizationReport,
     _StaticSourceRecorder,
@@ -60,22 +60,22 @@ from cattorch.quantization import (
     expert_bank_effective_ndims,
     quantize_model,
 )
-from cattorch.generation_blocks import _finish_generation_prepare, _wrap_generation_lifecycle
-from cattorch.guards import _guard_generation_init, _guard_plain_calls
-from cattorch.layer_sharing import (
+from cattorch.sprite.generation_blocks import _finish_generation_prepare, _wrap_generation_lifecycle
+from cattorch.sprite.guards import _guard_generation_init, _guard_plain_calls
+from cattorch.sprite.layer_sharing import (
     SHARED_LAYER_PROCEDURE,
     _LAYER_CACHE_BASE,
     _graph_layer,
     _share_repeated_transformer_layers,
     layer_sharing_warning,
 )
-from cattorch.procedures import (
+from cattorch.sprite.procedures import (
     _find_procedure_definition,
     _merge_lists_by_name,
     _merge_variables_by_name,
     _remove_canvas_calls,
 )
-from cattorch.sprite import (
+from cattorch.sprite.assemble import (
     _add_input_checks,
     _add_prepare_for_save,
     _gate_chain,
@@ -84,7 +84,7 @@ from cattorch.sprite import (
     _remove_unused,
     _wrap_optimized_lifecycle,
 )
-from cattorch.static_storage import (
+from cattorch.storage.static import (
     StoredList,
     _apply_static_storage,
     _apply_tied_static_aliases,
@@ -97,21 +97,21 @@ from cattorch.interface import (
     BOOLEANS, NUMBERS, OK, PROJECT_OUTPUT, STATUS_VARIABLE, WHOLE_NUMBERS, input_name,
     is_public_data, item_checks, length_checks, output_name, shard_checks,
 )
-from cattorch.storage import StorageConfig, quantized_storage
+from cattorch.storage.codecs import StorageConfig, quantized_storage
 from cattorch.util.argument import Argument
 from cattorch.util.paths import output_file
-from cattorch.operator_registry import (
+from cattorch.kernels.registry import (
     INDEX_MAP_OPS,
     MATMUL_OPS,
     OperatorRegistry,
     default_registry,
 )
-from cattorch.util.instruction.optimized_elementwise import (
+from cattorch.kernels.elementwise import (
     ARITHMETIC_EXPRESSION_KERNEL,
     PAIRED_LINEAR_SWIGLU_KERNEL,
     SWIGLU_KERNEL,
 )
-from cattorch.util.instruction.optimized_linear import (
+from cattorch.kernels.linear import (
     CAUSAL_SCORE_KERNEL,
     CAUSAL_SOFTMAX_KERNEL,
     CAUSAL_VALUE_MATMUL_KERNEL,
@@ -124,35 +124,35 @@ from cattorch.util.instruction.optimized_linear import (
     pruned_matmul_blocks,
     pruned_matmul_kernel,
 )
-from cattorch.util.instruction.optimized_moe import (
+from cattorch.kernels.moe import (
     EXPERT_FAMILY_MOE_KERNEL,
     ROUTED_EXPERTS_KERNEL,
 )
-from cattorch.util.instruction.generic import INDEX_MAP_KERNEL, index_map
-from cattorch.util.instruction.optimized_tensor import (
+from cattorch.kernels.generic import INDEX_MAP_KERNEL, index_map
+from cattorch.kernels.tensor import (
     CAT_KERNEL,
     EMBEDDING_ADD_KERNEL,
     GETITEM_KERNEL,
     STRIDED_SLICE_KERNEL,
 )
 from cattorch.util.scope import ScopeManager
-from cattorch.util.scratch.block_combiner import combine
-from cattorch.util.scratch.block_manager import BlockManager
-from cattorch.util.scratch.finalize_scratch import finalize_sprite
-from cattorch.util.scratch.ids import uniquify_data_ids
-from cattorch.util.scratch.interface import (
+from cattorch.scratch.block_combiner import combine
+from cattorch.scratch.block_manager import BlockManager
+from cattorch.scratch.finalize import finalize_sprite
+from cattorch.scratch.ids import uniquify_data_ids
+from cattorch.scratch.symbols import (
     rename_lists as _rename_lists,
     rename_procedure as _rename_procedure,
 )
-from cattorch.util.scratch.dsl import (
+from cattorch.scratch.dsl import (
     eq,
     if_,
     unroll_factor_limit,
     var,
 )
-from cattorch.util.scratch.sharding import SCRATCH_LIST_LIMIT, ListLayout, shard_sprite_lists
-from cattorch.util.scratch.tensor_adder import TensorAdder
-from cattorch.util.scratch.tensor_replacer import TensorReplacer
+from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT, ListLayout, shard_sprite_lists
+from cattorch.scratch.tensor_adder import TensorAdder
+from cattorch.scratch.tensor_replacer import TensorReplacer
 
 log = logging.getLogger(__name__)
 
@@ -345,7 +345,7 @@ def refuse_runtime_index_checks(nodes, kind: str, sources=None) -> None:
     (``cattorch::check_index``), isn't supported there. ``sources`` names
     the step's inputs by position, the token IDs by default.
     """
-    from cattorch.autoregressive import _module_path
+    from cattorch.capture.autoregressive import _module_path
 
     for node in nodes:
         if node.op == "call_function" and str(node.target) == "cattorch.check_index.default":
@@ -634,7 +634,7 @@ class _Compiler:
         it that way. Any other reader, or a user's kernel for either
         operation, needs the plain layout.
         """
-        from cattorch.operator_registry import default_registry
+        from cattorch.kernels.registry import default_registry
 
         graph = self.graph
         registry, fast, config = graph.registry, graph.fast, graph.fast_config
@@ -1444,7 +1444,7 @@ class _Compiler:
                 static_rhs = candidate
 
         if static_rhs is not None:
-            from cattorch.fast import prepare_fast_matmul_weights
+            from cattorch.models.fast import prepare_fast_matmul_weights
 
             factors = prepare_fast_matmul_weights(
                 static_rhs,
@@ -1984,7 +1984,7 @@ class _Compiler:
 
     def _row_looped(self, instruction, input_lists, target_list, output_row=None) -> dict:
         """Run a one-row kernel once per row of its runtime-length inputs."""
-        from cattorch.util.instruction.row_loop import captured_programs, row_loop
+        from cattorch.kernels.row_loop import captured_programs, row_loop
 
         node = next(node for node in self.graph.nodes if node.name == self.active_node)
         with captured_programs() as programs:
@@ -2276,7 +2276,7 @@ def _transpile_dynamic(
     """Trace one row of the dynamic input, export, and check other lengths."""
     import copy
 
-    from cattorch.dynamic import (
+    from cattorch.capture.dynamic import (
         at_length,
         check_lengths,
         normalize_dynamic,
@@ -2511,7 +2511,7 @@ def _transpile_any(
         # The model describes its own interface with markers.
         model, example_inputs = interface_from_markers(model)
     if isinstance(example_inputs, GenerationProgram) and example_inputs.method is None:
-        from cattorch.markers import generation_method
+        from cattorch.models.markers import generation_method
 
         example_inputs = dataclasses.replace(
             example_inputs, method=generation_method(model) or "forward",
@@ -2520,7 +2520,7 @@ def _transpile_any(
     check_calibration(example_inputs, quantization, calibration)
     check_head_bits(example_inputs, quantization)
     if isinstance(example_inputs, ExportProgram):
-        from cattorch.program_export import transpile_program
+        from cattorch.programs.export import transpile_program
 
         return transpile_program(
             model,
@@ -2544,7 +2544,7 @@ def _transpile_any(
                 f"model has no callable method {example_inputs.method!r}, which "
                 "GenerationProgram(method=...) names"
             )
-        from cattorch.huggingface_recurrent import contains_recurrent_model
+        from cattorch.models.huggingface_recurrent import contains_recurrent_model
 
         family = contains_recurrent_model(model)
         if family is not None:
@@ -2568,7 +2568,7 @@ def _transpile_any(
             registry=registry,
         )
     if isinstance(example_inputs, RecurrentGenerationProgram):
-        from cattorch.recurrent_generation import transpile_recurrent_generation
+        from cattorch.programs.recurrent_generation import transpile_recurrent_generation
 
         return transpile_recurrent_generation(
             model,
@@ -2629,7 +2629,7 @@ def interface_from_markers(model):
     and the inputs its ``ExportProgram``; otherwise the inputs are
     ``forward``'s ``@example_inputs``.
     """
-    from cattorch.markers import has_entrypoints, marked_example_inputs, marked_program
+    from cattorch.models.markers import has_entrypoints, marked_example_inputs, marked_program
 
     if has_entrypoints(model):
         return tuple(marked_program(model))
@@ -2666,7 +2666,7 @@ def _transpile_automatic_generation(
     step is lowered through the generation machinery.
     """
     import copy
-    from cattorch.autoregressive import (
+    from cattorch.capture.autoregressive import (
         EmbeddingLookup,
         GenerationStepModule,
         MethodLeaves,

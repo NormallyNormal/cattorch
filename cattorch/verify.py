@@ -16,28 +16,28 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from cattorch.errors import UnsupportedModelError
-from cattorch.adapters import ModuleAdapter
-from cattorch.export_options import validate_export_options, validate_model_and_inputs
-from cattorch.frontend import flat_example_inputs, model_failure, tensor_output_leaves
-from cattorch.huggingface import prepare_huggingface_models
-from cattorch.operator_registry import default_registry, eval_mode_copy_warning
-from cattorch.quantization import (
+from cattorch.models.adapters import ModuleAdapter
+from cattorch.config.export_options import validate_export_options, validate_model_and_inputs
+from cattorch.capture.frontend import flat_example_inputs, model_failure, tensor_output_leaves
+from cattorch.models.huggingface import prepare_huggingface_models
+from cattorch.kernels.registry import default_registry, eval_mode_copy_warning
+from cattorch.storage.quantization import (
     QuantizationConfig, expert_bank_effective_ndims, quantize_model,
 )
-from cattorch.storage import StorageConfig, quantized_storage
-from cattorch.program import (
+from cattorch.storage.codecs import StorageConfig, quantized_storage
+from cattorch.programs.program import (
     ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram, State,
 )
-from cattorch.program_runtime import program_replay
-from cattorch.graph_transforms import fold_eval_batch_norms
+from cattorch.programs.runtime import program_replay
+from cattorch.capture.graph_transforms import fold_eval_batch_norms
 from cattorch.results import (
     GenerationResult, ProgramCallVerifyResult, ProgramResult, ProgramVerifyResult,
     TranspileResult, VerifyResult, MultiOutputVerifyResult,
 )
 from cattorch.util.paths import output_file
-from cattorch.util.scratch.archive import SPRITE_JSON, read_json, read_user_archive
-from cattorch.util.scratch.emulator import ScratchEmulator
-from cattorch.util.scratch.interface import read_logical_list, write_logical_list
+from cattorch.scratch.archive import SPRITE_JSON, read_json, read_user_archive
+from cattorch.scratch.emulator import ScratchEmulator
+from cattorch.scratch.symbols import read_logical_list, write_logical_list
 from cattorch.interface import FORWARD, OK, STATUS_VARIABLE, input_name, output_name
 
 
@@ -198,8 +198,8 @@ def round_as_stored(
 
 def _stored_values(layout: torch.Tensor, precision: str, storage, sig_figs) -> list:
     """The values storage holds of ``layout`` at ``precision``."""
-    from cattorch.static_storage import _static_storage_group_size
-    from cattorch.storage import rounded_values
+    from cattorch.storage.static import _static_storage_group_size
+    from cattorch.storage.codecs import rounded_values
 
     flat = layout.detach().flatten().tolist()
     if sig_figs is not None:
@@ -217,7 +217,7 @@ def _stored_tensors(model: torch.nn.Module) -> dict[tuple, torch.Tensor]:
     """The tensors a sprite stores matrices of, by a name that survives a
     copy of the model: its parameters, and the weights it computes from
     them as quantization stored them (see ``quantization._ComputedWeightHooks``)."""
-    from cattorch.quantization import _ComputedWeightHooks
+    from cattorch.storage.quantization import _ComputedWeightHooks
 
     found: dict[tuple, torch.Tensor] = {
         ("parameter", name): parameter for name, parameter in model.named_parameters()
@@ -262,8 +262,8 @@ class _StoredUses:
         that hold exactly ``layout``'s values. ``min_quantized_values``
         applies to ``tensor`` as a whole, as it does in export.
         """
-        from cattorch.quantization import _storage_numel
-        from cattorch.static_storage import _static_storage_cost, _static_storage_precision
+        from cattorch.storage.quantization import _storage_numel
+        from cattorch.storage.static import _static_storage_cost, _static_storage_precision
 
         storage, source = self.storage, _storage_numel(tensor)
         candidates = [layout]
@@ -302,7 +302,7 @@ class _StoredUseMode(TorchDispatchMode):
         self.substitutes: dict[tuple, torch.Tensor | None] = {}
 
     def _substitute(self, weight: torch.Tensor, orientation: str) -> torch.Tensor | None:
-        from cattorch.quantization import _canonical_spec, _storage_numel
+        from cattorch.storage.quantization import _canonical_spec, _storage_numel
 
         pointer = weight.untyped_storage().data_ptr()
         found = self.by_storage.get(pointer)
@@ -424,8 +424,8 @@ def _program_reference(
         owned, methods=tuple(entry.method for entry in program.entrypoints),
     )
     if quantization is not None:
-        from cattorch.program_export import _ProgramCalibrationModule, _program_output
-        from cattorch.program_runtime import default_program_calls
+        from cattorch.programs.export import _ProgramCalibrationModule, _program_output
+        from cattorch.programs.runtime import default_program_calls
 
         observed_calls = default_program_calls(program)
         report = quantize_model(
@@ -469,7 +469,7 @@ def _verify_program(
     if calls is not None:
         passes = [(owned, calls)]
     else:
-        from cattorch.program_runtime import default_program_calls
+        from cattorch.programs.runtime import default_program_calls
         calls = default_program_calls(program)
         passes = [(owned, calls)]
         if len(calls) > 1:
@@ -499,7 +499,7 @@ def _program_calls(
     ``tentative`` calls, which the user didn't ask for, stop where the model
     itself can't take the next one, as a read of a state still empty can't.
     """
-    from cattorch.experts import _expert_family_context
+    from cattorch.models.experts import _expert_family_context
 
     # For a marked model, the user's own methods on live buffers.
     replay = program_replay(owned, program)
@@ -579,8 +579,8 @@ class _GenerationReference:
         lossy = _lossy(quantization, storage, sig_figs)
         self.whole: str | None = None
         if isinstance(program, GenerationProgram):
-            from cattorch.autoregressive import MethodLeaves
-            from cattorch.markers import generation_method
+            from cattorch.capture.autoregressive import MethodLeaves
+            from cattorch.models.markers import generation_method
 
             method = program.method or generation_method(model) or "forward"
             if not callable(getattr(model, method, None)):
@@ -612,8 +612,8 @@ class _GenerationReference:
             self.max_context: int | None = program.max_context
             self.states = None
             return
-        from cattorch.huggingface_recurrent import adapt_recurrent_model
-        from cattorch.recurrent_generation import step_program
+        from cattorch.models.huggingface_recurrent import adapt_recurrent_model
+        from cattorch.programs.recurrent_generation import step_program
 
         states, step = program.states, program.step
         owned = model
@@ -709,7 +709,7 @@ def _verify_generation(
         model, program, registry, quantization=quantization, storage=storage, sig_figs=sig_figs,
     )
     # The token IDs the sprite accepts.
-    from cattorch.autoregressive import EmbeddingLookup, lookup_vocabulary
+    from cattorch.capture.autoregressive import EmbeddingLookup, lookup_vocabulary
 
     vocabulary = sprite.vocabulary_size if isinstance(sprite, GenerationResult) else None
     if vocabulary is None:

@@ -327,7 +327,7 @@ def max_context(sprite_path):
 
 def test_generate_detects_a_recurrent_hugging_face_model(models, capsys):
     transformers = pytest.importorskip("transformers")
-    from cattorch.util.scratch.emulator import ProjectEmulator
+    from cattorch.scratch.emulator import ProjectEmulator
 
     save_characters(models / "chars")
     torch.manual_seed(0)
@@ -475,7 +475,7 @@ def test_an_entry_point_failing_on_its_example_exits_without_a_traceback(models,
 
 
 def test_add_puts_sprites_after_the_projects_own(models, capsys):
-    from cattorch.project import _Builder
+    from cattorch.projects.project import _Builder
 
     mine = _Builder()
     game = mine.add_demo_sprite()

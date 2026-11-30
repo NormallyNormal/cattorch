@@ -12,7 +12,7 @@ from torch import nn
 
 from cattorch.interface import TOKEN_IDS
 from cattorch.transpiler import transpile
-from cattorch.util.scratch.emulator import ScratchEmulator
+from cattorch.scratch.emulator import ScratchEmulator
 
 
 def load_sprite(source) -> dict:

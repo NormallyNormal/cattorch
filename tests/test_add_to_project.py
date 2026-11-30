@@ -11,10 +11,10 @@ import torch
 from torch import nn
 
 from cattorch import ProjectResult, add_to_project, build_project, entrypoint, interface, transpile
-from cattorch.util.scratch.archive import PROJECT_JSON, read_archive, write_archive
-from cattorch.util.scratch.dsl import append, broadcast_and_wait, clear, for_each, item, length, var
-from cattorch.util.scratch.emulator import ProjectEmulator
-from cattorch.util.scratch.globals import _broadcast_inputs
+from cattorch.scratch.archive import PROJECT_JSON, read_archive, write_archive
+from cattorch.scratch.dsl import append, broadcast_and_wait, clear, for_each, item, length, var
+from cattorch.scratch.emulator import ProjectEmulator
+from cattorch.scratch.globals import _broadcast_inputs
 
 FLAG = {"opcode": "event_whenflagclicked", "fields": {}}
 
@@ -35,7 +35,7 @@ def user_project(tmp_path, values, *, message="Net Forward", name="mine") -> obj
     (``net forward`` as the user typed it), and copies ``net output`` into
     Game's own list ``game result``. A second sprite, Cat, comes after it.
     """
-    from cattorch.project import _Builder
+    from cattorch.projects.project import _Builder
 
     builder = _Builder()
     builder.global_list("net input", values)
@@ -115,7 +115,7 @@ def test_a_sprite_added_after_the_users_runs_from_their_script(net, tmp_path):
 
 
 def test_the_users_globals_and_messages_are_reused(net, tmp_path):
-    from cattorch.util.scratch.globals import global_references
+    from cattorch.scratch.globals import global_references
 
     _, value, result = net
     path = user_project(tmp_path, value.flatten().tolist())
@@ -198,7 +198,7 @@ def test_replace_swaps_the_sprite_in_its_place(net, tmp_path):
 
 
 def test_a_project_without_sprites_gets_one_to_open_on(net, tmp_path):
-    from cattorch.project import _Builder
+    from cattorch.projects.project import _Builder
 
     _, value, result = net
     empty = tmp_path / "empty.sb3"
