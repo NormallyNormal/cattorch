@@ -35,7 +35,7 @@ from cattorch.scratch.tensor_replacer import TensorReplacer
 from cattorch.sprite.hidden_prefill import _LAYER_TAIL
 from cattorch.sprite.layer_sharing import _LAYER_CACHE_BASE
 from cattorch.sprite.procedures import root_blocks
-from cattorch.storage.codecs import StorageConfig
+from cattorch.config.storage import StorageConfig
 from cattorch.storage.static import _static_storage_shard_limits
 from cattorch.util.argument import Argument
 from cattorch.util.scope import ScopeManager

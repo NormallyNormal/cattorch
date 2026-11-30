@@ -35,7 +35,8 @@ from cattorch.kernels.api import (
 )
 from cattorch.kernels.registry import OperatorRegistry, default_registry
 from cattorch.models.adapters import ModuleAdapter
-from cattorch.models.fast import FastConfig, prepare_fast_model
+from cattorch.models.fast import prepare_fast_model
+from cattorch.config.fast import FastConfig
 from cattorch.models.huggingface_recurrent import contains_recurrent_model
 from cattorch.models.markers import generation_method, interface_from_markers
 from cattorch.programs.export import transpile_program
@@ -43,7 +44,7 @@ from cattorch.programs.program import ExportProgram, GenerationProgram, Recurren
 from cattorch.programs.recurrent_generation import transpile_recurrent_generation
 from cattorch.results import GenerationResult, ProgramResult, TranspileResult, generation_result
 from cattorch.sprite.layer_sharing import layer_sharing_warning
-from cattorch.storage.codecs import StorageConfig
+from cattorch.config.storage import StorageConfig
 from cattorch.storage.quantization import quantize_model
 from cattorch.util.paths import output_file
 from cattorch.verify import verify

@@ -8,11 +8,11 @@ from cattorch.config.codegen import CodegenConfig
 from cattorch.config.quantization import QuantizationConfig
 from cattorch.interface import check_export_name
 from cattorch.models.adapters import ModuleAdapter
-from cattorch.models.fast import FastConfig
+from cattorch.config.fast import FastConfig
 from cattorch.programs.program import (
     ExportProgram, GenerationProgram, ProgramCall, RecurrentGenerationProgram,
 )
-from cattorch.storage.codecs import StorageConfig
+from cattorch.config.storage import StorageConfig
 from cattorch.util.validation import is_int
 
 

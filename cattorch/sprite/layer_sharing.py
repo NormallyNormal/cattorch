@@ -21,7 +21,7 @@ import torch
 from cattorch.sprite.procedures import (
     add_definition, chain_tail, detach_root, merge_variables_by_name, root_blocks, suffix_ids,
 )
-from cattorch.storage.codecs import StorageConfig
+from cattorch.config.storage import StorageConfig
 from cattorch.scratch.dsl import (
     Program, call, copy_list, set_var, var,
 )

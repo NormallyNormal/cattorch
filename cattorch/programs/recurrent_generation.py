@@ -24,7 +24,7 @@ from cattorch.capture.autoregressive import (
 )
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import UnsupportedModelError
-from cattorch.models.fast import FastConfig
+from cattorch.config.fast import FastConfig
 from cattorch.capture.frontend import capture_model, tensor_output_leaves
 from cattorch.models.huggingface_recurrent import (
     adapt_recurrent_model, find_recurrent_model, version_hint,
@@ -43,7 +43,7 @@ from cattorch.results import GenerationResult, generation_result
 from cattorch.sprite.generation_blocks import _add_generation_blocks, _finish_generation_prepare
 from cattorch.sprite.guards import _guard_generation_init
 from cattorch.sprite.procedures import add_warp_procedure, remove_completion_broadcast
-from cattorch.storage.codecs import StorageConfig
+from cattorch.config.storage import StorageConfig
 from cattorch.scratch.dsl import Program, call, eq, if_, set_var, var
 from cattorch.scratch.symbols import rename_list, rename_procedure, rename_variable
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT

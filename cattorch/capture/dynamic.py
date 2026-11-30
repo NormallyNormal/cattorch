@@ -30,7 +30,7 @@ def reproducible_export(*, optimization, quantization, fast_config=None, registr
         return False
     if optimization == "exact":
         return True
-    from cattorch.models.fast import FastConfig
+    from cattorch.config.fast import FastConfig
     from cattorch.kernels.registry import default_registry
 
     config = fast_config or FastConfig()
@@ -81,7 +81,7 @@ def fast_reference(optimization, fast_config):
     """A context in which PyTorch computes as the export's kernels do."""
     import contextlib
 
-    from cattorch.models.fast import FastConfig
+    from cattorch.config.fast import FastConfig
 
     if optimization != "fast":
         return contextlib.nullcontext()
@@ -199,7 +199,7 @@ def _stored_values_model(
     """
     from cattorch.capture.graph_transforms import fold_eval_batch_norms
     from cattorch.storage.quantization import quantize_model
-    from cattorch.storage.codecs import StorageConfig
+    from cattorch.config.storage import StorageConfig
     from cattorch.verify import round_as_stored
 
     owned = copy.deepcopy(model).eval()
@@ -388,7 +388,7 @@ def _entry_reference(
     gptq_reference, gptq_report,
 ):
     """``(reference model, whether the check reproduces the export)``."""
-    from cattorch.storage.codecs import StorageConfig
+    from cattorch.config.storage import StorageConfig
     from cattorch.verify import _program_reference, round_as_stored
 
     exact = reproducible_export(

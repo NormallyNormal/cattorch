@@ -20,8 +20,8 @@ from cattorch import interface
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import warn
 from cattorch.config.export_options import validate_export_options, validate_model_and_inputs
-from cattorch.models.fast import FastConfig
-from cattorch.storage.codecs import StorageConfig
+from cattorch.config.fast import FastConfig
+from cattorch.config.storage import StorageConfig
 from cattorch.config.quantization import QuantizationConfig
 from cattorch.programs.program import GenerationProgram, RecurrentGenerationProgram
 from cattorch.projects.templates.template import TEMPLATE_DIR

@@ -28,9 +28,12 @@ def test_modules_that_became_packages_keep_their_names():
     from cattorch.sprite import assemble
     from cattorch.storage import codecs
 
-    with pytest.warns(DeprecationWarning, match="cattorch.storage.codecs.StorageConfig"):
+    with pytest.warns(DeprecationWarning, match="cattorch.config.storage.StorageConfig"):
         from cattorch.storage import StorageConfig
-    assert StorageConfig is cattorch.StorageConfig is codecs.StorageConfig
+    assert StorageConfig is cattorch.StorageConfig
+    with pytest.warns(DeprecationWarning, match="cattorch.storage.codecs.encode_values"):
+        from cattorch.storage import encode_values
+    assert encode_values is codecs.encode_values
     with pytest.warns(DeprecationWarning, match="cattorch.sprite.assemble"):
         from cattorch.sprite import _remove_unused
     assert _remove_unused is assemble._remove_unused

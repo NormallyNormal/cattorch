@@ -26,7 +26,7 @@ from cattorch.models.markers import interface_from_markers
 from cattorch.kernels.registry import default_registry, eval_mode_copy_warning
 from cattorch.storage.quantization import expert_bank_effective_ndims, quantize_model
 from cattorch.config.quantization import QuantizationConfig
-from cattorch.storage.codecs import StorageConfig, quantized_storage
+from cattorch.config.storage import StorageConfig, quantized_storage
 from cattorch.programs.program import (
     ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram, State,
 )

@@ -123,14 +123,15 @@ def install() -> None:
         sys.meta_path.append(_MovedFinder())
 
 
-def moved_attribute(package: str, new: str, name: str):
-    """A name of the module that was ``package`` in 1.0.0, now a package: found in ``new``."""
-    if name.startswith("__"):
-        raise AttributeError(f"module {package!r} has no attribute {name!r}")
-    module = importlib.import_module(new)
-    try:
-        value = getattr(module, name)
-    except AttributeError:
-        raise AttributeError(f"module {package!r} has no attribute {name!r}") from None
-    _warn(f"{package}.{name}", f"{new}.{name}")
-    return value
+def moved_attribute(package: str, new: str | tuple[str, ...], name: str):
+    """A name of the module that was ``package`` in 1.0.0, now a package: found in ``new``,
+    the module its names moved to, or in the first of several that has it."""
+    if not name.startswith("__"):
+        for module_name in (new,) if isinstance(new, str) else new:
+            try:
+                value = getattr(importlib.import_module(module_name), name)
+            except AttributeError:
+                continue
+            _warn(f"{package}.{name}", f"{module_name}.{name}")
+            return value
+    raise AttributeError(f"module {package!r} has no attribute {name!r}")

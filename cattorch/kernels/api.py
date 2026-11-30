@@ -48,7 +48,7 @@ from typing import Callable
 import torch
 
 from cattorch.errors import warn
-from cattorch.models.fast import FastConfig
+from cattorch.config.fast import FastConfig
 from cattorch.util.argument import Argument
 from cattorch.scratch.dsl import Program, Statement
 

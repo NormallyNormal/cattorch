@@ -13,7 +13,7 @@ from torch import nn
 from cattorch.models.adapters import ModuleAdapter
 from cattorch.config.export_options import validate_export_options, validate_model_and_inputs
 from cattorch.errors import UnsupportedModelError, UnsupportedOperationError
-from cattorch.models.fast import FastConfig
+from cattorch.config.fast import FastConfig
 from cattorch.capture.frontend import capture_model, keep_operations
 from cattorch.kernels.api import active_kernel_targets, validate_kernels
 from cattorch.models.markers import interface_from_markers
@@ -27,7 +27,7 @@ from cattorch.programs.runtime import (
     MethodModule, ModuleState, entry_examples, validate_entry_outputs,
 )
 from cattorch.results import TensorSpec, fallback_warning
-from cattorch.storage.codecs import StorageConfig
+from cattorch.config.storage import StorageConfig
 
 
 @dataclass(frozen=True)

@@ -14,20 +14,11 @@ from cattorch import (
 )
 from cattorch.storage.static import _static_storage_shard_limits
 from cattorch.storage.codecs import (
-    BASE92_ALPHABET,
-    EncodedList,
-    _canonical_huffman_codes,
-    _encode_bytes,
-    _encode_huffman_symbols,
-    _huffman_prefix_table,
-    _length_limited_huffman_lengths,
-    build_shared_unpack_program,
-    quantize_codebook_values,
-    quantize_values,
-    quantized_storage,
-    encode_values,
-    rounded_values,
+    BASE92_ALPHABET, EncodedList, _canonical_huffman_codes, _encode_bytes, _encode_huffman_symbols,
+    _huffman_prefix_table, _length_limited_huffman_lengths, build_shared_unpack_program,
+    quantize_codebook_values, quantize_values, encode_values, rounded_values,
 )
+from cattorch.config.storage import quantized_storage
 from cattorch.scratch.dsl import Program, append, delete, item, length, replace
 from cattorch.scratch.finalize import (
     SCRATCH_ONLINE_JSON_LIMIT,
@@ -59,7 +50,7 @@ def _codec_sprite(program):
 def test_integer_codec_grid_checks_every_chunk_and_notices_changes(monkeypatch, dtype):
     import cattorch.storage.static as static_storage
     from cattorch import QuantizationConfig
-    from cattorch.storage.codecs import StorageConfig as Storage, quantized_storage
+    from cattorch.config.storage import StorageConfig as Storage, quantized_storage
 
     monkeypatch.setattr(static_storage, "_CODEC_GRID_CHUNK_GROUPS", 2)
     storage = quantized_storage(Storage(), QuantizationConfig(bits=8, group_size=4))

@@ -12,7 +12,7 @@ from typing import Callable, Literal, NamedTuple
 import torch
 
 from cattorch.errors import UnsupportedModelError, UnsupportedOperationError
-from cattorch.models.fast import FastConfig
+from cattorch.config.fast import FastConfig
 from cattorch.capture.frontend import (
     FALLBACK_META, CapturedGraph, capture_model, flat_example_inputs,
 )

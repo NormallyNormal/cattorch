@@ -10,7 +10,7 @@ from typing import Callable, Iterable, Literal, cast
 
 import torch
 
-from cattorch.models.fast import FastConfig
+from cattorch.config.fast import FastConfig
 from cattorch.models.huggingface import (
     convert_huggingface_experts, is_huggingface_experts, prepare_huggingface_models,
 )

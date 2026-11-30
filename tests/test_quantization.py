@@ -1040,7 +1040,7 @@ def test_quantized_values_are_a_fixed_point_of_the_storage_codec(bits, scale_pre
     # used to leave a group's largest code one short and storage then
     # rejected the whole tensor.
     from cattorch.storage.static import _check_integer_codec_grid
-    from cattorch.storage.codecs import StorageConfig, quantized_storage
+    from cattorch.config.storage import StorageConfig, quantized_storage
 
     generator = torch.Generator().manual_seed(bits)
     low = -150 if scale_precision == "float32" else -30

@@ -17,8 +17,8 @@ from cattorch.tokenizer import (
     SentencePieceBPETokenizer,
     transpile_tokenizer,
 )
-from cattorch.models.fast import FastConfig, FastLayerConfig
-from cattorch.storage.codecs import StorageConfig
+from cattorch.config.fast import FastConfig, FastLayerConfig
+from cattorch.config.storage import StorageConfig
 from cattorch.config.quantization import (
     QuantizationConfig, QuantizationOverride, QuantizationReport, TensorQuantizationReport,
 )

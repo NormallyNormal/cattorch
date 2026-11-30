@@ -17,7 +17,8 @@ from cattorch.models.adapters import ModuleAdapter
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import UnsupportedModelError
 from cattorch.config.export_options import validate_export_options
-from cattorch.models.fast import FastConfig, prepare_fast_model
+from cattorch.models.fast import prepare_fast_model
+from cattorch.config.fast import FastConfig
 from cattorch.capture.graph import JointLengthError
 from cattorch.capture.graph_transforms import fold_eval_batch_norms
 from cattorch.compiler.input_checks import _checked_index_inputs, refuse_runtime_index_checks
@@ -39,7 +40,7 @@ from cattorch.interface import STATUS_VARIABLE, input_name, is_public_data, outp
 from cattorch.sprite.layer_sharing import (
     NO_REPEATED_LAYERS, NO_REPEATED_LAYERS_IN_PROGRAM, layer_sharing_warning,
 )
-from cattorch.storage.codecs import StorageConfig, quantized_storage
+from cattorch.config.storage import StorageConfig, quantized_storage
 from cattorch.sprite.guards import (
     _BUSY, _EPOCH, _add_epoch_procedure, _epoch_current, _init_outcome, _overtaken,
     _stop_overtaken_decoding,

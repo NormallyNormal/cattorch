@@ -27,7 +27,8 @@ from cattorch.config.quantization import (
 )
 from cattorch.interface import PROJECT_OUTPUT, input_name, is_public_data, output_name
 from cattorch.kernels.registry import OperatorRegistry, default_registry
-from cattorch.models.fast import FastConfig, prepare_fast_model
+from cattorch.models.fast import prepare_fast_model
+from cattorch.config.fast import FastConfig
 from cattorch.results import (
     TensorSpec, TranspileResult, _tensor_spec as boundary_spec, fallback_warning,
 )
@@ -55,7 +56,7 @@ from cattorch.sprite.layer_sharing import (
 from cattorch.sprite.procedures import (
     merge_lists_by_name, merge_variables_by_name, remove_canvas_calls,
 )
-from cattorch.storage.codecs import StorageConfig, quantized_storage
+from cattorch.config.storage import StorageConfig, quantized_storage
 from cattorch.storage.quantization import (
     _StaticSourceRecorder, _quantized_list_sources, _storage_quantization_report,
     expert_bank_effective_ndims, quantize_model,

@@ -2,7 +2,7 @@
 
 
 def __getattr__(name: str):
-    # cattorch.storage was a module in 1.0.0; its names are in cattorch.storage.codecs.
+    # cattorch.storage was a module in 1.0.0; its names are in these modules.
     from cattorch._compat import moved_attribute
 
-    return moved_attribute(__name__, "cattorch.storage.codecs", name)
+    return moved_attribute(__name__, ("cattorch.config.storage", "cattorch.storage.codecs"), name)
