@@ -18,8 +18,8 @@ from cattorch import interface
 from cattorch.sprite.guards import _BUSY, _EPOCH, _add_epoch_procedure, _epoch_current
 from cattorch.interface import STATUS_VARIABLE
 from cattorch.sprite.procedures import (
-    _add_to_procedure, _add_warp_procedure, _find_procedure_definition, _merge_lists_by_name,
-    _merge_variables_by_name, _used_lists,
+    add_to_procedure, add_warp_procedure, find_procedure_definition, merge_lists_by_name,
+    merge_variables_by_name, used_lists,
 )
 from cattorch.scratch.dsl import (
     Program, append, broadcast_and_wait, call, change_var, clear, copy_list, eq, for_each, gt, if_,
@@ -224,7 +224,7 @@ def _add_generation_blocks(
     buffer = interface.PREFILL_BUFFER
     top_k_lists = (_TOP_K_VALUES, _TOP_K_IDS) if top_k is not None else ()
     if top_k is not None:
-        sprite = _add_warp_procedure(
+        sprite = add_warp_procedure(
             sprite,
             _TOP_K_PROCEDURE,
             (
@@ -247,7 +247,7 @@ def _add_generation_blocks(
             *(clear(name) for name in reset_lists),
         ),
     )
-    sprite = _add_warp_procedure(sprite, reset, reset_program, x=640, y=0)
+    sprite = add_warp_procedure(sprite, reset, reset_program, x=640, y=0)
 
     current = _epoch_current()
     ok = eq(var(STATUS_VARIABLE), interface.OK)
@@ -368,11 +368,11 @@ def _add_generation_blocks(
             if entry[0] == interface.PROJECT_OUTPUT:
                 entry[1] = 1
     if top_k_lists:
-        _merge_lists_by_name(sprite, set(top_k_lists))
+        merge_lists_by_name(sprite, set(top_k_lists))
 
     # Splice the guard and bookkeeping in after the step's automatic init check.
     blocks = sprite["blocks"]
-    step_def = _find_procedure_definition(sprite, step)
+    step_def = find_procedure_definition(sprite, step)
     init_check = blocks[step_def]["next"]
     old_root = blocks[init_check]["next"]
     suffix = uuid.uuid4().hex[:8]
@@ -473,7 +473,7 @@ def _add_generation_blocks(
         )
     blocks[terminal]["next"] = tail
     # Reset also resets public state variables.
-    reset_def = _find_procedure_definition(sprite, reset)
+    reset_def = find_procedure_definition(sprite, reset)
     reset_root = blocks[reset_def]["next"]
     reset_status = f"{prefix}_reset_status"
     reset_length = f"{prefix}_reset_length"
@@ -491,7 +491,7 @@ def _add_generation_blocks(
         "shadow": False, "topLevel": False,
     }
     blocks[reset_root]["parent"] = reset_length
-    _merge_variables_by_name(sprite, {STATUS_VARIABLE})
+    merge_variables_by_name(sprite, {STATUS_VARIABLE})
     return sprite
 
 
@@ -534,7 +534,7 @@ def _finish_generation_prepare(sprite: dict, reset: str) -> None:
     ]
     # The step's own lists and the prompt's copy hold only what the last call
     # left; the reset that follows refills the states.
-    used = _used_lists(sprite)
+    used = used_lists(sprite)
     # What prepare for save, and the procedures it calls, clear already.
     blocks = sprite["blocks"]
     cleared: set[str] = set()
@@ -545,7 +545,7 @@ def _finish_generation_prepare(sprite: dict, reset: str) -> None:
             continue
         seen.add(procedure)
         try:
-            current = blocks[_find_procedure_definition(sprite, procedure)].get("next")
+            current = blocks[find_procedure_definition(sprite, procedure)].get("next")
         except ValueError:
             continue
         while current is not None:
@@ -560,10 +560,10 @@ def _finish_generation_prepare(sprite: dict, reset: str) -> None:
         if not entry[1] and entry[0] in used and entry[0] not in cleared
         and entry[0] not in (interface.TOKEN_IDS, *outputs)
     ]
-    _add_to_procedure(sprite, prepare, Program(
+    add_to_procedure(sprite, prepare, Program(
         "generation_prepare_start", variables=(_EPOCH,), body=(change_var(_EPOCH, 1),),
     ), first=True)
-    _add_to_procedure(sprite, prepare, Program(
+    add_to_procedure(sprite, prepare, Program(
         "generation_prepare_end", variables=(_BUSY, STATUS_VARIABLE),
         lists=(*outputs, *working), body=(
             *(clear(name) for name in dict.fromkeys(working)),

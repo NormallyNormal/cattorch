@@ -42,7 +42,7 @@ from cattorch.storage.quantization import QuantizationConfig
 from cattorch.results import GenerationResult, generation_result
 from cattorch.sprite.generation_blocks import _add_generation_blocks, _finish_generation_prepare
 from cattorch.sprite.guards import _guard_generation_init
-from cattorch.sprite.procedures import _add_warp_procedure, _remove_completion_broadcast
+from cattorch.sprite.procedures import add_warp_procedure, remove_completion_broadcast
 from cattorch.storage.codecs import StorageConfig
 from cattorch.scratch.dsl import Program, call, eq, if_, set_var, var
 from cattorch.scratch.symbols import rename_list, rename_procedure, rename_variable
@@ -194,7 +194,7 @@ def _generation_interface(
         # Like a GenerationProgram: no notification per step, and the
         # program's reset and prepare for save become generation's.
         completion = assembly.names[interface.completion(interface.entry_procedure(_ENTRY))]
-        _remove_completion_broadcast(sprite, completion)
+        remove_completion_broadcast(sprite, completion)
         sprite["broadcasts"] = {
             identifier: message for identifier, message in sprite["broadcasts"].items()
             if message != completion
@@ -202,15 +202,15 @@ def _generation_interface(
         # The program's reset restores the initial states; generation's
         # reset also clears the outputs and counters.
         rename_procedure(sprite, interface.RESET, _RESTORE)
-        _remove_completion_broadcast(sprite, interface.completion(interface.RESET))
-        _remove_completion_broadcast(sprite, interface.completion(interface.PREPARE_FOR_SAVE))
-        _remove_completion_broadcast(sprite, interface.completion(interface.INIT))
+        remove_completion_broadcast(sprite, interface.completion(interface.RESET))
+        remove_completion_broadcast(sprite, interface.completion(interface.PREPARE_FOR_SAVE))
+        remove_completion_broadcast(sprite, interface.completion(interface.INIT))
         rename_variable(sprite, interface.entry_initialized(_ENTRY), interface.INITIALIZED_VARIABLE)
 
         top_k_lists = (
             (interface.TOP_K_VALUES, interface.TOP_K_IDS) if program.top_k is not None else ()
         )
-        _add_warp_procedure(
+        add_warp_procedure(
             sprite,
             interface.TOKEN_STEP,
             Program(

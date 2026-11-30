@@ -34,7 +34,7 @@ from cattorch.results import (
     BoundedDimension, GenerationResult, ProgramResult, ProjectResult, TokenizerResult,
     TranspileResult,
 )
-from cattorch.sprite.procedures import _add_warp_procedure
+from cattorch.sprite.procedures import add_warp_procedure
 from cattorch.projects.templates.template import TEMPLATE_DIR
 from cattorch.scratch.archive import (
     PROJECT_JSON, SPRITE_JSON, read_archive, read_user_archive, write_archive,
@@ -308,7 +308,7 @@ class _Builder:
             name.replace(" ", "_"), lists=lists, variables=variables, body=body,
         )
         before = {section: set(target.get(section, {})) for section in ("lists", "variables")}
-        _add_warp_procedure(target, name, program, x=-800, y=200 * len(target["blocks"]) % 4000)
+        add_warp_procedure(target, name, program, x=-800, y=200 * len(target["blocks"]) % 4000)
         added = {
             section: {
                 identifier: entry for identifier, entry in target[section].items()

@@ -191,19 +191,19 @@ def test_item_number_of_uses_scratch_comparison():
 
 
 def test_procedure_arguments_are_local_to_each_call():
-    from cattorch.sprite.procedures import _add_warp_procedure
+    from cattorch.sprite.procedures import add_warp_procedure
     from cattorch.scratch.dsl import Program, add, append, argument, call, gt, if_
     from cattorch.scratch.finalize import _compact_internal_display_names
 
     sprite = {"blocks": {}, "variables": {}, "lists": {}, "broadcasts": {}}
     # Counts down from its argument, recording it before and after the call
     # inside, which has its own.
-    _add_warp_procedure(sprite, "count %s", Program("count", lists=("seen",), body=(
+    add_warp_procedure(sprite, "count %s", Program("count", lists=("seen",), body=(
         append("seen", argument("n")),
         if_(gt(argument("n"), 0), (call("count %s", n=add(argument("n"), -1)),)),
         append("seen", argument("n")),
     )), x=0, y=0, arguments=("n",))
-    _add_warp_procedure(sprite, "run", Program("run", lists=("seen",), body=(
+    add_warp_procedure(sprite, "run", Program("run", lists=("seen",), body=(
         call("count %s", n=2), append("seen", argument("n")),
     )), x=0, y=200)
     _compact_internal_display_names(
@@ -219,14 +219,14 @@ def test_procedure_arguments_are_local_to_each_call():
 
 
 def test_stop_this_script_returns_from_the_procedure_running_it():
-    from cattorch.sprite.procedures import _add_warp_procedure
+    from cattorch.sprite.procedures import add_warp_procedure
     from cattorch.scratch.dsl import Program, append, call, eq, if_
 
     sprite = {"blocks": {}, "variables": {}, "lists": {}, "broadcasts": {}}
-    _add_warp_procedure(sprite, "inner", Program("inner", lists=("seen",), body=(
+    add_warp_procedure(sprite, "inner", Program("inner", lists=("seen",), body=(
         append("seen", 1), if_(eq(1, 1), (append("seen", "stop here"),)), append("seen", 2),
     )), x=0, y=0)
-    _add_warp_procedure(sprite, "outer", Program("outer", lists=("seen",), body=(
+    add_warp_procedure(sprite, "outer", Program("outer", lists=("seen",), body=(
         call("inner"), append("seen", 3),
     )), x=0, y=200)
     stop = next(

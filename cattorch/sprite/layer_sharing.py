@@ -18,7 +18,7 @@ import uuid
 import numpy as np
 import torch
 
-from cattorch.sprite.procedures import _merge_variables_by_name, _procedure_mutation
+from cattorch.sprite.procedures import merge_variables_by_name, procedure_mutation
 from cattorch.storage.codecs import StorageConfig
 from cattorch.scratch.dsl import (
     Program, call, copy_list, set_var, var,
@@ -784,7 +784,7 @@ def _share_repeated_transformer_layers(
     blocks[prototype] = {
         "opcode": "procedures_prototype", "next": None, "parent": definition,
         "inputs": {}, "fields": {}, "shadow": True, "topLevel": False,
-        "mutation": _procedure_mutation(procedure_name, warp=True),
+        "mutation": procedure_mutation(procedure_name, warp=True),
     }
     blocks[starts[0]]["parent"] = definition
     blocks[starts[0]]["topLevel"] = False
@@ -856,7 +856,7 @@ def _share_repeated_transformer_layers(
         sprite["blocks"][wrapper_root].get("topLevel"),
     )
     if cache_base is not None:
-        _merge_variables_by_name(sprite, {cache_base})
+        merge_variables_by_name(sprite, {cache_base})
     if layer_tail is not None:
-        _merge_variables_by_name(sprite, set(layer_tail))
+        merge_variables_by_name(sprite, set(layer_tail))
     return None

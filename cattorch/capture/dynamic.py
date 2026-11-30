@@ -833,7 +833,7 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
     ``_unit_inputs`` gives it, around the new forward. The sprite is changed
     in place and returned.
     """
-    from cattorch.sprite.procedures import _add_warp_procedure, _procedure_mutation
+    from cattorch.sprite.procedures import add_warp_procedure, procedure_mutation
     from cattorch.scratch.dsl import (
         Program, add, append, call, change_var, clear, copy_list, div, for_each, item, length, mul,
         set_var, var,
@@ -878,14 +878,14 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
         lists=(public_input, private_input, *(entry for pair in outputs for entry in pair)),
         body=body,
     )
-    sprite = _add_warp_procedure(sprite, FORWARD, program, x=640, y=40)
+    sprite = add_warp_procedure(sprite, FORWARD, program, x=640, y=40)
     # The loose forward block on the canvas runs the public block.
     for block in sprite["blocks"].values():
         if (
             block.get("opcode") == "procedures_call" and block.get("topLevel")
             and block["mutation"].get("proccode") == "_cattorch forward unit"
         ):
-            block["mutation"] = _procedure_mutation(FORWARD)
+            block["mutation"] = procedure_mutation(FORWARD)
     return sprite
 
 

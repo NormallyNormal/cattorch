@@ -83,8 +83,8 @@ from collections.abc import Sequence
 from cattorch import interface
 from cattorch.interface import STATUS_VARIABLE
 from cattorch.sprite.procedures import (
-    _add_argument_reporters, _add_to_procedure, _add_warp_procedure, _find_procedure_definition,
-    _owning_definitions, _procedure_arguments, _procedure_mutation,
+    add_argument_reporters, add_to_procedure, add_warp_procedure, find_procedure_definition,
+    owning_definitions, procedure_arguments, procedure_mutation,
 )
 from cattorch.scratch.dsl import (
     Program, Statement, argument, argument_id, broadcast_and_wait, call, change_var,
@@ -144,7 +144,7 @@ def _add_epoch_procedure(
     ``variables`` and ``lists`` are what those two use. The block ends,
     whatever happened, with a ``broadcast and wait`` of ``completion``.
     """
-    sprite = _add_warp_procedure(
+    sprite = add_warp_procedure(
         sprite, _epoch_procedure(name), body, x=x + 320, y=y, arguments=("epoch",),
     )
     return _add_epoch_entry(
@@ -174,7 +174,7 @@ def _add_epoch_entry(
     public = Program(
         program_name, variables=dict.fromkeys(variables), lists=lists, body=body,
     )
-    return _add_warp_procedure(sprite, name, public, x=x, y=y)
+    return add_warp_procedure(sprite, name, public, x=x, y=y)
 
 
 def _take_epoch_argument(blocks: dict, definition: str, new: str) -> str:
@@ -184,18 +184,18 @@ def _take_epoch_argument(blocks: dict, definition: str, new: str) -> str:
     definition is changed, not the calls to it. Returns ``new``.
     """
     prototype = blocks[definition]["inputs"]["custom_block"][1]
-    mutation = _procedure_mutation(new, warp=True, arguments=("epoch",))
+    mutation = procedure_mutation(new, warp=True, arguments=("epoch",))
     mutation["warp"] = blocks[prototype]["mutation"].get("warp", "false")
     blocks[prototype]["mutation"] = mutation
     blocks[prototype]["inputs"] = {}
-    _add_argument_reporters(blocks, prototype, ("epoch",))
+    add_argument_reporters(blocks, prototype, ("epoch",))
     return new
 
 
 def _make_epoch_procedure(sprite: dict, name: str) -> str:
     """Make procedure ``name`` its own epoch procedure; returns that one's name."""
     return _take_epoch_argument(
-        sprite["blocks"], _find_procedure_definition(sprite, name), _epoch_procedure(name),
+        sprite["blocks"], find_procedure_definition(sprite, name), _epoch_procedure(name),
     )
 
 
@@ -218,10 +218,10 @@ def _mark_init_decoding(sprite: dict, prefix: str) -> None:
     """
     init, initialized = interface.INIT, interface.INITIALIZED_VARIABLE
     # A call that starts meanwhile decodes the weights itself.
-    _add_to_procedure(sprite, init, Program(
+    add_to_procedure(sprite, init, Program(
         f"{prefix}_init_start", variables=(initialized,), body=(set_var(initialized, 0),),
     ), first=True)
-    _add_to_procedure(sprite, init, Program(
+    add_to_procedure(sprite, init, Program(
         f"{prefix}_init_end", variables=(initialized, _EPOCH, STATUS_VARIABLE),
         body=(_init_outcome((initialized,)), broadcast_and_wait(interface.completion(init))),
     ))
@@ -247,7 +247,7 @@ def _add_init_epoch_entry(sprite: dict, inner: str, prefix: str, *, x: int, y: i
             block.get("opcode") == "procedures_call" and not block.get("topLevel")
             and block["mutation"].get("proccode") == init
         ):
-            block["mutation"] = _procedure_mutation(inner, arguments=("epoch",))
+            block["mutation"] = procedure_mutation(inner, arguments=("epoch",))
             block["inputs"] = {argument_id("epoch"): [3, [12, _EPOCH, epoch_id], [10, ""]]}
     return sprite
 
@@ -291,7 +291,7 @@ def _epoch_input(sprite: dict, call_id: str, owner: str | None, epoch_id: str) -
     any other passes the epoch as it is when the call runs.
     """
     blocks = sprite["blocks"]
-    if owner is None or "epoch" not in _procedure_arguments(blocks, owner):
+    if owner is None or "epoch" not in procedure_arguments(blocks, owner):
         return [3, [12, _EPOCH, epoch_id], [10, ""]]
     reporter = f"{call_id}_epoch"
     blocks[reporter] = {
@@ -336,7 +336,7 @@ def _stop_overtaken_decoding(sprite: dict) -> None:
     root = _epoch_procedure(interface.INIT)
     if root not in definitions:
         return
-    owners = _owning_definitions(blocks)
+    owners = owning_definitions(blocks)
     calls: dict[str, list[str]] = {}
     for identifier, block in blocks.items():
         if block.get("opcode") == "procedures_call":
@@ -350,7 +350,7 @@ def _stop_overtaken_decoding(sprite: dict) -> None:
             definition = definitions.get(name)
             if (
                 definition is None or name == root or name in guarded
-                or _procedure_arguments(blocks, definition)
+                or procedure_arguments(blocks, definition)
             ):
                 continue
             guarded.append(name)
@@ -381,7 +381,7 @@ def _stop_overtaken_decoding(sprite: dict) -> None:
     renamed = {name: take_epoch(name) for name in guarded}
 
     def with_epoch(definition: str | None) -> bool:
-        return definition is not None and "epoch" in _procedure_arguments(blocks, definition)
+        return definition is not None and "epoch" in procedure_arguments(blocks, definition)
 
     def passing(definition: str | None, found: set[str]) -> bool:
         """Whether ``definition`` can take the epoch from every call to it, adding to ``found``.
@@ -394,7 +394,7 @@ def _stop_overtaken_decoding(sprite: dict) -> None:
         if with_epoch(definition) or definition in found:
             return True
         name = blocks[blocks[definition]["inputs"]["custom_block"][1]]["mutation"]["proccode"]
-        if not name.startswith("_") or _procedure_arguments(blocks, definition):
+        if not name.startswith("_") or procedure_arguments(blocks, definition):
             return False
         found.add(definition)
         return all(
@@ -427,7 +427,7 @@ def _stop_overtaken_decoding(sprite: dict) -> None:
         new = renamed.get(name)
         if new is None and name != root:
             continue
-        block["mutation"] = _procedure_mutation(new or name, arguments=("epoch",))
+        block["mutation"] = procedure_mutation(new or name, arguments=("epoch",))
         block["inputs"] = {
             argument_id("epoch"): _epoch_input(sprite, identifier, owners[identifier], epoch_id),
         }
@@ -540,7 +540,7 @@ def _guard_plain_calls(sprite: dict, outputs: Sequence[str]) -> dict:
         for statement in copy_list(private, public, copy)
     )
     mixed = tuple(clear(public) for public in staged)
-    _add_to_procedure(sprite, forward, Program(
+    add_to_procedure(sprite, forward, Program(
         "plain_forward_end", variables=(_EPOCH, STATUS_VARIABLE, copy),
         lists=(*staged, *staged.values()),
         body=(
@@ -560,14 +560,14 @@ def _guard_plain_calls(sprite: dict, outputs: Sequence[str]) -> dict:
     sprite = _add_init_epoch_entry(sprite, inner_init, "plain", x=0, y=480)
     _stop_overtaken_decoding(sprite)
     try:
-        _find_procedure_definition(sprite, interface.PREPARE_FOR_SAVE)
+        find_procedure_definition(sprite, interface.PREPARE_FOR_SAVE)
     except ValueError:
         return sprite
     # Clearing the weights takes them from a running call.
-    _add_to_procedure(sprite, interface.PREPARE_FOR_SAVE, Program(
+    add_to_procedure(sprite, interface.PREPARE_FOR_SAVE, Program(
         "plain_prepare_start", variables=(_EPOCH,), body=(change_var(_EPOCH, 1),),
     ), first=True)
-    _add_to_procedure(sprite, interface.PREPARE_FOR_SAVE, Program(
+    add_to_procedure(sprite, interface.PREPARE_FOR_SAVE, Program(
         "plain_prepare_end", variables=(STATUS_VARIABLE,), body=(
             set_var(STATUS_VARIABLE, interface.OK),
             broadcast_and_wait(interface.completion(interface.PREPARE_FOR_SAVE)),

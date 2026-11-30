@@ -350,7 +350,7 @@ def _add_receiver(
     script whose call another broadcast of ``text`` restarted (and so never
     ends) reads that, not an earlier call's status.
     """
-    from cattorch.sprite.procedures import _procedure_mutation
+    from cattorch.sprite.procedures import procedure_mutation
 
     hat, mark, run, publish, done = (_fresh_id("receiver", taken) for _ in range(5))
     status = [interface.global_name(export, interface.STATUS_VARIABLE), status_ids[0]]
@@ -366,7 +366,7 @@ def _add_receiver(
     }
     blocks[run] = {
         "opcode": "procedures_call", "next": publish, "parent": mark, "inputs": {}, "fields": {},
-        "shadow": False, "topLevel": False, "mutation": _procedure_mutation(procedure),
+        "shadow": False, "topLevel": False, "mutation": procedure_mutation(procedure),
     }
     blocks[publish] = {
         "opcode": "data_setvariableto", "next": done, "parent": run,

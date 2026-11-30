@@ -29,7 +29,7 @@ from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import collect_warnings, with_warnings
 from cattorch.results import TokenizerResult
 from cattorch.sprite.guards import _EPOCH, _add_epoch_procedure, _epoch_current, _overtaken
-from cattorch.sprite.procedures import _add_warp_procedure, _merge_variables_by_name, _procedure_mutation
+from cattorch.sprite.procedures import add_warp_procedure, merge_variables_by_name, procedure_mutation
 from cattorch.util.paths import output_file
 from cattorch.scratch.dsl import (
     Expr,
@@ -471,7 +471,7 @@ def _add_tokenizer_interface(
             if block.get("topLevel") and block.get("opcode") == "procedures_call" and (
                 block["mutation"].get("proccode") == inner
             ):
-                block["mutation"] = _procedure_mutation(public)
+                block["mutation"] = procedure_mutation(public)
     # A call it resumed during may have read what it wrote meanwhile, and
     # fails too.
     overtaken = (if_(not_(current), _overtaken()),)
@@ -511,7 +511,7 @@ def _add_tokenizer_interface(
             sprite, public, body, x=640, y=360 * y, variables=(status,),
             completion=interface.completion(public),
         )
-    _merge_variables_by_name(sprite, {TEXT_VARIABLE, status})
+    merge_variables_by_name(sprite, {TEXT_VARIABLE, status})
     return sprite
 
 
@@ -1577,8 +1577,8 @@ def _build_character_tokenizer_sprite(
         "name": "BPE tokenizer" if bpe else "character tokenizer",
         "variables": {}, "lists": {}, "broadcasts": {}, "blocks": {},
     }
-    _add_warp_procedure(sprite, "cattorch tokenize", tokenize, x=320, y=0)
-    _add_warp_procedure(sprite, "cattorch detokenize", detokenize, x=320, y=320)
+    add_warp_procedure(sprite, "cattorch tokenize", tokenize, x=320, y=0)
+    add_warp_procedure(sprite, "cattorch detokenize", detokenize, x=320, y=320)
     _add_top_level_call(sprite, "cattorch tokenize", x=0, y=0)
     _add_top_level_call(sprite, "cattorch detokenize", x=0, y=100)
     return sprite, lookup.costume_names
@@ -1597,7 +1597,7 @@ def _add_top_level_call(sprite: dict, procedure: str, *, x: int, y: int) -> None
         "topLevel": True,
         "x": x,
         "y": y,
-        "mutation": _procedure_mutation(procedure),
+        "mutation": procedure_mutation(procedure),
     }
 
 
@@ -2082,8 +2082,8 @@ class SentencePieceBPETokenizer(_TokenizerBase):
             "broadcasts": {},
             "blocks": {},
         }
-        _add_warp_procedure(sprite, "cattorch tokenize", tokenize, x=320, y=0)
-        _add_warp_procedure(sprite, "cattorch detokenize", detokenize, x=320, y=360)
+        add_warp_procedure(sprite, "cattorch tokenize", tokenize, x=320, y=0)
+        add_warp_procedure(sprite, "cattorch detokenize", detokenize, x=320, y=360)
         _add_top_level_call(sprite, "cattorch tokenize", x=0, y=0)
         _add_top_level_call(sprite, "cattorch detokenize", x=0, y=100)
         return sprite

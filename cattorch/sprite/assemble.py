@@ -25,7 +25,7 @@ from cattorch.capture.graph import _GenerationSpec, _GraphInfo, _get_shape
 from cattorch.sprite.guards import _EPOCH, _epoch_current
 from cattorch.interface import STATUS_VARIABLE, is_public_data
 from cattorch.sprite.procedures import (
-    _add_warp_procedure, _merge_variables_by_name, _procedure_mutation, _used_lists,
+    add_warp_procedure, merge_variables_by_name, procedure_mutation, used_lists,
 )
 from cattorch.scratch.dsl import Program, call, clear, eq, if_, set_var, var
 from cattorch.scratch.symbols import rename_procedure as _rename_procedure
@@ -184,7 +184,7 @@ def _wrap_optimized_lifecycle(sprite: dict) -> None:
             "next": None, "parent": None, "inputs": {}, "fields": {},
             "shadow": False, "topLevel": True,
             "opcode": "procedures_call",
-            "mutation": _procedure_mutation(procedure),
+            "mutation": procedure_mutation(procedure),
             "x": 0, "y": y,
         }
 
@@ -196,7 +196,7 @@ def _wrap_optimized_lifecycle(sprite: dict) -> None:
     blocks[forward_proto] = {
         "opcode": "procedures_prototype", "next": None, "parent": forward_def,
         "inputs": {}, "fields": {}, "shadow": True, "topLevel": False,
-        "mutation": _procedure_mutation(forward_name, warp=True),
+        "mutation": procedure_mutation(forward_name, warp=True),
     }
     blocks[init_def] = {
         "opcode": "procedures_definition", "next": set_initialized, "parent": None,
@@ -206,7 +206,7 @@ def _wrap_optimized_lifecycle(sprite: dict) -> None:
     blocks[init_proto] = {
         "opcode": "procedures_prototype", "next": None, "parent": init_def,
         "inputs": {}, "fields": {}, "shadow": True, "topLevel": False,
-        "mutation": _procedure_mutation(init_name, warp=True),
+        "mutation": procedure_mutation(init_name, warp=True),
     }
 
     blocks[init_check] = {
@@ -228,7 +228,7 @@ def _wrap_optimized_lifecycle(sprite: dict) -> None:
     blocks[nested_init_call] = {
         "opcode": "procedures_call", "next": None, "parent": init_check,
         "inputs": {}, "fields": {}, "shadow": False, "topLevel": False,
-        "mutation": _procedure_mutation(init_name),
+        "mutation": procedure_mutation(init_name),
     }
     blocks[set_initialized] = {
         "opcode": "data_setvariableto", "next": None, "parent": init_def,
@@ -304,7 +304,7 @@ def _add_prepare_for_save(
         and (compressed or layout.name not in static_names)
         for shard in layout.shards
     ]
-    used = _used_lists(sprite)
+    used = used_lists(sprite)
     names += [
         entry[0] for entry in sprite.get("lists", {}).values()
         if entry[0].startswith("_") and not entry[1] and entry[0] not in inputs
@@ -317,8 +317,8 @@ def _add_prepare_for_save(
         lists=names,
         body=(set_var(initialized, 0), *(clear(name) for name in names)),
     )
-    _add_warp_procedure(sprite, interface.PREPARE_FOR_SAVE, program, x=640, y=640)
-    _merge_variables_by_name(sprite, {initialized})
+    add_warp_procedure(sprite, interface.PREPARE_FOR_SAVE, program, x=640, y=640)
+    merge_variables_by_name(sprite, {initialized})
 
 
 def _gate_chain(
@@ -400,7 +400,7 @@ def _add_input_checks(sprite: dict, checks: Sequence[Sequence], lists: Sequence[
             if_(ok, (if_(_epoch_current(), (call(_CHECKED_FORWARD),)),)),
         ),
     )
-    _add_warp_procedure(sprite, interface.FORWARD, wrapper, x=640, y=960)
+    add_warp_procedure(sprite, interface.FORWARD, wrapper, x=640, y=960)
     # The loose forward block on the canvas runs the public block, not the
     # procedure it wraps.
     for block in sprite["blocks"].values():
@@ -408,5 +408,5 @@ def _add_input_checks(sprite: dict, checks: Sequence[Sequence], lists: Sequence[
             block.get("opcode") == "procedures_call" and block.get("topLevel")
             and block["mutation"].get("proccode") == _CHECKED_FORWARD
         ):
-            block["mutation"] = _procedure_mutation(interface.FORWARD)
+            block["mutation"] = procedure_mutation(interface.FORWARD)
 

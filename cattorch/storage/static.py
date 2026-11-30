@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from cattorch.sprite.procedures import (
-    _add_warp_procedure, _insert_init_call, _merge_lists_by_name, _merge_variables_by_name,
+    add_warp_procedure, insert_init_call, merge_lists_by_name, merge_variables_by_name,
 )
 from cattorch.storage.quantization import (
     STORED_AS_VECTOR, STORED_BELOW_MINIMUM, STORED_OFF_GRID, effective_group_size,
@@ -857,21 +857,21 @@ def _apply_static_storage(
         for index, (decoder_name, program) in enumerate(
             build_decoder_programs(specs).items()
         ):
-            _add_warp_procedure(
+            add_warp_procedure(
                 sprite,
                 decoder_name,
                 program,
                 x=960,
                 y=480 + index * 120,
             )
-        sprite = _add_warp_procedure(
+        sprite = add_warp_procedure(
             sprite,
             "cattorch unpack weights",
             build_shared_unpack_program(specs),
             x=640,
             y=480,
         )
-        _merge_lists_by_name(
+        merge_lists_by_name(
             sprite,
             {spec.name for spec in specs}
             | {spec.scale_list_name for spec in specs if spec.scale_list_name}
@@ -881,7 +881,7 @@ def _apply_static_storage(
                 "cattorch huffman table", "cattorch huffman powers",
             },
         )
-        _merge_variables_by_name(
+        merge_variables_by_name(
             sprite,
             {
                 entry[0]
@@ -891,19 +891,19 @@ def _apply_static_storage(
             },
         )
         if runtime_interleaves:
-            _add_warp_procedure(
+            add_warp_procedure(
                 sprite,
                 "cattorch interleave grouped weights",
                 _build_interleave_program(runtime_interleaves),
                 x=640,
                 y=600,
             )
-            _merge_lists_by_name(
+            merge_lists_by_name(
                 sprite,
                 {name for name, _ in runtime_interleaves}
                 | {"cattorch interleave buffer"},
             )
-            _merge_variables_by_name(
+            merge_variables_by_name(
                 sprite,
                 {
                     "interleave group start", "interleave column",
@@ -912,8 +912,8 @@ def _apply_static_storage(
             )
             # Calls are prepended to init, so add the permutation first and
             # unpack second to execute them in unpack -> interleave order.
-            _insert_init_call(sprite, "cattorch interleave grouped weights")
-        _insert_init_call(sprite, "cattorch unpack weights")
+            insert_init_call(sprite, "cattorch interleave grouped weights")
+        insert_init_call(sprite, "cattorch unpack weights")
     _materialize_static_values(sprite)
     return static_names
 

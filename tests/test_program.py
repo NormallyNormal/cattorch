@@ -746,7 +746,7 @@ def test_public_names_reject_unknown_and_colliding_names(tmp_path):
 @pytest.mark.parametrize("compact", [False, True])
 def test_edit_program_callback_adds_a_procedure(tmp_path, compact, small_list_limit):
     from cattorch.programs.export import ProgramAssembly, transpile_program
-    from cattorch.sprite.procedures import _add_warp_procedure
+    from cattorch.sprite.procedures import add_warp_procedure
     from cattorch.scratch.dsl import Program, append, call, clear, item, repeat
 
     limit = small_list_limit(100)
@@ -757,7 +757,7 @@ def test_edit_program_callback_adds_a_procedure(tmp_path, compact, small_list_li
         procedure = assembly.names["cattorch step"]
         output = assembly.names["cattorch step value"]
         history = "cattorch history"
-        _add_warp_procedure(sprite, "cattorch twice", Program(
+        add_warp_procedure(sprite, "cattorch twice", Program(
             "twice", lists=(output, history),
             body=(
                 clear(history),

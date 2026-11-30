@@ -43,7 +43,7 @@ from cattorch.sprite.guards import (
     _stop_overtaken_decoding,
 )
 from cattorch.sprite.procedures import (
-    _add_warp_procedure, _merge_lists_by_name, _merge_variables_by_name, _remove_canvas_calls,
+    add_warp_procedure, merge_lists_by_name, merge_variables_by_name, remove_canvas_calls,
 )
 from cattorch.util.paths import output_file
 from cattorch.scratch.block_combiner import _merge_slots
@@ -365,7 +365,7 @@ def _add_split_checks(sprite: dict, split_checks, layouts, name_of) -> dict:
             items = interface.item_checks(shown, *kind, lists=shards)
             if items:
                 body.append(if_(ok, items))
-        sprite = _add_warp_procedure(sprite, procedure, Program(
+        sprite = add_warp_procedure(sprite, procedure, Program(
             f"program_split_check_{position}",
             variables=(STATUS_VARIABLE, "_cattorch check index"), lists=shards, body=body,
         ), x=2240, y=160 + 160 * position)
@@ -918,8 +918,8 @@ def transpile_program(
 
         # The entry point's own forward and init become private helpers of
         # the public blocks.
-        _remove_canvas_calls(sprite, interface.FORWARD)
-        _remove_canvas_calls(sprite, interface.INIT)
+        remove_canvas_calls(sprite, interface.FORWARD)
+        remove_canvas_calls(sprite, interface.INIT)
         internal = interface.entry_compute(entrypoint.name)
         _rename_procedure(sprite, interface.FORWARD, internal)
         _rename_procedure(sprite, interface.INIT, interface.entry_init(entrypoint.name))
@@ -986,18 +986,18 @@ def transpile_program(
                 completion=interface.completion(interface.entry_procedure(entrypoint.name)),
             )
         else:
-            combined = _add_warp_procedure(
+            combined = add_warp_procedure(
                 combined,
                 interface.entry_procedure(entrypoint.name),
                 wrapper_program,
                 x=640,
                 y=160 + 160 * position,
             )
-        _merge_lists_by_name(
+        merge_lists_by_name(
             combined,
             set(wrapper_program.lists),
         )
-        _merge_variables_by_name(combined, set(wrapper_program.variables))
+        merge_variables_by_name(combined, set(wrapper_program.variables))
         public_inputs = tuple(
             TensorSpec(
                 list_name=_input_list(entrypoint.name, binding.name),
@@ -1107,7 +1107,7 @@ def transpile_program(
                     if_else(_epoch_current(), (set_var(_BUSY, 0),), (set_var(_BUSY, 1),)),
                 )),),
             )
-            combined = _add_warp_procedure(
+            combined = add_warp_procedure(
                 combined, _ENSURE_STATES_IN_EPOCH, ensure, x=1920, y=0, arguments=("epoch",),
             )
         else:
@@ -1119,7 +1119,7 @@ def transpile_program(
                     *fill_empty, set_var(_STATES_FILLED, 1),
                 )),),
             )
-            combined = _add_warp_procedure(combined, _ENSURE_STATES, ensure, x=1920, y=0)
+            combined = add_warp_procedure(combined, _ENSURE_STATES, ensure, x=1920, y=0)
     init_body: list[Statement] = [*((ensure_call,) if any_filled else ())]
     for entry, flag in zip(program.entrypoints, flags):
         if _guard_overlaps:
@@ -1189,9 +1189,9 @@ def transpile_program(
                 completion=interface.completion(procedure) if procedure == interface.RESET else None,
             )
         else:
-            combined = _add_warp_procedure(combined, procedure, body_program, x=1280, y=y)
-    _merge_lists_by_name(combined, lifecycle_lists)
-    _merge_variables_by_name(
+            combined = add_warp_procedure(combined, procedure, body_program, x=1280, y=y)
+    merge_lists_by_name(combined, lifecycle_lists)
+    merge_variables_by_name(
         combined, lifecycle_variables | {
             STATUS_VARIABLE, *initialized_variables,
             # Each entry point's checks of its input items use one.
@@ -1199,7 +1199,7 @@ def transpile_program(
         },
     )
     if _hidden_outputs:
-        _merge_variables_by_name(combined, {interface.PROJECT_OUTPUT})
+        merge_variables_by_name(combined, {interface.PROJECT_OUTPUT})
         for entry in combined["variables"].values():
             if entry[0] == interface.PROJECT_OUTPUT:
                 entry[1] = 1
@@ -1305,7 +1305,7 @@ def transpile_program(
             fill_body.append(clear(shard.name))
             if count:
                 fill_body.append(repeat(count, (append(shard.name, value),)))
-        combined = _add_warp_procedure(
+        combined = add_warp_procedure(
             combined,
             _fill_procedure(index),
             Program(

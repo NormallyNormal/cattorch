@@ -70,10 +70,10 @@ from cattorch.sprite.layer_sharing import (
     layer_sharing_warning,
 )
 from cattorch.sprite.procedures import (
-    _find_procedure_definition,
-    _merge_lists_by_name,
-    _merge_variables_by_name,
-    _remove_canvas_calls,
+    find_procedure_definition,
+    merge_lists_by_name,
+    merge_variables_by_name,
+    remove_canvas_calls,
 )
 from cattorch.sprite.assemble import (
     _add_input_checks,
@@ -429,7 +429,7 @@ def _gate_hidden_outputs(sprite: dict, graph: _GraphInfo, compiler, hidden: froz
     if not any(gated):
         return
     blocks = sprite["blocks"]
-    definition = _find_procedure_definition(sprite, interface.FORWARD)
+    definition = find_procedure_definition(sprite, interface.FORWARD)
     chain = []
     current = blocks[blocks[definition]["next"]]["next"]
     while current is not None:
@@ -3140,7 +3140,7 @@ def _compile_sprite(
     cache_names = set(graph.generation.score_caches.values()) | set(
         graph.generation.value_caches.values()
     )
-    _merge_lists_by_name(sprite, cache_names)
+    merge_lists_by_name(sprite, cache_names)
     _merge_duplicate_lists(sprite)
     _wrap_optimized_lifecycle(sprite)
     if hidden_outputs:
@@ -3169,7 +3169,7 @@ def _compile_sprite(
                     root_entries[last_layer + 1][1],
                     PROJECT_OUTPUT,
                 )
-                _merge_variables_by_name(sprite, {PROJECT_OUTPUT, _LAYER_TAIL})
+                merge_variables_by_name(sprite, {PROJECT_OUTPUT, _LAYER_TAIL})
             elif hidden_attention in root_names and root_names.index(hidden_attention) + 1 < len(
                 root_entries
             ):
@@ -3197,7 +3197,7 @@ def _compile_sprite(
         )
         # Kernels declare `cattorch cache length` themselves; unify them with
         # the lifecycle's variable.
-        _merge_variables_by_name(sprite, {interface.CACHE_LENGTH})
+        merge_variables_by_name(sprite, {interface.CACHE_LENGTH})
         generation_lists = {
             input_name(0),
             output_name(0),
@@ -3207,13 +3207,13 @@ def _compile_sprite(
         }
         if generation.top_k is not None:
             generation_lists.update({interface.TOP_K_VALUES, interface.TOP_K_IDS})
-        _merge_lists_by_name(
+        merge_lists_by_name(
             sprite,
             cache_names | generation_lists,
         )
         _merge_duplicate_lists(sprite)
         # The step is private; only reset, prefill and decode run it.
-        _remove_canvas_calls(sprite, interface.FORWARD)
+        remove_canvas_calls(sprite, interface.FORWARD)
         _rename_procedure(sprite, interface.FORWARD, interface.TOKEN_STEP)
         private_lists = {
             input_name(0): interface.STEP_TOKEN,
