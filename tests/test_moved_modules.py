@@ -32,8 +32,8 @@ def test_modules_that_became_packages_keep_their_names():
         from cattorch.storage import StorageConfig
     assert StorageConfig is cattorch.StorageConfig is codecs.StorageConfig
     with pytest.warns(DeprecationWarning, match="cattorch.sprite.assemble"):
-        from cattorch.sprite import assemble_sprite
-    assert assemble_sprite is assemble.assemble_sprite
+        from cattorch.sprite import _remove_unused
+    assert _remove_unused is assemble._remove_unused
     with pytest.raises(ImportError):
         from cattorch.storage import no_such_name  # noqa: F401
     with pytest.raises(ModuleNotFoundError):
