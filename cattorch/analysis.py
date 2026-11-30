@@ -16,6 +16,7 @@ from cattorch.errors import UnsupportedModelError, UnsupportedOperationError
 from cattorch.models.fast import FastConfig
 from cattorch.capture.frontend import capture_model, keep_operations
 from cattorch.kernels.api import active_kernel_targets, validate_kernels
+from cattorch.models.markers import interface_from_markers
 from cattorch.capture.graph import _prepare_graph
 from cattorch.models.experts import (
     ExpertFamily, SparseMoE, StackedSwiGLUMoE, _BankedSparseMoE, _expert_family_context,
@@ -142,8 +143,6 @@ def analyze(
 
     validate_model_and_inputs(model, example_inputs)
     if example_inputs is None:
-        from cattorch.transpiler import interface_from_markers
-
         model, example_inputs = interface_from_markers(model)
     if isinstance(example_inputs, (GenerationProgram, RecurrentGenerationProgram)):
         raise TypeError(

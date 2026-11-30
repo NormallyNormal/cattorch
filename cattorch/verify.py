@@ -17,9 +17,12 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from cattorch.errors import UnsupportedModelError
 from cattorch.models.adapters import ModuleAdapter
-from cattorch.config.export_options import validate_export_options, validate_model_and_inputs
+from cattorch.config.export_options import (
+    check_head_bits, validate_export_options, validate_model_and_inputs,
+)
 from cattorch.capture.frontend import flat_example_inputs, model_failure, tensor_output_leaves
 from cattorch.models.huggingface import prepare_huggingface_models
+from cattorch.models.markers import interface_from_markers
 from cattorch.kernels.registry import default_registry, eval_mode_copy_warning
 from cattorch.storage.quantization import expert_bank_effective_ndims, quantize_model
 from cattorch.config.quantization import QuantizationConfig
@@ -1025,11 +1028,7 @@ def verify(
     adapters = tuple(adapters)
     _check_reproducible(quantization)
     if example_inputs is None:
-        from cattorch.transpiler import interface_from_markers
-
         model, example_inputs = interface_from_markers(model)
-    from cattorch.transpiler import check_head_bits
-
     check_head_bits(example_inputs, quantization)
     options: dict[str, Any] = dict(
         adapters=adapters, quantization=quantization, storage=storage, sig_figs=sig_figs,

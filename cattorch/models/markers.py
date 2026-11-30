@@ -1115,3 +1115,21 @@ def _entry_method(method_name: str, inputs: int, states, changed, aliases, unuse
         return (*_tensor_leaves(result), *updates)
     entry.__name__ = f"_cattorch_entry_{method_name}"
     return entry
+
+
+def interface_from_markers(model):
+    """``(model, example_inputs)`` from the model's markers, for ``example_inputs=None``.
+
+    With ``@entrypoint`` methods the model becomes ``marked_program``'s copy
+    and the inputs its ``ExportProgram``; otherwise the inputs are
+    ``forward``'s ``@example_inputs``.
+    """
+    if has_entrypoints(model):
+        return tuple(marked_program(model))
+    example_inputs = marked_example_inputs(model)
+    if example_inputs is None:
+        raise ValueError(
+            f"example_inputs is None, but {type(model).__name__} has no @example_inputs "
+            "or @entrypoint marker to take them from"
+        )
+    return model, example_inputs
