@@ -13,7 +13,9 @@ import torch
 
 from cattorch.errors import UnsupportedModelError, UnsupportedOperationError
 from cattorch.models.fast import FastConfig
-from cattorch.capture.frontend import FALLBACK_META, CapturedGraph, capture_model
+from cattorch.capture.frontend import (
+    FALLBACK_META, CapturedGraph, capture_model, flat_example_inputs,
+)
 from cattorch.results import _tensor_spec
 from cattorch.kernels.registry import (
     ELEMENTWISE_OPS, MATMUL_OPS, OperatorRegistry, default_registry,
@@ -28,6 +30,7 @@ from cattorch.capture.fusions import (
     _match_causal_attention, _match_elementwise_chains, _match_embedding_adds,
     _match_linear_epilogues, _match_qkv, _match_swiglu,
 )
+from cattorch.capture.lengths import at_length
 
 
 log = logging.getLogger(__name__)
@@ -783,7 +786,6 @@ def _fuse_rotate_half(graph) -> None:
 
 def _user_kernel(registry, target: str, fast: bool, config) -> bool:
     """Whether ``target`` lowers through a kernel passed to this export."""
-    from cattorch.kernels.registry import default_registry
 
     kernel = registry.kernel(target, fast=fast, config=config)
     if getattr(kernel, "kernel", None) is None:
@@ -857,8 +859,6 @@ def _length_literals(
     value}}``, with the value at ``items`` items, or ``None`` if the trace
     fails or has another structure.
     """
-    from cattorch.capture.dynamic import at_length
-    from cattorch.capture.frontend import flat_example_inputs
 
     if isinstance(example_inputs, torch.Tensor):
         example_inputs = (example_inputs,)

@@ -22,6 +22,7 @@ from cattorch.models.adapters import AdapterContext, ModuleAdapter
 from cattorch.errors import UnsupportedModelError, warn
 from cattorch.interface import output_name
 from cattorch.util.validation import is_int
+from cattorch.capture.lengths import varied_at_length
 
 if TYPE_CHECKING:
     from cattorch.programs.program import ExportProgram
@@ -490,7 +491,6 @@ def _other_arguments(arguments: tuple) -> tuple:
     every call from one made on the first call only, when the value changed
     is copied from an input.
     """
-    from cattorch.capture.dynamic import varied_at_length
 
     others = []
     for value in arguments:

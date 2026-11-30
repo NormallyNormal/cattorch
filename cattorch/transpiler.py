@@ -14,9 +14,8 @@ from cattorch.capture.autoregressive import (
     EmbeddingLookup, GenerationStepModule, MethodLeaves, build_generation_step,
     check_calibration_tokens, lookup_vocabulary,
 )
-from cattorch.capture.dynamic import (
-    at_length, check_lengths, normalize_dynamic, per_unit_result, run_per_unit, unit_output_axes,
-)
+from cattorch.capture.dynamic import check_lengths, per_unit_result, run_per_unit, unit_output_axes
+from cattorch.capture.lengths import at_length, normalize_dynamic
 from cattorch.capture.frontend import flat_example_inputs, keep_operations, tensor_output_leaves
 from cattorch.capture.graph import _GenerationSpec
 from cattorch.capture.graph_transforms import fold_eval_batch_norms
