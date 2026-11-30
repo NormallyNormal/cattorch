@@ -89,7 +89,7 @@ def _half_inputs():
 
 
 def test_rotate_half_is_recognized_as_one_operation():
-    from cattorch.capture.graph import _fuse_rotate_half
+    from cattorch.capture.normalize import _fuse_rotate_half
 
     captured = capture_model(HalfRotaryModel(), _half_inputs())
     _fuse_rotate_half(captured.graph)
@@ -98,7 +98,7 @@ def test_rotate_half_is_recognized_as_one_operation():
 
 
 def test_rotate_half_lookalikes_are_left_alone():
-    from cattorch.capture.graph import _fuse_rotate_half
+    from cattorch.capture.normalize import _fuse_rotate_half
 
     class Swapped(nn.Module):
         def forward(self, value, cosine, sine):

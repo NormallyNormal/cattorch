@@ -338,7 +338,7 @@ _CHANGES_OPERATIONS = (
 def _operations_change(model, flat_inputs, kwarg_names, spec, example_kwargs) -> bool:
     """Whether the model's traced operations differ between one and two items."""
     from cattorch.capture.frontend import capture_model
-    from cattorch.capture.graph import _dynamic_placeholders, _normalize_graph
+    from cattorch.capture.normalize import _dynamic_placeholders, _normalize_graph
 
     ((index, (_, _, _, axis)),) = spec.items()
     positional = len(flat_inputs) - len(kwarg_names)

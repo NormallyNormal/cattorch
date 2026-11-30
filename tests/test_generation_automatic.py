@@ -370,10 +370,10 @@ def test_token_ids_outside_the_vocabulary_are_rejected(tmp_path):
 
 
 def test_rotate_half_rope_uses_the_rotary_kernel(tmp_path, monkeypatch):
-    import cattorch.capture.graph
+    import cattorch.capture.normalize
 
     fused = []
-    original = cattorch.capture.graph._fuse_rotate_half
+    original = cattorch.capture.normalize._fuse_rotate_half
 
     def counting(graph):
         original(graph)
@@ -381,7 +381,7 @@ def test_rotate_half_rope_uses_the_rotary_kernel(tmp_path, monkeypatch):
             node for node in graph.nodes if str(node.target) == "cattorch.rotary_half.default"
         )
 
-    monkeypatch.setattr(cattorch.capture.graph, "_fuse_rotate_half", counting)
+    monkeypatch.setattr(cattorch.capture.normalize, "_fuse_rotate_half", counting)
     torch.manual_seed(6)
     model = RopeLM(layers=1).eval()
     emulator, _ = emulator_for(model, tmp_path, max_context=8)

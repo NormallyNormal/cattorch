@@ -19,7 +19,7 @@ from cattorch.errors import UnsupportedModelError
 from cattorch.config.export_options import validate_export_options
 from cattorch.models.fast import prepare_fast_model
 from cattorch.config.fast import FastConfig
-from cattorch.capture.graph import JointLengthError
+from cattorch.capture.runtime_axes import JointLengthError
 from cattorch.capture.graph_transforms import fold_eval_batch_norms
 from cattorch.compiler.input_checks import _checked_index_inputs, refuse_runtime_index_checks
 from cattorch.compiler.pipeline import _compile_sprite

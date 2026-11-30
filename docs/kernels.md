@@ -27,7 +27,10 @@ Where things live:
 |---|---|
 | `cattorch.capture.frontend` | Traces the model with FX and normalizes the graph. |
 | `cattorch.capture.decompositions` | Rewrites operations without a kernel into ones that have one. |
-| `cattorch.capture.graph` | Constant folding, aliases, validation, and recognizing fusable patterns. |
+| `cattorch.capture.graph` | `_prepare_graph`: constant folding, aliases and validation, around the passes below. |
+| `cattorch.capture.normalize` | The rewrites that give later analysis and the kernels one form of each pattern. |
+| `cattorch.capture.runtime_axes` | Follows a variable-length input's axis through the graph. |
+| `cattorch.capture.fusions` | Recognizes the patterns a fused kernel computes, and checks the fusion plan. |
 | `cattorch.kernels.registry` | Operation validation, exact/fast kernel selection, quantization hooks, and internal module adapters. |
 | `cattorch.transpiler` | `transpile` itself, and the dispatch to each kind of export. |
 | `cattorch.compiler.pipeline` | The two stages of one graph's export: `_compile_sprite` turns graph nodes into instruction programs (`_Compiler`), stores the weights and shards the lists; `_finalize_sprite` adds a standalone sprite's input checks and guards, marks internal names, gives the sprite its global interface and writes the file. |
