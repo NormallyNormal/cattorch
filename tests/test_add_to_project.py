@@ -14,7 +14,7 @@ from cattorch import ProjectResult, add_to_project, build_project, entrypoint, i
 from cattorch.scratch.archive import PROJECT_JSON, read_archive, write_archive
 from cattorch.scratch.dsl import append, broadcast_and_wait, clear, for_each, item, length, var
 from cattorch.scratch.emulator import ProjectEmulator
-from cattorch.scratch.globals import _broadcast_inputs
+from cattorch.scratch.globals import _broadcast_references
 
 FLAG = {"opcode": "event_whenflagclicked", "fields": {}}
 
@@ -224,8 +224,7 @@ def test_added_ids_never_collide_with_the_projects(net, tmp_path):
     copied["name"] = "copy"
     # Its messages renamed too: two sprites answering "net forward" would
     # both run on every call, which add_to_project refuses.
-    for reference in _broadcast_inputs(copied["blocks"]):
-        at = 1 if len(reference) == 3 else 0
+    for reference, at in _broadcast_references(copied["blocks"]):
         if reference[at].startswith("net "):
             reference[at] = "copy " + reference[at].removeprefix("net ")
     path = tmp_path / "copied.sb3"

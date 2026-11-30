@@ -30,6 +30,7 @@ import re
 import uuid
 
 from cattorch import interface
+from cattorch.scratch.references import BROADCASTS, iter_references
 from cattorch.scratch.symbols import refresh_data_display_names
 from cattorch.scratch.remap import remap_ids
 
@@ -58,20 +59,11 @@ def _all_ids(sprite: dict) -> set[str]:
     return taken
 
 
-def _broadcast_inputs(blocks: dict):
-    """Every ``[11, message, id]`` a block's inputs hold, and every hat's message field."""
-    for block in blocks.values():
-        if not isinstance(block, dict):
-            continue
-        option = block.get("fields", {}).get("BROADCAST_OPTION")
-        if option is not None:
-            yield option
-        for value in block.get("inputs", {}).values():
-            if not isinstance(value, list):
-                continue
-            for part in value[1:]:
-                if isinstance(part, list) and len(part) >= 3 and part[0] == 11:
-                    yield part
+def _broadcast_references(blocks: dict):
+    """``(holder, at)`` of every message a block's inputs hold, and every hat's message field."""
+    for section, holder, at, _ in iter_references(blocks):
+        if section == BROADCASTS:
+            yield holder, at
 
 
 def _public_procedures(sprite: dict, public_procedures: frozenset[str]) -> list[str]:
@@ -218,11 +210,11 @@ def globalize(
         *export_messages(export, [*procedures, *_answered(blocks, export)], shared=False),
         *interface.SHARED_MESSAGES,
     }
-    for reference in _broadcast_inputs(blocks):
-        if reference[_text_index(reference)] not in known:
+    for reference, at in _broadcast_references(blocks):
+        if reference[at] not in known:
             raise RuntimeError(
                 f"cattorch internal error: the sprite broadcasts "
-                f"{reference[_text_index(reference)]!r}, which isn't one of its interface's messages"
+                f"{reference[at]!r}, which isn't one of its interface's messages"
             )
 
     status_ids = ("", "")
@@ -251,11 +243,11 @@ def globalize(
     # declared in the sprite would be a local message, which Scratch renames
     # to ``SPRITE: message`` when the stage has one of that name.)
     ids: dict[str, str] = {}
-    for reference in _broadcast_inputs(blocks):
-        text = reference[_text_index(reference)]
+    for reference, at in _broadcast_references(blocks):
+        text = reference[at]
         if text not in ids:
             ids[text] = _fresh_id("message", taken)
-        reference[-1] = ids[text]
+        reference[at + 1] = ids[text]
     sprite["broadcasts"] = {}
     return renamed
 
@@ -267,24 +259,10 @@ def global_references(sprite: dict) -> dict[str, dict[str, str]]:
     and messages Scratch puts on the stage when the sprite is uploaded.
     """
     found: dict[str, dict[str, str]] = {"variables": {}, "lists": {}, "broadcasts": {}}
-    kinds = {12: "variables", 13: "lists", 11: "broadcasts"}
-    for block in sprite.get("blocks", {}).values():
-        if not isinstance(block, dict):
-            if isinstance(block, list) and len(block) >= 3 and block[0] in kinds:
-                found[kinds[block[0]]][block[2]] = block[1]
-            continue
-        fields = block.get("fields", {})
-        for key, section in (
-            ("VARIABLE", "variables"), ("LIST", "lists"), ("BROADCAST_OPTION", "broadcasts"),
-        ):
-            field = fields.get(key)
-            if field is not None and len(field) >= 2 and field[1]:
-                found[section][field[1]] = field[0]
-        for value in block.get("inputs", {}).values():
-            if isinstance(value, list):
-                for part in value[1:]:
-                    if isinstance(part, list) and len(part) >= 3 and part[0] in kinds:
-                        found[kinds[part[0]]][part[2]] = part[1]
+    for section, holder, at, _ in iter_references(sprite.get("blocks", {})):
+        # A field can hold no ID yet; a primitive's is taken as it is.
+        if at == 1 or holder[1]:
+            found[section][holder[at + 1]] = holder[at]
     for section in ("variables", "lists"):
         for identifier in sprite.get(section, {}):
             found[section].pop(identifier, None)
@@ -329,11 +307,6 @@ def install(stage: dict, sprite: dict, values=None) -> dict[str, list[str]]:
     if remap:
         sprite["blocks"] = remap_ids(sprite["blocks"], remap)
     return used
-
-
-def _text_index(reference: list) -> int:
-    """Where a message's text is: ``[text, id]`` in a field, ``[11, text, id]`` in an input."""
-    return 1 if len(reference) == 3 else 0
 
 
 def _answered(blocks: dict, export: str) -> list[str]:

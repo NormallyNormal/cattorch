@@ -29,6 +29,7 @@ from collections import Counter
 from contextlib import contextmanager
 
 from cattorch.scratch import jsmath
+from cattorch.scratch.references import BROADCASTS, VARIABLES, iter_references
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch.scratch.symbols import read_logical_list, write_logical_list
 
@@ -239,26 +240,6 @@ def _deep_reporters():
         sys.setrecursionlimit(limit)
 
 
-def _data_references(blocks: dict):
-    """``(kind, id, name)`` for every variable and list reference in ``blocks``."""
-    for block in blocks.values():
-        if isinstance(block, list):
-            if len(block) >= 3 and block[0] in (12, 13):
-                yield ("variable" if block[0] == 12 else "list"), block[2], block[1]
-            continue
-        fields = block.get("fields", {})
-        for key, kind in (("VARIABLE", "variable"), ("LIST", "list")):
-            field = fields.get(key)
-            if field is not None and len(field) >= 2 and field[1] is not None:
-                yield kind, field[1], field[0]
-        for value in block.get("inputs", {}).values():
-            if not isinstance(value, list):
-                continue
-            for part in value[1:]:
-                if isinstance(part, list) and len(part) >= 3 and part[0] in (12, 13):
-                    yield ("variable" if part[0] == 12 else "list"), part[2], part[1]
-
-
 class _StopScript(Exception):
     """``stop this script``: ends the procedure running it, or the script."""
 
@@ -367,14 +348,17 @@ class ScratchEmulator:
         """
         created: dict[tuple[str, str], str] = {}
         remap: dict[str, str] = {}
-        for kind, identifier, name in _data_references(self.blocks):
-            if identifier in (self._vars if kind == "variable" else self._lists):
+        for kind, holder, at, block in iter_references(self.blocks):
+            name, identifier = holder[at], holder[at + 1]
+            if kind == BROADCASTS or (at == 0 and identifier is None):
+                continue
+            if identifier in (self._vars if kind == VARIABLES else self._lists):
                 continue
             winner = created.setdefault((kind, name), identifier)
             if winner != identifier:
                 remap[identifier] = winner
                 continue
-            if kind == "variable":
+            if kind == VARIABLES:
                 self._vars[identifier] = 0
                 self._var_name_to_ids.setdefault(name, []).append(identifier)
             else:

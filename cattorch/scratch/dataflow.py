@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 
 from cattorch import interface
+from cattorch.scratch.references import LISTS, iter_references
 
 #: Blocks that put items in their list. Clearing doesn't: every weight list is
 #: cleared before it is unpacked, and when a project is prepared for saving.
@@ -48,18 +49,14 @@ def check_list_dataflow(
     measured: set[str] = set()
     read: dict[str, str] = {}
     missing: dict[str, str] = {}
-    for block in sprite.get("blocks", {}).values():
-        if not isinstance(block, dict):
-            if isinstance(block, list) and len(block) >= 3 and block[0] == 13:
-                # A top-level list reporter.
-                if block[2] not in lists:
-                    missing.setdefault(block[2], block[1])
+    for section, holder, at, block in iter_references(sprite.get("blocks", {})):
+        if section != LISTS:
             continue
-        field = block.get("fields", {}).get("LIST")
-        if field is not None and len(field) >= 2:
-            name, identifier = field[0], field[1]
-            if identifier not in lists:
-                missing.setdefault(identifier, name)
+        name, identifier = holder[at], holder[at + 1]
+        if identifier not in lists:
+            missing.setdefault(identifier, name)
+        if at == 0:
+            # A block's own list: what the block does with it.
             opcode = block.get("opcode")
             if opcode in _WRITES:
                 written.add(identifier)
@@ -67,11 +64,6 @@ def check_list_dataflow(
                 read.setdefault(identifier, name)
             elif opcode == "data_lengthoflist":
                 measured.add(identifier)
-        for value in block.get("inputs", {}).values():
-            for entry in value[1:] if isinstance(value, list) else ():
-                if isinstance(entry, list) and len(entry) >= 3 and entry[0] == 13:
-                    if entry[2] not in lists:
-                        missing.setdefault(entry[2], entry[1])
     if export is not None:
         missing = {
             identifier: name for identifier, name in missing.items()

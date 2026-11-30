@@ -70,6 +70,7 @@ from cattorch.scratch.dsl import (
 )
 from cattorch.scratch.finalize import online_json_size_warning
 from cattorch.scratch.globals import global_references, install
+from cattorch.scratch.references import BROADCASTS, iter_references
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch import interface
@@ -390,15 +391,9 @@ class _Builder:
                 identifier: identify(text)
                 for identifier, text in target.get("broadcasts", {}).items()
             }
-            for block in target["blocks"].values():
-                if not isinstance(block, dict):
-                    continue
-                option = block.get("fields", {}).get("BROADCAST_OPTION")
-                if option is not None:
-                    option[1] = identify(option[0])
-                menu = block.get("inputs", {}).get("BROADCAST_INPUT")
-                if menu is not None and isinstance(menu[1], list) and menu[1][0] == 11:
-                    menu[1][2] = identify(menu[1][1])
+            for section, holder, at, _ in iter_references(target["blocks"]):
+                if section == BROADCASTS:
+                    holder[at + 1] = identify(holder[at])
             if remap:
                 target["blocks"] = remap_ids(target["blocks"], remap)
             target["broadcasts"] = {}
