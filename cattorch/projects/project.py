@@ -34,7 +34,7 @@ from cattorch.results import (
     BoundedDimension, GenerationResult, ProgramResult, ProjectResult, TokenizerResult,
     TranspileResult,
 )
-from cattorch.sprite.procedures import add_warp_procedure
+from cattorch.sprite.procedures import add_warp_procedure, detach_root, root_blocks, slot_id
 from cattorch.projects.templates.template import TEMPLATE_DIR
 from cattorch.scratch.archive import (
     PROJECT_JSON, SPRITE_JSON, read_archive, read_user_archive, write_archive,
@@ -322,11 +322,9 @@ class _Builder:
     def script(self, target: dict, hat: dict, body, *, lists=(), variables=(), y=0) -> None:
         """A script under ``hat`` (a block without ``next`` or ``parent``)."""
         data = Program("script", lists=lists, variables=variables, body=body).compile()
-        root = next(bid for bid, block in data["blocks"].items() if block.get("topLevel"))
+        root = root_blocks(data["blocks"])[0]
         hat_id = f"cattorch_project_hat_{len(data['blocks'])}"
-        data["blocks"][root].update(topLevel=False, parent=hat_id)
-        data["blocks"][root].pop("x", None)
-        data["blocks"][root].pop("y", None)
+        detach_root(data["blocks"][root], hat_id)
         data["blocks"][hat_id] = {
             "next": root, "parent": None, "inputs": {}, "shadow": False,
             "topLevel": True, "x": -400, "y": y, **hat,
@@ -357,9 +355,7 @@ class _Builder:
 
     def monitor(self, name: str, *, kind: str, x: int, y: int, **extra) -> None:
         section = "lists" if kind == "list" else "variables"
-        identifier = next(
-            sid for sid, entry in self.stage[section].items() if entry[0] == name
-        )
+        identifier = slot_id(self.stage, section, name)
         self.monitors.append({
             "id": identifier, "mode": kind,
             "opcode": "data_listcontents" if kind == "list" else "data_variable",

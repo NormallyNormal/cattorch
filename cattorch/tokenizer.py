@@ -29,7 +29,9 @@ from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import collect_warnings, with_warnings
 from cattorch.results import TokenizerResult
 from cattorch.sprite.guards import _EPOCH, _add_epoch_procedure, _epoch_current, _overtaken
-from cattorch.sprite.procedures import add_warp_procedure, merge_variables_by_name, procedure_mutation
+from cattorch.sprite.procedures import (
+    add_warp_procedure, merge_variables_by_name, procedure_mutation, retarget_canvas_calls,
+)
 from cattorch.util.paths import output_file
 from cattorch.scratch.dsl import (
     Expr,
@@ -467,11 +469,7 @@ def _add_tokenizer_interface(
         (interface.DETOKENIZE, "_cattorch detokenize ids"),
     ):
         rename_procedure(sprite, public, inner)
-        for block in sprite["blocks"].values():
-            if block.get("topLevel") and block.get("opcode") == "procedures_call" and (
-                block["mutation"].get("proccode") == inner
-            ):
-                block["mutation"] = procedure_mutation(public)
+        retarget_canvas_calls(sprite, inner, public)
     # A call it resumed during may have read what it wrote meanwhile, and
     # fails too.
     overtaken = (if_(not_(current), _overtaken()),)

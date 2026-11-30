@@ -31,6 +31,7 @@ from contextlib import contextmanager
 from cattorch.scratch import jsmath
 from cattorch.scratch.references import BROADCASTS, VARIABLES, iter_references
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
+from cattorch.sprite.procedures import root_blocks
 from cattorch.scratch.symbols import read_logical_list, write_logical_list
 
 
@@ -454,9 +455,8 @@ class ScratchEmulator:
 
     def _find_roots(self) -> list[str]:
         roots = [
-            bid for bid, block in self.blocks.items()
-            if block.get("topLevel") and block.get("parent") is None
-            and block.get("opcode") != "procedures_definition"
+            bid for bid in root_blocks(self.blocks)
+            if self.blocks[bid].get("opcode") != "procedures_definition"
         ]
         if not roots:
             raise ValueError("no topLevel roots found")

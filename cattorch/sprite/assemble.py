@@ -25,7 +25,8 @@ from cattorch.capture.graph import _GenerationSpec, _GraphInfo, _get_shape
 from cattorch.sprite.guards import _EPOCH, _epoch_current
 from cattorch.interface import STATUS_VARIABLE, is_public_data
 from cattorch.sprite.procedures import (
-    add_warp_procedure, merge_variables_by_name, procedure_mutation, used_lists,
+    add_definition, add_warp_procedure, detach_root, merge_variables_by_name,
+    procedure_mutation, retarget_canvas_calls, root_blocks, used_lists,
 )
 from cattorch.scratch.dsl import Program, call, clear, eq, if_, set_var, var
 from cattorch.scratch.symbols import rename_procedure as _rename_procedure
@@ -95,11 +96,7 @@ def _remove_unused(sprite):
     """Remove unreachable blocks and unreferenced data slots."""
     blocks = sprite.get("blocks", {})
     reachable: set[str] = set()
-    pending = [
-        identifier
-        for identifier, block in blocks.items()
-        if block.get("topLevel") and block.get("parent") is None
-    ]
+    pending = root_blocks(blocks)
     while pending:
         identifier = pending.pop()
         if identifier in reachable or identifier not in blocks:
@@ -148,9 +145,8 @@ def _wrap_optimized_lifecycle(sprite: dict) -> None:
     """Put the compiled stack behind idempotent init and warp forward blocks."""
     blocks = sprite["blocks"]
     roots = [
-        bid for bid, block in blocks.items()
-        if block.get("topLevel") and block.get("parent") is None
-        and block.get("opcode") != "procedures_definition"
+        bid for bid in root_blocks(blocks)
+        if blocks[bid].get("opcode") != "procedures_definition"
     ]
     if len(roots) != 1:
         raise ValueError(f"expected one compiled root before lifecycle wrapping, got {roots}")
@@ -162,9 +158,6 @@ def _wrap_optimized_lifecycle(sprite: dict) -> None:
     sprite.setdefault("variables", {})[initialized_id] = [initialized, 0]
 
     old_root = roots[0]
-    blocks[old_root]["topLevel"] = False
-    blocks[old_root].pop("x", None)
-    blocks[old_root].pop("y", None)
 
     forward_name = interface.FORWARD
     init_name = interface.INIT
@@ -188,26 +181,8 @@ def _wrap_optimized_lifecycle(sprite: dict) -> None:
             "x": 0, "y": y,
         }
 
-    blocks[forward_def] = {
-        "opcode": "procedures_definition", "next": init_check, "parent": None,
-        "inputs": {"custom_block": [1, forward_proto]}, "fields": {},
-        "shadow": False, "topLevel": True, "x": 320, "y": 0,
-    }
-    blocks[forward_proto] = {
-        "opcode": "procedures_prototype", "next": None, "parent": forward_def,
-        "inputs": {}, "fields": {}, "shadow": True, "topLevel": False,
-        "mutation": procedure_mutation(forward_name, warp=True),
-    }
-    blocks[init_def] = {
-        "opcode": "procedures_definition", "next": set_initialized, "parent": None,
-        "inputs": {"custom_block": [1, init_proto]}, "fields": {},
-        "shadow": False, "topLevel": True, "x": 320, "y": 160,
-    }
-    blocks[init_proto] = {
-        "opcode": "procedures_prototype", "next": None, "parent": init_def,
-        "inputs": {}, "fields": {}, "shadow": True, "topLevel": False,
-        "mutation": procedure_mutation(init_name, warp=True),
-    }
+    add_definition(blocks, forward_def, forward_proto, forward_name, init_check, x=320, y=0)
+    add_definition(blocks, init_def, init_proto, init_name, set_initialized, x=320, y=160)
 
     blocks[init_check] = {
         "opcode": "control_if", "next": old_root, "parent": forward_def,
@@ -236,7 +211,7 @@ def _wrap_optimized_lifecycle(sprite: dict) -> None:
         "fields": {"VARIABLE": [initialized, initialized_id]},
         "shadow": False, "topLevel": False,
     }
-    blocks[old_root]["parent"] = init_check
+    detach_root(blocks[old_root], init_check)
 
 
 def _logical_list_sizes(
@@ -403,10 +378,5 @@ def _add_input_checks(sprite: dict, checks: Sequence[Sequence], lists: Sequence[
     add_warp_procedure(sprite, interface.FORWARD, wrapper, x=640, y=960)
     # The loose forward block on the canvas runs the public block, not the
     # procedure it wraps.
-    for block in sprite["blocks"].values():
-        if (
-            block.get("opcode") == "procedures_call" and block.get("topLevel")
-            and block["mutation"].get("proccode") == _CHECKED_FORWARD
-        ):
-            block["mutation"] = procedure_mutation(interface.FORWARD)
+    retarget_canvas_calls(sprite, _CHECKED_FORWARD, interface.FORWARD)
 

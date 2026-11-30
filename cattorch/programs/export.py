@@ -43,7 +43,8 @@ from cattorch.sprite.guards import (
     _stop_overtaken_decoding,
 )
 from cattorch.sprite.procedures import (
-    add_warp_procedure, merge_lists_by_name, merge_variables_by_name, remove_canvas_calls,
+    add_warp_procedure, merge_lists_by_name, merge_variables_by_name, procedure_codes,
+    remove_canvas_calls,
 )
 from cattorch.util.paths import output_file
 from cattorch.scratch.block_combiner import _merge_slots
@@ -193,13 +194,7 @@ def _namespace_entry_procedures(sprite: dict, namespace: str) -> None:
         interface.entry_init(namespace),
         interface.entry_prepare_for_save(namespace),
     }
-    names = {
-        mutation["proccode"]
-        for block in sprite.get("blocks", {}).values()
-        if isinstance((mutation := block.get("mutation")), dict)
-        and isinstance(mutation.get("proccode"), str)
-        and mutation["proccode"] not in protected
-    }
+    names = procedure_codes(sprite) - protected
     for old in names:
         _rename_procedure(sprite, old, interface.entry_internal(namespace, old))
 

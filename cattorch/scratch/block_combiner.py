@@ -14,18 +14,7 @@ Usage
     combined = combine(sprite_a, sprite_b)
 """
 
-
-def _find_chain_end(blocks: dict, start_id: str) -> str:
-    """
-    Follow the `next` pointers from start_id until we reach a block
-    with no `next`. Returns the ID of the last block in the chain.
-    """
-    current = start_id
-    while True:
-        nxt = blocks[current].get("next")
-        if nxt is None:
-            return current
-        current = nxt
+from cattorch.sprite.procedures import chain_tail, detach_root, root_blocks
 
 
 def _find_top_level_root(blocks: dict) -> str:
@@ -34,10 +23,7 @@ def _find_top_level_root(blocks: dict) -> str:
     point of the main script chain (parent=null, topLevel=true).
     Raises if none or more than one is found.
     """
-    roots = [
-        bid for bid, block in blocks.items()
-        if block.get("topLevel") and block.get("parent") is None
-    ]
+    roots = root_blocks(blocks)
     if not roots:
         raise ValueError("no topLevel root block found")
     if len(roots) > 1:
@@ -146,7 +132,7 @@ def combine(sprite_a: dict, sprite_b: dict, *, in_place: bool = False) -> dict:
 
     # 1. Find the join points
     root_a = _find_top_level_root(blocks_a)
-    last_a = _find_chain_end(blocks_a, root_a)
+    last_a = chain_tail(blocks_a, root_a)
 
     root_b = _find_top_level_root(blocks_b)
 
@@ -163,10 +149,7 @@ def combine(sprite_a: dict, sprite_b: dict, *, in_place: bool = False) -> dict:
 
     # 4. Wire the chain: last block of a -> root of b
     blocks_a[last_a]["next"] = root_b
-    blocks_b[root_b]["parent"] = last_a
-    blocks_b[root_b]["topLevel"] = False
-    blocks_b[root_b].pop("x", None)
-    blocks_b[root_b].pop("y", None)
+    detach_root(blocks_b[root_b], last_a)
 
     # 5. Merge blocks
     combined_blocks = {**blocks_a, **blocks_b}

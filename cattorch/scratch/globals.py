@@ -32,6 +32,7 @@ from cattorch import interface
 from cattorch.scratch.references import BROADCASTS, iter_references
 from cattorch.scratch.symbols import refresh_data_display_names
 from cattorch.scratch.remap import remap_ids
+from cattorch.sprite.procedures import procedure_codes, procedure_mutation
 
 _STATUS_OF_LIST = (
     interface.wrong_number_of_items, interface.too_few_items, interface.too_many_items,
@@ -105,13 +106,8 @@ def globalize(
     blocks = sprite.setdefault("blocks", {})
     taken = _all_ids(sprite)
     procedures = _public_procedures(sprite, public_procedures)
-    existing_codes = {
-        block["mutation"]["proccode"] for block in blocks.values()
-        if isinstance(block, dict) and isinstance(block.get("mutation"), dict)
-        and "proccode" in block["mutation"]
-    }
     internal = {procedure: interface.internal_name(procedure) for procedure in procedures}
-    clashes = sorted(set(internal.values()) & existing_codes)
+    clashes = sorted(set(internal.values()) & procedure_codes(sprite))
     if clashes:
         raise RuntimeError(f"cattorch internal error: procedures {clashes} already exist")
     shared = interface.PREPARE_FOR_SAVE in procedures
@@ -350,8 +346,6 @@ def _add_receiver(
     script whose call another broadcast of ``text`` restarted (and so never
     ends) reads that, not an earlier call's status.
     """
-    from cattorch.sprite.procedures import procedure_mutation
-
     hat, mark, run, publish, done = (_fresh_id("receiver", taken) for _ in range(5))
     status = [interface.global_name(export, interface.STATUS_VARIABLE), status_ids[0]]
     blocks[hat] = {

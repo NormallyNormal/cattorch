@@ -74,6 +74,7 @@ from cattorch.sprite.procedures import (
     merge_lists_by_name,
     merge_variables_by_name,
     remove_canvas_calls,
+    root_blocks,
 )
 from cattorch.sprite.assemble import (
     _add_input_checks,
@@ -1961,11 +1962,7 @@ class _Compiler:
 
         self.block_manager.new_context()
         data["blocks"] = self.block_manager.apply_to_blocks(data["blocks"])
-        roots = [
-            bid
-            for bid, block in data["blocks"].items()
-            if block.get("topLevel") and block.get("parent") is None
-        ]
+        roots = root_blocks(data["blocks"])
         if len(roots) != 1:
             raise ValueError(f"expected one instruction root, got {roots}")
         if self.active_node is not None:

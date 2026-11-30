@@ -18,7 +18,9 @@ import uuid
 import numpy as np
 import torch
 
-from cattorch.sprite.procedures import merge_variables_by_name, procedure_mutation
+from cattorch.sprite.procedures import (
+    add_definition, chain_tail, detach_root, merge_variables_by_name, root_blocks,
+)
 from cattorch.storage.codecs import StorageConfig
 from cattorch.scratch.dsl import (
     Program, call, copy_list, set_var, var,
@@ -158,13 +160,8 @@ def _program_stack(sprite: dict, program) -> tuple[str, str]:
     }
     data = remap_ids(data, initial)
     blocks = data["blocks"]
-    root = next(
-        identifier for identifier, block in blocks.items()
-        if block.get("topLevel") and block.get("parent") is None
-    )
-    tail = root
-    while blocks[tail].get("next") is not None:
-        tail = blocks[tail]["next"]
+    root = root_blocks(blocks)[0]
+    tail = chain_tail(blocks, root)
 
     mapping = {}
     for section in ("variables", "lists"):
@@ -492,9 +489,8 @@ def _share_repeated_transformer_layers(
         if any(root_layer.get(command, layer) != layer for command in commands):
             return reject("code from outside the `blocks.N` layers runs between them")
     main_root = next(
-        identifier for identifier, block in blocks.items()
-        if block.get("topLevel") and block.get("parent") is None
-        and block.get("opcode") != "procedures_definition"
+        identifier for identifier in root_blocks(blocks)
+        if blocks[identifier].get("opcode") != "procedures_definition"
     )
     all_commands = set(_chain_until(blocks, main_root, None))
     owned_groups = [
@@ -776,20 +772,8 @@ def _share_repeated_transformer_layers(
     procedure_name = SHARED_LAYER_PROCEDURE
     definition = f"cattorch_shared_layer_definition_{uuid.uuid4().hex[:8]}"
     prototype = f"cattorch_shared_layer_prototype_{uuid.uuid4().hex[:8]}"
-    blocks[definition] = {
-        "opcode": "procedures_definition", "next": starts[0], "parent": None,
-        "inputs": {"custom_block": [1, prototype]}, "fields": {},
-        "shadow": False, "topLevel": True, "x": 640, "y": 0,
-    }
-    blocks[prototype] = {
-        "opcode": "procedures_prototype", "next": None, "parent": definition,
-        "inputs": {}, "fields": {}, "shadow": True, "topLevel": False,
-        "mutation": procedure_mutation(procedure_name, warp=True),
-    }
-    blocks[starts[0]]["parent"] = definition
-    blocks[starts[0]]["topLevel"] = False
-    blocks[starts[0]].pop("x", None)
-    blocks[starts[0]].pop("y", None)
+    add_definition(blocks, definition, prototype, procedure_name, starts[0], x=640, y=0)
+    detach_root(blocks[starts[0]], definition)
 
     for owned in owned_groups[1:]:
         for identifier in owned:
@@ -841,10 +825,7 @@ def _share_repeated_transformer_layers(
         blocks[wrapper_root].update(first_position_xy)
     else:
         blocks[predecessor]["next"] = wrapper_root
-        blocks[wrapper_root]["parent"] = predecessor
-        blocks[wrapper_root]["topLevel"] = False
-        blocks[wrapper_root].pop("x", None)
-        blocks[wrapper_root].pop("y", None)
+        detach_root(blocks[wrapper_root], predecessor)
     blocks[wrapper_tail]["next"] = successor
     if successor in blocks:
         blocks[successor]["parent"] = wrapper_tail

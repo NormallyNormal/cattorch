@@ -18,8 +18,8 @@ from cattorch import interface
 from cattorch.sprite.guards import _BUSY, _EPOCH, _add_epoch_procedure, _epoch_current
 from cattorch.interface import STATUS_VARIABLE
 from cattorch.sprite.procedures import (
-    add_to_procedure, add_warp_procedure, find_procedure_definition, merge_lists_by_name,
-    merge_variables_by_name, used_lists,
+    add_to_procedure, add_warp_procedure, chain_tail, find_procedure_definition,
+    merge_lists_by_name, merge_variables_by_name, slot_id, used_lists,
 )
 from cattorch.scratch.dsl import (
     Program, append, broadcast_and_wait, call, change_var, clear, copy_list, eq, for_each, gt, if_,
@@ -169,9 +169,7 @@ def _guard_cache_capacity(first_cache: tuple[str, int]) -> _TokenCount:
     cache_name, cache_width = first_cache
 
     def report(sprite: dict, identifier: str, parent: str) -> None:
-        cache_id = next(
-            sid for sid, entry in sprite["lists"].items() if entry[0] == cache_name
-        )
+        cache_id = slot_id(sprite, "lists", cache_name)
         list_length = f"{identifier}_list_length"
         sprite["blocks"][identifier] = {
             "opcode": "operator_divide", "next": None, "parent": parent,
@@ -434,9 +432,7 @@ def _add_generation_blocks(
         }
 
     # Update the public cache-length variable after a successful step.
-    terminal = old_root
-    while blocks[terminal].get("next") is not None:
-        terminal = blocks[terminal]["next"]
+    terminal = chain_tail(blocks, old_root)
     if token_count is None:
         tail = f"{prefix}_count_step"
         step_ok = f"{prefix}_count_step_condition"

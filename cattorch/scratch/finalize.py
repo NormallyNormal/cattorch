@@ -27,6 +27,7 @@ from cattorch.scratch.dataflow import check_list_dataflow
 from cattorch.scratch.globals import globalize
 from cattorch.scratch.ids import compact_sprite_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
+from cattorch.sprite.procedures import procedure_codes
 
 log = logging.getLogger(__name__)
 
@@ -107,15 +108,6 @@ def _rename_display_names(sprite: dict, data_names: dict[str, str], procedures: 
             stack.extend(value)
 
 
-def _procedure_codes(sprite: dict) -> set[str]:
-    return {
-        mutation["proccode"]
-        for block in sprite.get("blocks", {}).values()
-        if isinstance((mutation := block.get("mutation")), dict)
-        and isinstance(mutation.get("proccode"), str)
-    }
-
-
 def _mark_internal_names(
     sprite: dict, *, public_data_names: frozenset[str], public_procedures: frozenset[str],
 ) -> None:
@@ -137,7 +129,7 @@ def _mark_internal_names(
     }
     procedures = {
         proccode: interface.internal_name(proccode)
-        for proccode in _procedure_codes(sprite)
+        for proccode in procedure_codes(sprite)
         if not proccode.startswith(interface.INTERNAL_PREFIX)
         and not interface.is_public_procedure(proccode, public_procedures)
     }
@@ -193,7 +185,7 @@ def _compact_internal_display_names(
         # Keep each argument's slot, which calls and the editor read.
         proccode: f"_p{position}" + "".join(f" {slot}" for slot in re.findall(r"%[snb]", proccode))
         for position, proccode in enumerate(sorted(
-            proccode for proccode in _procedure_codes(sprite)
+            proccode for proccode in procedure_codes(sprite)
             if not interface.is_public_procedure(proccode, public_procedures)
         ))
     }

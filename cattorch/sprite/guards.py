@@ -84,7 +84,7 @@ from cattorch import interface
 from cattorch.interface import STATUS_VARIABLE
 from cattorch.sprite.procedures import (
     add_argument_reporters, add_to_procedure, add_warp_procedure, find_procedure_definition,
-    owning_definitions, procedure_arguments, procedure_mutation,
+    owning_definitions, procedure_arguments, procedure_mutation, slot_id,
 )
 from cattorch.scratch.dsl import (
     Program, Statement, argument, argument_id, broadcast_and_wait, call, change_var,
@@ -239,9 +239,7 @@ def _add_init_epoch_entry(sprite: dict, inner: str, prefix: str, *, x: int, y: i
     """
     init = interface.INIT
     sprite = _add_epoch_entry(sprite, init, f"{prefix}_init_public", x=x, y=y, variables=(_EPOCH,))
-    epoch_id = next(
-        identifier for identifier, entry in sprite["variables"].items() if entry[0] == _EPOCH
-    )
+    epoch_id = slot_id(sprite, "variables", _EPOCH)
     for block in sprite["blocks"].values():
         if (
             block.get("opcode") == "procedures_call" and not block.get("topLevel")
@@ -365,9 +363,7 @@ def _stop_overtaken_decoding(sprite: dict) -> None:
     if not _GUARD_DECODERS:
         direct = {blocks[call_id]["mutation"]["proccode"] for call_id in calls[definitions[root]]}
         guarded = [name for name in guarded if name in direct]
-    epoch_id = next(
-        identifier for identifier, entry in sprite["variables"].items() if entry[0] == _EPOCH
-    )
+    epoch_id = slot_id(sprite, "variables", _EPOCH)
 
 
     callers: dict[str, list[str]] = {}
