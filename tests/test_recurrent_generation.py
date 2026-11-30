@@ -15,7 +15,6 @@ from cattorch import (
     UnsupportedModelError, build_project, transpile, verify,
 )
 from cattorch.scratch.emulator import ProjectEmulator
-from cattorch.scratch.symbols import read_logical_list
 from cattorch.interface import TOKEN_IDS
 from shared_models import GRULM, LSTMLM, RECURRENT_MODELS, recurrent_model, reference_rows
 from sprite_helpers import SpriteEmulator, load_sprite, logits
@@ -697,7 +696,7 @@ def test_a_state_longer_than_a_list_is_sharded(tmp_path, small_list_limit):
         logits(emulator), reference_rows(model, [1, 2, 3, 4])[-1].double(), atol=TOLERANCE, rtol=0,
     )
     run(emulator, "cattorch reset")
-    restored = read_logical_list(emulator.lists, "_cattorch state memory")
+    restored = emulator.read_public_list("_cattorch state memory")
     assert restored == pytest.approx(model.start.flatten().tolist())
 
 

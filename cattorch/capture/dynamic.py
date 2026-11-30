@@ -518,7 +518,7 @@ def check_entry_lengths(
     """
     from cattorch.models.experts import _expert_family_context
     from cattorch.interface import (
-        OK, STATUS_VARIABLE, entry_list, entry_procedure, state_list,
+        OK, entry_list, entry_procedure, state_list,
     )
     from cattorch.kernels.registry import default_registry
     from cattorch.programs.program import Input, Output, ProgramCall, StateInput, StateUpdate
@@ -526,7 +526,7 @@ def check_entry_lengths(
     from cattorch.scratch.archive import read_json
     from cattorch.scratch.emulator import ScratchEmulator
     from cattorch.verify import (
-        _compare_values, _get_logical_list, _reading_stored_uses, _set_logical_list,
+        _compare_values, _reading_stored_uses,
     )
 
     registry = default_registry().for_export(adapters=adapters, kernels=kernels)
@@ -591,14 +591,14 @@ def check_entry_lengths(
         }
         replay_states.update(overrides)
         for name, value in replay_states.items():
-            _set_logical_list(emulator, state_list(name), value.flatten().tolist())
+            emulator.write_public_list(state_list(name), value.flatten().tolist())
         bindings = [binding for binding in entry.arguments if isinstance(binding, Input)]
         for binding, value in zip(bindings, inputs):
-            _set_logical_list(
-                emulator, entry_list(entry.name, binding.name), value.flatten().tolist(),
+            emulator.write_public_list(
+                entry_list(entry.name, binding.name), value.flatten().tolist(),
             )
         emulator.call(entry_procedure(entry.name))
-        status = str(emulator.variables.get(emulator.public(STATUS_VARIABLE, is_list=False), ""))
+        status = emulator.status()
         try:
             leaves, after = replayed(reference, entry, inputs, overrides)
         except ValueError as refused:
@@ -622,7 +622,7 @@ def check_entry_lengths(
         ]
         reports = [
             _compare_values(
-                leaf, _get_logical_list(emulator, list_name),
+                leaf, emulator.read_public_list(list_name),
                 **(
                     tolerance_for([leaf], None if accurate is None else [accurate])
                     if exact else {"atol": math.inf, "rtol": math.inf}

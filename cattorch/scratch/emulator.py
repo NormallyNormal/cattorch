@@ -30,6 +30,7 @@ from contextlib import contextmanager
 
 from cattorch.scratch import jsmath
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
+from cattorch.scratch.symbols import read_logical_list, write_logical_list
 
 
 _ARITHMETIC = frozenset({
@@ -401,6 +402,22 @@ class ScratchEmulator:
         if is_list or name in interface.RUNTIME_VARIABLES:
             return interface.global_name(self.name, name)
         return name
+
+    def write_public_list(self, name: str, values: list) -> None:
+        """Fill an exported sprite's public list ``name`` (as built), shard by shard."""
+        write_logical_list(self.lists, self.public(name), values)
+
+    def read_public_list(self, name: str) -> list:
+        """An exported sprite's public list ``name`` (as built), its shards joined."""
+        return read_logical_list(self.lists, self.public(name))
+
+    def status(self) -> str:
+        """How the exported sprite's last call ended: its ``NAME status``."""
+        from cattorch import interface
+
+        return str(self.variables.get(
+            self.public(interface.STATUS_VARIABLE, is_list=False), "missing runtime status",
+        ))
 
     def call(self, block: str) -> None:
         """Run an exported sprite's ``block`` (``cattorch forward``) as a project does.

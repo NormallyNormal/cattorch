@@ -37,29 +37,12 @@ from cattorch.results import (
 from cattorch.util.paths import output_file
 from cattorch.scratch.archive import SPRITE_JSON, read_json, read_user_archive
 from cattorch.scratch.emulator import ScratchEmulator
-from cattorch.scratch.symbols import read_logical_list, write_logical_list
 from cattorch import interface
-from cattorch.interface import FORWARD, OK, STATUS_VARIABLE, input_name, output_name
+from cattorch.interface import FORWARD, OK, input_name, output_name
 
 
 def _normalise_inputs(example_inputs):
     return (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
-
-
-def _set_logical_list(emulator: ScratchEmulator, name: str, values: list) -> None:
-    """Fill an exported sprite's public list ``name`` (as built), shard by shard."""
-    write_logical_list(emulator.lists, emulator.public(name), values)
-
-
-def _get_logical_list(emulator: ScratchEmulator, name: str) -> list:
-    return read_logical_list(emulator.lists, emulator.public(name))
-
-
-def _status(emulator: ScratchEmulator) -> str:
-    """How the exported sprite's last call ended: its ``NAME status``."""
-    return str(emulator.variables.get(
-        emulator.public(STATUS_VARIABLE, is_list=False), "missing runtime status",
-    ))
 
 
 def _compare_values(
@@ -527,12 +510,12 @@ def _program_calls(
             (binding for binding in entry.arguments if isinstance(binding, Input)),
             invocation.inputs,
         ):
-            _set_logical_list(
-                emulator, interface.entry_list(entry.name, binding.name),
+            emulator.write_public_list(
+                interface.entry_list(entry.name, binding.name),
                 value.detach().cpu().flatten().tolist(),
             )
         emulator.call(interface.entry_procedure(entry.name))
-        status = _status(emulator)
+        status = emulator.status()
         output_results = []
         if status == OK:
             leaves = ran if ran is not None else run(invocation)
@@ -540,13 +523,13 @@ def _program_calls(
                 if isinstance(binding, Output):
                     output_results.append(_compare_values(
                         expected,
-                        _get_logical_list(emulator, interface.entry_list(entry.name, binding.name)),
+                        emulator.read_public_list(interface.entry_list(entry.name, binding.name)),
                         atol=atol, rtol=rtol,
                     ))
         state_results = {
             state.name: _compare_values(
                 replay.states[state.name],
-                _get_logical_list(emulator, interface.state_list(state.name)),
+                emulator.read_public_list(interface.state_list(state.name)),
                 atol=atol, rtol=rtol,
             )
             for state in program.states
@@ -741,9 +724,9 @@ def _verify_generation(
             if len(invocation.inputs) != 1:
                 raise ValueError(f"ProgramCall({block!r}, ...) takes one tensor of token IDs")
             values = invocation.inputs[0].detach().cpu().flatten().tolist()
-            _set_logical_list(emulator, interface.TOKEN_IDS, values)
+            emulator.write_public_list(interface.TOKEN_IDS, values)
         emulator.call(f"cattorch {block}")
-        status = _status(emulator)
+        status = emulator.status()
         expected_status = _expected_generation_status(
             emulator.public(interface.TOKEN_IDS), block, values, len(tokens), vocabulary, reference.max_context,
         )
@@ -757,11 +740,11 @@ def _verify_generation(
         if block != "reset" and status == OK == expected_status:
             expected = reference.logits(tokens)
             outputs.append(_compare_values(
-                expected, _get_logical_list(emulator, interface.LOGITS), atol=atol, rtol=rtol,
+                expected, emulator.read_public_list(interface.LOGITS), atol=atol, rtol=rtol,
             ))
             if top_k:
-                values_found = _get_logical_list(emulator, interface.TOP_K_VALUES)
-                ids_found = _get_logical_list(emulator, interface.TOP_K_IDS)
+                values_found = emulator.read_public_list(interface.TOP_K_VALUES)
+                ids_found = emulator.read_public_list(interface.TOP_K_IDS)
                 largest = torch.topk(expected, len(values_found)).values
                 outputs.append(_compare_values(largest, values_found, atol=atol, rtol=rtol))
                 # Ties may list either ID, so the IDs are checked by the
@@ -910,7 +893,7 @@ def _verify_tensors(
     emulator = ScratchEmulator(project)
     for index, value in enumerate(flat_example_inputs(inputs, example_kwargs)):
         name = input_name(index)
-        _set_logical_list(emulator, name, value.detach().cpu().flatten().tolist())
+        emulator.write_public_list(name, value.detach().cpu().flatten().tolist())
     emulator.call(FORWARD)
 
     reference = _tensor_reference(
@@ -939,7 +922,7 @@ def _verify_tensors(
         )
     comparisons = tuple(
         _compare_values(
-            value, _get_logical_list(emulator, name), atol=atol, rtol=rtol,
+            value, emulator.read_public_list(name), atol=atol, rtol=rtol,
         )
         for value, name in zip(leaves, output_names)
     )

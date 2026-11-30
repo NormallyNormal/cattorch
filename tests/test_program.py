@@ -583,7 +583,6 @@ def test_mixed_sign_zero_initial_state_is_stored(tmp_path):
 
 
 def test_sharded_constant_initial_state(tmp_path, small_list_limit):
-    from cattorch.scratch.symbols import read_logical_list, write_logical_list
 
     limit = small_list_limit(100)
     size = 2 * limit + limit // 2
@@ -598,15 +597,15 @@ def test_sharded_constant_initial_state(tmp_path, small_list_limit):
     emulator = load_emulator(result)
     emulator.run_procedure("cattorch init")
     assert [len(emulator.lists[name]) for name in shards] == [limit, limit, limit // 2]
-    assert _floats(read_logical_list(emulator.lists, "cattorch state total")) == [0.0] * size
+    assert _floats(emulator.read_public_list("cattorch state total")) == [0.0] * size
     delta = torch.arange(size, dtype=torch.float32)
-    write_logical_list(emulator.lists, "cattorch step delta", delta.tolist())
+    emulator.write_public_list("cattorch step delta", delta.tolist())
     emulator.run_procedure("cattorch step")
     assert emulator.variables["cattorch status"] == "ok"
-    assert _floats(read_logical_list(emulator.lists, "cattorch state total")) == delta.tolist()
+    assert _floats(emulator.read_public_list("cattorch state total")) == delta.tolist()
     emulator.run_procedure("cattorch reset")
     assert [len(emulator.lists[name]) for name in shards] == [limit, limit, limit // 2]
-    assert _floats(read_logical_list(emulator.lists, "cattorch state total")) == [0.0] * size
+    assert _floats(emulator.read_public_list("cattorch state total")) == [0.0] * size
 
     comparison = verify(_Accumulator().eval(), program, result, calls=(ProgramCall("step", (delta,)),))
     assert comparison.passed, comparison
@@ -626,7 +625,6 @@ class _ShardedReadout(nn.Module):
 def test_output_list_reused_for_a_longer_intermediate_is_sharded(tmp_path, small_list_limit):
     # The compiler computes the product in the output's list before reducing
     # it, so that list must hold the product, not just the one output value.
-    from cattorch.scratch.symbols import read_logical_list
 
     small_list_limit(300)
     size = 650
@@ -643,7 +641,7 @@ def test_output_list_reused_for_a_longer_intermediate_is_sharded(tmp_path, small
     emulator = load_emulator(result)
     emulator.run_procedure("cattorch read")
     assert emulator.variables["cattorch status"] == "ok"
-    value = _floats(read_logical_list(emulator.lists, "cattorch read value"))
+    value = _floats(emulator.read_public_list("cattorch read value"))
     assert value == pytest.approx([float((initial * model.weight).sum())], rel=1e-6)
 
 
