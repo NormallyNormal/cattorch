@@ -520,7 +520,7 @@ def _analyze(args) -> int:
 def _add(args) -> int:
     import dataclasses
 
-    from cattorch.projects.project import add_to_project
+    from cattorch.projects.add_to_project import add_to_project
 
     project = add_to_project(args.project, args.sprites, args.output, replace=args.replace)
     report = dataclasses.asdict(project)

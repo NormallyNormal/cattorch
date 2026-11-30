@@ -44,7 +44,8 @@ from cattorch.results import (
     TensorSpec, TokenizerResult, TranspileResult, VerifyResult, MultiOutputVerifyResult,
 )
 from cattorch.verify import verify
-from cattorch.projects.project import add_to_project, build_project
+from cattorch.projects.add_to_project import add_to_project
+from cattorch.projects.project import build_project
 
 
 _BENCHMARK_EXPORTS = {
