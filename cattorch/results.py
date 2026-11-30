@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 import math
 
@@ -199,14 +199,8 @@ def generation_result(
             TensorSpec(public(interface.TOP_K_IDS), (top_k,), "int64", top_k),
         ]
     return GenerationResult(
-        path=result.path,
-        sprite_name=result.sprite_name,
-        archive_bytes=result.archive_bytes,
-        expanded_json_bytes=result.expanded_json_bytes,
-        block_count=result.block_count,
-        list_count=result.list_count,
-        sharded_lists=result.sharded_lists,
-        warnings=result.warnings,
+        # What every export's result says of its file.
+        **{field.name: getattr(result, field.name) for field in fields(ArtifactResult)},
         inputs=(TensorSpec(
             public(interface.TOKEN_IDS), (1, BoundedDimension("tokens", 1, capacity)), "int64",
             None,

@@ -56,7 +56,7 @@ from cattorch.scratch.finalize import finalize_sprite
 from cattorch.scratch.symbols import (
     rename_lists as _rename_lists, rename_variable as _rename_variable,
     rename_variables as _rename_variables, rename_procedure as _rename_procedure,
-    refresh_data_display_names,
+    rename_procedures as _rename_procedures, refresh_data_display_names,
 )
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT, shard_sprite_lists
@@ -194,9 +194,10 @@ def _namespace_entry_procedures(sprite: dict, namespace: str) -> None:
         interface.entry_init(namespace),
         interface.entry_prepare_for_save(namespace),
     }
-    names = procedure_codes(sprite) - protected
-    for old in names:
-        _rename_procedure(sprite, old, interface.entry_internal(namespace, old))
+    _rename_procedures(sprite, {
+        old: interface.entry_internal(namespace, old)
+        for old in procedure_codes(sprite) - protected
+    })
 
 
 def _deduplicate_program_payloads(sprite: dict, payload_names: set[str]) -> None:

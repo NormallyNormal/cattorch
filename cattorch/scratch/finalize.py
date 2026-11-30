@@ -27,6 +27,7 @@ from cattorch.scratch.dataflow import check_list_dataflow
 from cattorch.scratch.globals import globalize
 from cattorch.scratch.ids import compact_sprite_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
+from cattorch.scratch.symbols import refresh_data_display_names, rename_procedures
 from cattorch.sprite.procedures import procedure_codes
 
 log = logging.getLogger(__name__)
@@ -84,28 +85,8 @@ def _rename_display_names(sprite: dict, data_names: dict[str, str], procedures: 
         for identifier, entry in sprite.get(section, {}).items():
             if identifier in data_names:
                 entry[0] = data_names[identifier]
-    stack = [sprite.get("blocks", {})]
-    while stack:
-        value = stack.pop()
-        if isinstance(value, dict):
-            mutation = value.get("mutation")
-            if isinstance(mutation, dict):
-                proccode = mutation.get("proccode")
-                if proccode in procedures:
-                    mutation["proccode"] = procedures[proccode]
-            stack.extend(value.values())
-        elif isinstance(value, list):
-            # Scratch field/reference arrays redundantly carry a display name
-            # immediately before their typed data ID.
-            for index in range(1, len(value)):
-                identifier = value[index]
-                if (
-                    isinstance(identifier, str)
-                    and identifier in data_names
-                    and isinstance(value[index - 1], str)
-                ):
-                    value[index - 1] = data_names[identifier]
-            stack.extend(value)
+    refresh_data_display_names(sprite.get("blocks", {}), data_names)
+    rename_procedures(sprite, procedures)
 
 
 def _mark_internal_names(

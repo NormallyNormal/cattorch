@@ -111,8 +111,19 @@ def rename_list(sprite: dict, old: str, new: str) -> None:
     rename_lists(sprite, {old: new})
 
 
-def rename_procedure(sprite: dict, old: str, new: str) -> None:
+def rename_procedures(sprite: dict, renames: Mapping[str, str]) -> None:
+    """Rename procedures by proccode, in their definitions and calls, in one pass.
+
+    Every rename applies to the names as they were: one's new name is not
+    renamed again by another.
+    """
+    if not renames:
+        return
     for block in sprite.get("blocks", {}).values():
-        mutation = block.get("mutation")
-        if isinstance(mutation, dict) and mutation.get("proccode") == old:
-            mutation["proccode"] = new
+        mutation = block.get("mutation") if isinstance(block, dict) else None
+        if isinstance(mutation, dict) and mutation.get("proccode") in renames:
+            mutation["proccode"] = renames[mutation["proccode"]]
+
+
+def rename_procedure(sprite: dict, old: str, new: str) -> None:
+    rename_procedures(sprite, {old: new})

@@ -19,6 +19,7 @@ Usage
 import itertools
 import json
 from abc import ABC, abstractmethod
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from contextlib import contextmanager
@@ -2099,19 +2100,7 @@ class SentencePieceBPETokenizer(_TokenizerBase):
             "the unknown token rather than its UTF-8 bytes, and sampled "
             "non-ASCII byte tokens remain visible as <0xNN> markers.",
         )
-        return TokenizerResult(
-            path=result.path,
-            sprite_name=result.sprite_name,
-            archive_bytes=result.archive_bytes,
-            expanded_json_bytes=result.expanded_json_bytes,
-            block_count=result.block_count,
-            list_count=result.list_count,
-            sharded_lists=result.sharded_lists,
-            warnings=result.warnings + warning,
-            tokenizer_type=result.tokenizer_type,
-            token_count=result.token_count,
-            broadcasts=result.broadcasts,
-        )
+        return dataclasses.replace(result, warnings=result.warnings + warning)
 
 
 def transpile_tokenizer(
