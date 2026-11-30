@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING, AbstractSet
 import torch
 
 from cattorch import interface
-from cattorch.capture.graph import _GenerationSpec, _GraphInfo, _get_shape
+from cattorch.capture.graph import _GenerationSpec, _GraphInfo
+from cattorch.capture.op_sets import _get_shape
 from cattorch.sprite.guards import _EPOCH, _epoch_current
 from cattorch.interface import STATUS_VARIABLE, is_public_data
 from cattorch.sprite.procedures import (

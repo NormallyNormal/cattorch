@@ -9,7 +9,8 @@ from typing import Callable, NamedTuple
 
 import torch
 
-from cattorch.capture.graph import _GraphInfo, _get_dtype, _get_shape, _unsupported_operation
+from cattorch.capture.graph import _GraphInfo, _unsupported_operation
+from cattorch.capture.op_sets import _get_dtype, _get_shape
 from cattorch.errors import UnsupportedModelError
 from cattorch.interface import PROJECT_OUTPUT
 from cattorch.kernels.elementwise import (

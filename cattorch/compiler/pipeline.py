@@ -13,9 +13,9 @@ import torch
 
 from cattorch import interface
 from cattorch.capture.frontend import flat_example_inputs
-from cattorch.capture.graph import (
-    _GenerationSpec, _GraphInfo, _check_emission_plan, _get_shape, _prepare_graph,
-)
+from cattorch.capture.graph import _GenerationSpec, _GraphInfo, _prepare_graph
+from cattorch.capture.fusions import _check_emission_plan
+from cattorch.capture.op_sets import _get_shape
 from cattorch.capture.graph_transforms import fold_eval_batch_norms
 from cattorch.compiler.compiler import _Compiler, _tensor_identity
 from cattorch.compiler.input_checks import (

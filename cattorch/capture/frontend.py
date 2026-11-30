@@ -28,6 +28,7 @@ from cattorch.capture.decompositions import (
 )
 from cattorch.errors import UnsupportedModelError
 from cattorch.errors import warn as warn_export
+from cattorch.capture.op_sets import _graph_handled_operations
 
 
 log = logging.getLogger(__name__)
@@ -606,7 +607,6 @@ def _fx_decompositions() -> dict:
     until the graph only contains kept operations or ones with no
     decomposition.
     """
-    from cattorch.capture.graph import _graph_handled_operations
     from cattorch.kernels.registry import default_registry
 
     registry = default_registry()

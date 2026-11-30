@@ -34,6 +34,7 @@ from cattorch.capture.frontend import (
 )
 from cattorch.capture.graph import fold_static_values
 from cattorch.programs.runtime import MethodModule
+from cattorch.capture.op_sets import _module_path
 
 __all__ = [
     "AttentionBlock", "SequenceStepModule", "build_generation_step",
@@ -319,11 +320,6 @@ def _explain_context_failure(model, length: int, example_kwargs, error) -> None:
         ) from error
     except Exception:  # noqa: BLE001 - the trace error is the better report
         return
-
-
-def _module_path(node) -> str | None:
-    stack = node.meta.get("nn_module_stack", {}) or {}
-    return next((entry[0] for entry in reversed(tuple(stack.values())) if entry[0]), None)
 
 
 def _where(node) -> str:

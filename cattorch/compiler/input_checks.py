@@ -5,7 +5,8 @@ import math
 import torch
 
 from cattorch.capture.decompositions import INDEX_BOUND_META
-from cattorch.capture.graph import _NOOP_OPS, _GraphInfo, _get_shape
+from cattorch.capture.graph import _GraphInfo
+from cattorch.capture.op_sets import _NOOP_OPS, _get_shape, _module_path
 from cattorch.errors import UnsupportedModelError
 from cattorch.interface import (
     BOOLEANS, NUMBERS, OK, STATUS_VARIABLE, WHOLE_NUMBERS, input_name, item_checks, length_checks,
@@ -149,7 +150,6 @@ def refuse_runtime_index_checks(nodes, kind: str, sources=None) -> None:
     (``cattorch::check_index``), isn't supported there. ``sources`` names
     the step's inputs by position, the token IDs by default.
     """
-    from cattorch.capture.autoregressive import _module_path
 
     for node in nodes:
         if node.op == "call_function" and str(node.target) == "cattorch.check_index.default":
