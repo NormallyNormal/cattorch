@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from cattorch.util.validation import is_int
 
 if TYPE_CHECKING:
-    from cattorch.storage.quantization import QuantizationReport
+    from cattorch.config.quantization import QuantizationReport
 
 
 @dataclass(frozen=True)

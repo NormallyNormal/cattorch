@@ -4,7 +4,7 @@ from cattorch.models.adapters import ModuleAdapter
 from cattorch.config.codegen import CodegenConfig
 from cattorch.models.fast import FastConfig
 from cattorch.interface import check_export_name
-from cattorch.storage.quantization import QuantizationConfig
+from cattorch.config.quantization import QuantizationConfig
 from cattorch.storage.codecs import StorageConfig
 from cattorch.util.validation import is_int
 

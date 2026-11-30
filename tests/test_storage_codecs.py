@@ -14,7 +14,8 @@ import torch
 
 import cattorch.storage.codecs as storage_module
 from cattorch import QuantizationConfig
-from cattorch.storage.quantization import _symmetric_matrix, effective_group_size
+from cattorch.storage.quantization import _symmetric_matrix
+from cattorch.config.quantization import effective_group_size
 from cattorch.storage.codecs import (
     BASE92_ALPHABET,
     _encode_bytes,

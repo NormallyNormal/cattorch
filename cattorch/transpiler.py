@@ -51,14 +51,11 @@ from cattorch.kernels.api import (
     warn_unused_kernels,
 )
 from cattorch.storage.quantization import (
-    QuantizationConfig,
-    QuantizationReport,
-    _StaticSourceRecorder,
-    _quantized_list_sources,
-    _storage_quantization_report,
-    effective_group_size,
-    expert_bank_effective_ndims,
-    quantize_model,
+    _StaticSourceRecorder, _quantized_list_sources, _storage_quantization_report,
+    expert_bank_effective_ndims, quantize_model,
+)
+from cattorch.config.quantization import (
+    QuantizationConfig, QuantizationReport, effective_group_size,
 )
 from cattorch.sprite.generation_blocks import _finish_generation_prepare, _wrap_generation_lifecycle
 from cattorch.sprite.guards import _guard_generation_init, _guard_plain_calls

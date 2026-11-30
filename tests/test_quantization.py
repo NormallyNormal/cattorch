@@ -5,7 +5,8 @@ import torch
 import torch.nn.functional as F
 
 from cattorch import CodegenConfig, QuantizationConfig, StorageConfig, transpile
-from cattorch.storage.quantization import _symmetric_matrix, effective_group_size, quantize_model
+from cattorch.storage.quantization import _symmetric_matrix, quantize_model
+from cattorch.config.quantization import effective_group_size
 from cattorch.interface import TOKEN_IDS
 from cattorch.verify import round_as_stored
 from sprite_helpers import SpriteEmulator, load_sprite

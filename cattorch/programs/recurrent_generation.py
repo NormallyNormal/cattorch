@@ -38,7 +38,7 @@ from cattorch.programs.program import (
 )
 from cattorch.programs.export import ProgramAssembly, transpile_program
 from cattorch.programs.runtime import MethodModule
-from cattorch.storage.quantization import QuantizationConfig
+from cattorch.config.quantization import QuantizationConfig
 from cattorch.results import GenerationResult, generation_result
 from cattorch.sprite.generation_blocks import _add_generation_blocks, _finish_generation_prepare
 from cattorch.sprite.guards import _guard_generation_init

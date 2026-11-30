@@ -19,11 +19,8 @@ from cattorch.tokenizer import (
 )
 from cattorch.models.fast import FastConfig, FastLayerConfig
 from cattorch.storage.codecs import StorageConfig
-from cattorch.storage.quantization import (
-    QuantizationConfig,
-    QuantizationOverride,
-    QuantizationReport,
-    TensorQuantizationReport,
+from cattorch.config.quantization import (
+    QuantizationConfig, QuantizationOverride, QuantizationReport, TensorQuantizationReport,
 )
 from cattorch.config.codegen import CodegenConfig
 from cattorch.kernels.ops import rotary_embedding

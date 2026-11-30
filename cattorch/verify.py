@@ -21,9 +21,8 @@ from cattorch.config.export_options import validate_export_options, validate_mod
 from cattorch.capture.frontend import flat_example_inputs, model_failure, tensor_output_leaves
 from cattorch.models.huggingface import prepare_huggingface_models
 from cattorch.kernels.registry import default_registry, eval_mode_copy_warning
-from cattorch.storage.quantization import (
-    QuantizationConfig, expert_bank_effective_ndims, quantize_model,
-)
+from cattorch.storage.quantization import expert_bank_effective_ndims, quantize_model
+from cattorch.config.quantization import QuantizationConfig
 from cattorch.storage.codecs import StorageConfig, quantized_storage
 from cattorch.programs.program import (
     ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram, State,

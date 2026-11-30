@@ -26,7 +26,7 @@ import torch
 from cattorch.sprite.procedures import (
     add_warp_procedure, insert_init_call, merge_lists_by_name, merge_variables_by_name,
 )
-from cattorch.storage.quantization import (
+from cattorch.config.quantization import (
     STORED_AS_VECTOR, STORED_BELOW_MINIMUM, STORED_OFF_GRID, effective_group_size,
 )
 from cattorch.storage.codecs import (
