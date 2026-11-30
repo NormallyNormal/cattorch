@@ -1,3 +1,11 @@
+# 1.0.1
+
+## Fixes
+
+- Exports of programs, layer-shared models and recurrent models are now
+  byte-for-byte reproducible between runs: the order of some declarations and
+  block IDs followed Python's per-process string hash seed.
+
 # 1.0.0 - 2026-11-17
 
 cattorch 1.0 freezes the public Python API, the `cattorch` command line and

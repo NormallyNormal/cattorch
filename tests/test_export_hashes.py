@@ -28,8 +28,8 @@ def _groups() -> dict[tuple[str, ...], list[str]]:
 def test_exports_match_the_recorded_hashes(needs):
     if (reason := export_hashes.version_mismatch(needs)) is not None:
         pytest.skip(reason)
-    # A process of its own: the hash seed and PyTorch's choice of kernels are
-    # fixed when the interpreter starts.
+    # A process of its own: PyTorch's choice of kernels is fixed when the
+    # interpreter starts.
     result = subprocess.run(
         [sys.executable, export_hashes.__file__, "--check", *_groups()[needs]],
         cwd=export_hashes.ROOT, env={**os.environ, **export_hashes.ENVIRONMENT},

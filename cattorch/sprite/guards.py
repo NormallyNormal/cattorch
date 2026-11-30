@@ -416,7 +416,8 @@ def _stop_overtaken_decoding(sprite: dict) -> None:
         definition: blocks[blocks[definition]["inputs"]["custom_block"][1]]["mutation"][
             "proccode"
         ]
-        for definition in threaded
+        # In the blocks' order, not the set's: each takes new blocks.
+        for definition in blocks if definition in threaded
     }
     renamed.update({name: take_epoch(name) for name in procedure_names.values()})
     for identifier, block in list(blocks.items()):

@@ -548,7 +548,8 @@ def _share_repeated_transformer_layers(
         )
     log.info("Repeated layer bank roles: %s", bank_roles)
 
-    layer_zero_owned = owned_groups[0]
+    # In the blocks' own order: the edits below add blocks as they go.
+    layer_zero_owned = [identifier for identifier in blocks if identifier in owned_groups[0]]
 
     # Finish every fallible structural check before changing the sprite or the
     # compiler's static tensors.  A rejected candidate must be a true no-op:

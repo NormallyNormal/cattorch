@@ -590,7 +590,7 @@ def _build_entry_wrapper(
         body.extend(finish)
     return Program(
         f"entrypoint_{entrypoint.name}",
-        variables=variables | {
+        variables=sorted(variables | {
             f"_cattorch {entrypoint.name} copy {index}"
             for index, binding in enumerate(entrypoint.returns)
             if not (
@@ -601,8 +601,8 @@ def _build_entry_wrapper(
             f"_cattorch {entrypoint.name} append {index}"
             for index, binding in enumerate(entrypoint.returns)
             if isinstance(binding, StateUpdate) and states[binding.name].mode == "append"
-        },
-        lists=lists,
+        }),
+        lists=sorted(lists),
         body=tuple(body),
     ), tuple(public_outputs)
 
@@ -1104,8 +1104,8 @@ def transpile_program(
             # Not over states a stopped or running call left busy.
             ensure = Program(
                 "program_ensure_states",
-                variables={_STATES_FILLED, _BUSY, _EPOCH, *ensure_variables},
-                lists=ensure_lists,
+                variables=sorted({_STATES_FILLED, _BUSY, _EPOCH, *ensure_variables}),
+                lists=sorted(ensure_lists),
                 body=(if_(eq(add(var(_STATES_FILLED), var(_BUSY)), 0), (
                     set_var(_BUSY, 1), *fill_empty, set_var(_STATES_FILLED, 1),
                     if_else(_epoch_current(), (set_var(_BUSY, 0),), (set_var(_BUSY, 1),)),
@@ -1116,8 +1116,9 @@ def transpile_program(
             )
         else:
             ensure = Program(
-                "program_ensure_states", variables={_STATES_FILLED, *ensure_variables},
-                lists=ensure_lists,
+                "program_ensure_states",
+                variables=sorted({_STATES_FILLED, *ensure_variables}),
+                lists=sorted(ensure_lists),
                 body=(if_(eq(var(_STATES_FILLED), 0), (
                     *fill_empty, set_var(_STATES_FILLED, 1),
                 )),),
@@ -1167,7 +1168,8 @@ def transpile_program(
     )
     lifecycle = (
         (interface.RESET, Program(
-            "program_reset", variables=lifecycle_variables, lists=lifecycle_lists,
+            "program_reset", variables=sorted(lifecycle_variables),
+            lists=sorted(lifecycle_lists),
             body=reset_body,
         )),
         (interface.INIT, Program(

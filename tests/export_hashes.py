@@ -23,10 +23,12 @@ Nothing is normalized away; the harness pins what would otherwise vary:
   cattorch calls it.
 - Python's, NumPy's and PyTorch's generators are seeded from the entry's
   name, and PyTorch runs on one thread.
-- The interpreter runs with ``ENVIRONMENT`` below: a fixed string hash seed,
-  because some declarations are made in the iteration order of a set, and
-  PyTorch's and MKL's portable kernels, because the vectorized ones give
-  different last bits on different CPUs.
+- The interpreter runs with ``ENVIRONMENT`` below: PyTorch's and MKL's
+  portable kernels, because the vectorized ones give different last bits on
+  different CPUs.
+
+Python's string hash seed is deliberately not pinned: an export must not
+depend on the iteration order of a set.
 
 Entries are therefore independent of one another and of the order they run
 in. The hashes still hold numbers PyTorch computed (weights, folded and
@@ -1100,9 +1102,6 @@ def _generation_suite(directory):
 # What has to be set before Python starts. ``main`` restarts the interpreter
 # with these, and the test runs this file in a process that has them.
 ENVIRONMENT = {
-    # The iteration order of sets of names, which decides the order some
-    # variables and blocks are declared in, and so their IDs.
-    "PYTHONHASHSEED": "0",
     # PyTorch, MKL and oneDNN choose kernels by the CPU's instruction sets,
     # and the vectorized ones round differently (even the random numbers a
     # model is initialized with differ in their last bits).
