@@ -9,6 +9,7 @@ supported list and the matrix can only improve.
 from __future__ import annotations
 
 import math
+import re
 import sys
 import warnings
 
@@ -443,11 +444,15 @@ def test_huggingface_defaults_are_noop_without_transformers(tmp_path, monkeypatc
     _export_and_verify(tmp_path, nn.Linear(4, 4), (torch.randn(2, 4),))
 
 
+# transformers 5.24 renamed its outputs' ``past_key_values`` field to ``cache``.
+_CACHE_OUTPUT = r"output\['(cache|past_key_values)'\] \(DynamicCache\)"
+
+
 def test_huggingface_explicit_use_cache_overrides_default(tmp_path):
     model = _tiny_decoder("gpt2").eval()
     ids = torch.randint(0, 64, (1, 8))
     kwargs = {"use_cache": True}
-    with pytest.warns(UserWarning, match="past_key_values"):
+    with pytest.warns(UserWarning, match=_CACHE_OUTPUT):
         result = transpile(model, (ids,), tmp_path / "model", example_kwargs=kwargs)
     assert verify(model, (ids,), result, example_kwargs=kwargs).passed
 
@@ -476,9 +481,10 @@ class DictOutputs(nn.Module):
         if self.kind == "dict":
             return {"logits": x * 2.0, "cache": None, "count": 3, "extra": (x + 1.0, None)}
         transformers = pytest.importorskip("transformers")
-        return transformers.modeling_outputs.CausalLMOutputWithPast(
-            logits=x * 2.0, past_key_values=transformers.DynamicCache(),
-            hidden_states=(x + 1.0,),
+        output = transformers.modeling_outputs.CausalLMOutputWithPast
+        field = "cache" if "cache" in output.__dataclass_fields__ else "past_key_values"
+        return output(
+            logits=x * 2.0, hidden_states=(x + 1.0,), **{field: transformers.DynamicCache()},
         )
 
 
@@ -490,7 +496,7 @@ def test_non_tensor_output_leaves_are_dropped_with_a_warning(tmp_path, kind):
     assert len(result.outputs) == 2
     text = str(record[0].message)
     assert ("output['cache'] (NoneType)" in text) if kind == "dict" else (
-        "output['past_key_values'] (DynamicCache)" in text
+        re.search(_CACHE_OUTPUT, text)
     )
     assert verify(model, (VECTOR,), result).passed
 
