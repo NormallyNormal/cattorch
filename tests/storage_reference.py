@@ -15,10 +15,10 @@ from cattorch.scratch.dsl import (
     mul, repeat, set_var, sub, var,
 )
 from cattorch.storage.codecs import (
-    BASE92_ALPHABET, EncodedList, _base92_decoded_bytes, _consume_base92_digit,
-    _decoded_value, _encode_bytes, _quantized_bytes, encode_values, power_table,
+    BASE92_ALPHABET, EncodedList, _encode_bytes, _quantized_bytes, encode_values, power_table,
     quantize_values,
 )
+from cattorch.storage.decoders import _base92_decoded_bytes, _consume_base92_digit, _decoded_value
 
 
 def encode_quantized_values(

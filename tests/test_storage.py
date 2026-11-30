@@ -15,9 +15,10 @@ from cattorch import (
 from cattorch.storage.static import _static_storage_shard_limits
 from cattorch.storage.codecs import (
     BASE92_ALPHABET, EncodedList, _canonical_huffman_codes, _encode_bytes, _encode_huffman_symbols,
-    _huffman_prefix_table, _length_limited_huffman_lengths, build_shared_unpack_program,
-    quantize_codebook_values, quantize_values, encode_values, rounded_values,
+    _huffman_prefix_table, _length_limited_huffman_lengths, quantize_codebook_values,
+    quantize_values, encode_values, rounded_values,
 )
+from cattorch.storage.decoders import build_shared_unpack_program
 from cattorch.config.storage import quantized_storage
 from cattorch.scratch.dsl import Program, append, delete, item, length, replace
 from cattorch.scratch.finalize import (
@@ -742,9 +743,8 @@ def test_storage_benchmark_bundles_all_variants(tmp_path):
 def test_int4_huffman_banks_split_when_compressed_stream_exceeds_list_limit():
     import random
 
-    from cattorch.storage.codecs import (
-        BASE92_ALPHABET, EncodedList, _build_banked_unpack_program,
-    )
+    from cattorch.storage.codecs import BASE92_ALPHABET, EncodedList
+    from cattorch.storage.decoders import _build_banked_unpack_program
     from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 
     def spec(index, symbols):

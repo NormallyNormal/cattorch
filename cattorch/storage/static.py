@@ -30,9 +30,9 @@ from cattorch.config.quantization import (
     STORED_AS_VECTOR, STORED_BELOW_MINIMUM, STORED_OFF_GRID, effective_group_size,
 )
 from cattorch.storage.codecs import (
-    EncodedList, build_decoder_programs, build_shared_unpack_program, group_scales, rounded_values,
-    _float_bytes, _quantize_arrays, _quantized_bytes,
+    EncodedList, group_scales, rounded_values, _float_bytes, _quantize_arrays, _quantized_bytes,
 )
+from cattorch.storage.decoders import build_decoder_programs, build_shared_unpack_program
 from cattorch.config.storage import StorageConfig
 from cattorch.scratch.dsl import (
     Program, add, append, change_var, clear, for_each, item, length, repeat, set_var, var,
