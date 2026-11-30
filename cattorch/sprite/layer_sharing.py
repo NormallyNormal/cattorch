@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from cattorch.sprite.procedures import (
-    add_definition, chain_tail, detach_root, merge_variables_by_name, root_blocks,
+    add_definition, chain_tail, detach_root, merge_variables_by_name, root_blocks, suffix_ids,
 )
 from cattorch.storage.codecs import StorageConfig
 from cattorch.scratch.dsl import (
@@ -152,13 +152,7 @@ def _descendants(
 def _program_stack(sprite: dict, program) -> tuple[str, str]:
     """Merge a DSL stack by display name and return its root and tail."""
     data = program.compile()
-    suffix = uuid.uuid4().hex[:8]
-    initial = {
-        identifier: f"{identifier}_{suffix}"
-        for section in ("blocks", "variables", "lists")
-        for identifier in data.get(section, {})
-    }
-    data = remap_ids(data, initial)
+    data = suffix_ids(data, uuid.uuid4().hex[:8], ("blocks", "variables", "lists"))
     blocks = data["blocks"]
     root = root_blocks(blocks)[0]
     tail = chain_tail(blocks, root)

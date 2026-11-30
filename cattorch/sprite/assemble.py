@@ -28,6 +28,7 @@ from cattorch.sprite.procedures import (
     add_definition, add_warp_procedure, detach_root, merge_variables_by_name,
     procedure_mutation, retarget_canvas_calls, root_blocks, used_lists,
 )
+from cattorch.scratch.block_combiner import local_base
 from cattorch.scratch.dsl import Program, call, clear, eq, if_, set_var, var
 from cattorch.scratch.symbols import rename_procedure as _rename_procedure
 from cattorch.scratch.remap import remap_ids
@@ -42,12 +43,6 @@ log = logging.getLogger(__name__)
 def _merge_duplicate_lists(sprite):
     """Merge local lists (names starting with '_') that have identical contents."""
     lists = sprite.get("lists", {})
-
-    def local_base(name: str) -> str:
-        for index in range(len(name) - 1, 0, -1):
-            if name[index] == '_' and name[index + 1:].isdigit():
-                return name[:index]
-        return name
 
     # Only combine repeated instances of the same logical local.  Two
     # differently named empty work lists can be live simultaneously inside a
@@ -82,11 +77,7 @@ def _merge_duplicate_lists(sprite):
         name = entry[0]
         if not name.startswith("_"):
             continue
-        base = name
-        for i in range(len(name) - 1, 0, -1):
-            if name[i] == '_' and name[i+1:].isdigit():
-                base = name[:i]
-                break
+        base = local_base(name)
         count = base_counts.get(base, 0) + 1
         base_counts[base] = count
         entry[0] = base if count == 1 else f"{base}_{count}"

@@ -37,6 +37,14 @@ def _find_top_level_root(blocks: dict) -> str:
 LOCAL_PREFIX = "_"
 
 
+def local_base(name: str) -> str:
+    """A numbered local's name without its number: ``_index_map_2`` → ``_index_map``."""
+    for index in range(len(name) - 1, 0, -1):
+        if name[index] == "_" and name[index + 1:].isdigit():
+            return name[:index]
+    return name
+
+
 def _merge_slots(primary: dict, secondary: dict) -> tuple[dict, dict[str, str]]:
     """
     Merge two variable or list dicts.
@@ -62,12 +70,7 @@ def _merge_slots(primary: dict, secondary: dict) -> tuple[dict, dict[str, str]]:
     for entry in primary.values():
         name = entry[0]
         if name.startswith(LOCAL_PREFIX):
-            # Parse base name: "_index_map_2" -> "_index_map"
-            base = name
-            for i in range(len(name) - 1, 0, -1):
-                if name[i] == '_' and name[i+1:].isdigit():
-                    base = name[:i]
-                    break
+            base = local_base(name)
             local_counts[base] = local_counts.get(base, 0) + 1
 
     for sid, entry in secondary.items():

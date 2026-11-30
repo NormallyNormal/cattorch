@@ -59,6 +59,41 @@ def procedure_codes(sprite: dict) -> set[str]:
     }
 
 
+def suffix_ids(
+    data: dict, suffix: str,
+    sections: Sequence[str] = ("blocks", "variables", "lists", "broadcasts"),
+) -> dict:
+    """A copy of a compiled fragment with ``_suffix`` added to every ID in ``sections``.
+
+    With a fresh suffix, nothing the fragment brings can collide with what
+    a sprite already has.
+    """
+    return remap_ids(data, {
+        identifier: f"{identifier}_{suffix}"
+        for section in sections
+        for identifier in data.get(section, {})
+    })
+
+
+def merge_broadcasts(sprite: dict, added: dict[str, str]) -> dict[str, str]:
+    """Declare the messages ``added`` (by ID) in ``sprite``, one ID per message.
+
+    A message the sprite already has keeps its ID there. Returns the IDs to
+    replace, by the ID that replaces each, for the caller's blocks.
+    """
+    broadcasts = sprite.setdefault("broadcasts", {})
+    by_message = {message: identifier for identifier, message in broadcasts.items()}
+    remap = {}
+    for identifier, message in added.items():
+        winner = by_message.get(message)
+        if winner is None:
+            broadcasts[identifier] = message
+            by_message[message] = identifier
+        else:
+            remap[identifier] = winner
+    return remap
+
+
 def _merge_slots_by_name(
     sprite: dict, section: str, names: set[str],
     added: tuple[frozenset[str], frozenset[str]] | None,
@@ -186,27 +221,11 @@ def add_warp_procedure(
         section: {entry[0] for entry in data.get(section, {}).values()}
         for section in ("variables", "lists")
     }
-    mapping = {
-        identifier: f"{identifier}_{suffix}"
-        for section in ("blocks", "variables", "lists", "broadcasts")
-        for identifier in data.get(section, {})
-    }
-    data = remap_ids(data, mapping)
+    data = suffix_ids(data, suffix)
     sprite["blocks"].update(data.get("blocks", {}))
     sprite.setdefault("variables", {}).update(data.get("variables", {}))
     sprite.setdefault("lists", {}).update(data.get("lists", {}))
-    existing_broadcasts = {
-        message: identifier
-        for identifier, message in sprite.setdefault("broadcasts", {}).items()
-    }
-    broadcast_remap = {}
-    for identifier, message in data.get("broadcasts", {}).items():
-        winner = existing_broadcasts.get(message)
-        if winner is None:
-            sprite["broadcasts"][identifier] = message
-            existing_broadcasts[message] = identifier
-        else:
-            broadcast_remap[identifier] = winner
+    broadcast_remap = merge_broadcasts(sprite, data.get("broadcasts", {}))
     if broadcast_remap:
         sprite["blocks"] = remap_ids(sprite["blocks"], broadcast_remap, share_unchanged=True)
     # Every ID in data carries this call's fresh suffix, so the sprite's

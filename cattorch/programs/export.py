@@ -43,8 +43,8 @@ from cattorch.sprite.guards import (
     _stop_overtaken_decoding,
 )
 from cattorch.sprite.procedures import (
-    add_warp_procedure, merge_lists_by_name, merge_variables_by_name, procedure_codes,
-    remove_canvas_calls,
+    add_warp_procedure, merge_broadcasts, merge_lists_by_name, merge_variables_by_name,
+    procedure_codes, remove_canvas_calls, suffix_ids,
 )
 from cattorch.util.paths import output_file
 from cattorch.scratch.block_combiner import _merge_slots
@@ -127,9 +127,7 @@ def _merge_sprite_targets(left: dict, right: dict) -> dict:
     right = dict(right)
     block_collisions = set(result.get("blocks", {})) & set(right.get("blocks", {}))
     if block_collisions:
-        suffix = uuid.uuid4().hex[:8]
-        mapping = {identifier: f"{identifier}_{suffix}" for identifier in right["blocks"]}
-        right = remap_ids(right, mapping)
+        right = suffix_ids(right, uuid.uuid4().hex[:8], ("blocks",))
 
     variables, variable_remap = _merge_slots(
         result.get("variables", {}), right.get("variables", {}),
@@ -139,16 +137,7 @@ def _merge_sprite_targets(left: dict, right: dict) -> dict:
     )
     blocks = remap_ids(right.get("blocks", {}), {**variable_remap, **list_remap})
 
-    broadcasts = result.setdefault("broadcasts", {})
-    by_message = {message: identifier for identifier, message in broadcasts.items()}
-    broadcast_remap = {}
-    for identifier, message in right.get("broadcasts", {}).items():
-        winner = by_message.get(message)
-        if winner is None:
-            broadcasts[identifier] = message
-            by_message[message] = identifier
-        else:
-            broadcast_remap[identifier] = winner
+    broadcast_remap = merge_broadcasts(result, right.get("broadcasts", {}))
     if broadcast_remap:
         blocks = remap_ids(blocks, broadcast_remap)
 

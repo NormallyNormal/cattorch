@@ -34,7 +34,9 @@ from cattorch.results import (
     BoundedDimension, GenerationResult, ProgramResult, ProjectResult, TokenizerResult,
     TranspileResult,
 )
-from cattorch.sprite.procedures import add_warp_procedure, detach_root, root_blocks, slot_id
+from cattorch.sprite.procedures import (
+    add_warp_procedure, detach_root, root_blocks, slot_id, suffix_ids,
+)
 from cattorch.projects.templates.template import TEMPLATE_DIR
 from cattorch.scratch.archive import (
     PROJECT_JSON, SPRITE_JSON, read_archive, read_user_archive, write_archive,
@@ -319,13 +321,7 @@ class _Builder:
             target["blocks"] = remap_ids(target["blocks"], remap)
 
     def _merge(self, target: dict, data: dict) -> None:
-        suffix = uuid.uuid4().hex[:8]
-        mapping = {
-            identifier: f"{identifier}_{suffix}"
-            for section in ("blocks", "variables", "lists", "broadcasts")
-            for identifier in data.get(section, {})
-        }
-        data = remap_ids(data, mapping)
+        data = suffix_ids(data, uuid.uuid4().hex[:8])
         target["blocks"].update(data["blocks"])
         target.setdefault("variables", {}).update(data.get("variables", {}))
         target.setdefault("lists", {}).update(data.get("lists", {}))
