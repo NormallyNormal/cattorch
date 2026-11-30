@@ -153,6 +153,31 @@ def entry_procedure(entrypoint: str) -> str:
     return f"cattorch {entrypoint}"
 
 
+def entry_internal(entrypoint: str, name: str) -> str:
+    """Something internal that belongs to one program entry point."""
+    return f"_cattorch {entrypoint} {name}"
+
+
+def entry_compute(entrypoint: str) -> str:
+    """The procedure that runs an entry point's model code."""
+    return entry_internal(entrypoint, "compute")
+
+
+def entry_init(entrypoint: str) -> str:
+    """The procedure that decodes an entry point's weights."""
+    return entry_internal(entrypoint, "init")
+
+
+def entry_prepare_for_save(entrypoint: str) -> str:
+    """The procedure that clears an entry point's decoded weights."""
+    return entry_internal(entrypoint, "prepare for save")
+
+
+def entry_initialized(entrypoint: str) -> str:
+    """The variable that says an entry point's weights are decoded."""
+    return entry_internal(entrypoint, "initialized")
+
+
 # How the weights are stored, for display, and every value each can hold.
 STORAGE_VARIABLES = {
     "cattorch storage compression": ("none", "base92", "base92-huffman-int4"),

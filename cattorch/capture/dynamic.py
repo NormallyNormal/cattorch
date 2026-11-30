@@ -517,7 +517,9 @@ def check_entry_lengths(
     with the ``QuantizationReport`` its quantization gave as ``gptq_report``.
     """
     from cattorch.models.experts import _expert_family_context
-    from cattorch.interface import OK, STATUS_VARIABLE
+    from cattorch.interface import (
+        OK, STATUS_VARIABLE, entry_list, entry_procedure, state_list,
+    )
     from cattorch.kernels.registry import default_registry
     from cattorch.programs.program import Input, Output, ProgramCall, StateInput, StateUpdate
     from cattorch.programs.runtime import program_replay
@@ -589,11 +591,13 @@ def check_entry_lengths(
         }
         replay_states.update(overrides)
         for name, value in replay_states.items():
-            _set_logical_list(emulator, f"cattorch state {name}", value.flatten().tolist())
+            _set_logical_list(emulator, state_list(name), value.flatten().tolist())
         bindings = [binding for binding in entry.arguments if isinstance(binding, Input)]
         for binding, value in zip(bindings, inputs):
-            _set_logical_list(emulator, f"cattorch {entry.name} {binding.name}", value.flatten().tolist())
-        emulator.call(f"cattorch {entry.name}")
+            _set_logical_list(
+                emulator, entry_list(entry.name, binding.name), value.flatten().tolist(),
+            )
+        emulator.call(entry_procedure(entry.name))
         status = str(emulator.variables.get(emulator.public(STATUS_VARIABLE, is_list=False), ""))
         try:
             leaves, after = replayed(reference, entry, inputs, overrides)
@@ -608,12 +612,12 @@ def check_entry_lengths(
         exactly = precise(entry, inputs, overrides)
         expected = [
             (leaf, None if exactly is None else exactly[0][position],
-             f"cattorch {entry.name} {binding.name}")
+             entry_list(entry.name, binding.name))
             for position, (binding, leaf) in enumerate(zip(entry.returns, leaves))
             if isinstance(binding, Output)
         ]
         expected += [
-            (after[name], None if exactly is None else exactly[1][name], f"cattorch state {name}")
+            (after[name], None if exactly is None else exactly[1][name], state_list(name))
             for name in states
         ]
         reports = [

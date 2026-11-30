@@ -38,6 +38,7 @@ from cattorch.util.paths import output_file
 from cattorch.scratch.archive import SPRITE_JSON, read_json, read_user_archive
 from cattorch.scratch.emulator import ScratchEmulator
 from cattorch.scratch.symbols import read_logical_list, write_logical_list
+from cattorch import interface
 from cattorch.interface import FORWARD, OK, STATUS_VARIABLE, input_name, output_name
 
 
@@ -527,10 +528,10 @@ def _program_calls(
             invocation.inputs,
         ):
             _set_logical_list(
-                emulator, f"cattorch {entry.name} {binding.name}",
+                emulator, interface.entry_list(entry.name, binding.name),
                 value.detach().cpu().flatten().tolist(),
             )
-        emulator.call(f"cattorch {entry.name}")
+        emulator.call(interface.entry_procedure(entry.name))
         status = _status(emulator)
         output_results = []
         if status == OK:
@@ -539,13 +540,13 @@ def _program_calls(
                 if isinstance(binding, Output):
                     output_results.append(_compare_values(
                         expected,
-                        _get_logical_list(emulator, f"cattorch {entry.name} {binding.name}"),
+                        _get_logical_list(emulator, interface.entry_list(entry.name, binding.name)),
                         atol=atol, rtol=rtol,
                     ))
         state_results = {
             state.name: _compare_values(
                 replay.states[state.name],
-                _get_logical_list(emulator, f"cattorch state {state.name}"),
+                _get_logical_list(emulator, interface.state_list(state.name)),
                 atol=atol, rtol=rtol,
             )
             for state in program.states
@@ -695,8 +696,6 @@ def _verify_generation(
     rtol: float,
 ) -> ProgramVerifyResult:
     """Run generation block calls in the emulator and compare each with PyTorch."""
-    from cattorch import interface
-
     project = _sprite_json(sprite, GenerationResult, "a generation")
     path = getattr(sprite, "path", sprite)
     emulator = ScratchEmulator(project)
@@ -792,8 +791,6 @@ def _check_generation_program(project: dict, sprite, program, top_k: bool) -> No
     compared lists its ``top_k``, so another program would report false
     failures or skip checks.
     """
-    from cattorch import interface
-
     stored = next(
         (entry[1] for entry in project.get("variables", {}).values()
          if entry[0] == interface.MAX_CONTEXT),
@@ -823,8 +820,6 @@ def _expected_generation_status(
     tokens: str, block: str, values: list, cached: int, vocabulary: int, max_context: int | None,
 ) -> str:
     """The status a generation block should end with; ``tokens`` is its token IDs' global."""
-    from cattorch import interface
-
     if block == "reset":
         return OK
     if block == "decode" and len(values) != 1:

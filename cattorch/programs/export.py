@@ -171,7 +171,7 @@ def _namespace_entry_storage(sprite: dict, namespace: str) -> dict[str, str]:
         for entry in sprite.get("lists", {}).values()
         if entry[0].startswith(("W_", "cattorch payload ", "cattorch scale payload "))
     ]
-    _rename_lists(sprite, {old: f"_cattorch {namespace} {old}" for old in names})
+    _rename_lists(sprite, {old: interface.entry_internal(namespace, old) for old in names})
     variable_names = [
         entry[0]
         for entry in sprite.get("variables", {}).values()
@@ -181,17 +181,17 @@ def _namespace_entry_storage(sprite: dict, namespace: str) -> dict[str, str]:
             and entry[0].endswith((" payload", " table"))
         )
     ]
-    _rename_variables(sprite, {old: f"_cattorch {namespace} {old}" for old in variable_names})
+    _rename_variables(sprite, {old: interface.entry_internal(namespace, old) for old in variable_names})
     names.extend(variable_names)
-    return {old: f"_cattorch {namespace} {old}" for old in names}
+    return {old: interface.entry_internal(namespace, old) for old in names}
 
 
 def _namespace_entry_procedures(sprite: dict, namespace: str) -> None:
     """Keep private helpers from different entrypoint compilations distinct."""
     protected = {
-        f"_cattorch {namespace} compute",
-        f"_cattorch {namespace} init",
-        f"_cattorch {namespace} prepare for save",
+        interface.entry_compute(namespace),
+        interface.entry_init(namespace),
+        interface.entry_prepare_for_save(namespace),
     }
     names = {
         mutation["proccode"]
@@ -201,7 +201,7 @@ def _namespace_entry_procedures(sprite: dict, namespace: str) -> None:
         and mutation["proccode"] not in protected
     }
     for old in names:
-        _rename_procedure(sprite, old, f"_cattorch {namespace} {old}")
+        _rename_procedure(sprite, old, interface.entry_internal(namespace, old))
 
 
 def _deduplicate_program_payloads(sprite: dict, payload_names: set[str]) -> None:
@@ -233,8 +233,13 @@ _state_list = interface.state_list
 _input_list = interface.entry_list
 
 
+def _initial_state_list(state: str) -> str:
+    """The list that keeps a state's starting values, for reset."""
+    return f"_cattorch initial state {state}"
+
+
 def _temporary_return(entrypoint: str, index: int) -> str:
-    return f"_cattorch {entrypoint} return {index}"
+    return interface.entry_internal(entrypoint, f"return {index}")
 
 
 _ENSURE_STATES = "_cattorch ensure states"
@@ -308,7 +313,7 @@ def _interface_renames(
     broadcasts: dict[str, str] = {}
     defaults: dict[str, dict[str, str]] = {}
     for entrypoint in program.entrypoints:
-        defaults[f"cattorch {entrypoint.name}"] = procedures
+        defaults[interface.entry_procedure(entrypoint.name)] = procedures
         for binding in (*entrypoint.arguments, *entrypoint.returns):
             if isinstance(binding, (Input, Output)):
                 defaults[_input_list(entrypoint.name, binding.name)] = lists
@@ -404,8 +409,8 @@ def _build_entry_wrapper(
     """
     states = {state.name: state for state in program.states}
     status = STATUS_VARIABLE
-    internal = f"_cattorch {entrypoint.name} compute"
-    completion = interface.completion(f"cattorch {entrypoint.name}")
+    internal = interface.entry_compute(entrypoint.name)
+    completion = interface.completion(interface.entry_procedure(entrypoint.name))
     public_outputs = []
     lists = set()
     variables = {status, gate, *finish_variables} if hidden else {status, *finish_variables}
@@ -535,11 +540,11 @@ def _build_entry_wrapper(
             destination = _state_list(state.name)
         if isinstance(binding, StateUpdate) and states[binding.name].mode == "append":
             commits.extend(copy_list(
-                temporary, destination, f"_cattorch {entrypoint.name} append {index}",
+                temporary, destination, interface.entry_internal(entrypoint.name, f"append {index}"),
                 clear_first=False,
             ))
         else:
-            copy = copy_list(temporary, destination, f"_cattorch {entrypoint.name} copy {index}")
+            copy = copy_list(temporary, destination, interface.entry_internal(entrypoint.name, f"copy {index}"))
             commits.extend((if_(eq(var(gate), 1), copy),) if index in hidden else copy)
     if not guarded:
         computation.append(if_(ok, tuple(commits)))
@@ -571,7 +576,7 @@ def _build_entry_wrapper(
         body.append(if_(ok, (if_(current, tuple(computation)),)))
         # Another call may have finished decoding the weights while this one
         # was, and this one then left them half overwritten.
-        initialized = f"_cattorch {entrypoint.name} initialized"
+        initialized = interface.entry_initialized(entrypoint.name)
         variables.add(initialized)
         body.append(if_else(
             current,
@@ -582,14 +587,14 @@ def _build_entry_wrapper(
     return Program(
         f"entrypoint_{entrypoint.name}",
         variables=sorted(variables | {
-            f"_cattorch {entrypoint.name} copy {index}"
+            interface.entry_internal(entrypoint.name, f"copy {index}")
             for index, binding in enumerate(entrypoint.returns)
             if not (
                 isinstance(binding, StateUpdate)
                 and states[binding.name].mode == "append"
             )
         } | {
-            f"_cattorch {entrypoint.name} append {index}"
+            interface.entry_internal(entrypoint.name, f"append {index}")
             for index, binding in enumerate(entrypoint.returns)
             if isinstance(binding, StateUpdate) and states[binding.name].mode == "append"
         }),
@@ -792,7 +797,7 @@ def transpile_program(
 
     combined = None
     entry_results = []
-    flags = [f"_cattorch {entry.name} initialized" for entry in program.entrypoints]
+    flags = [interface.entry_initialized(entry.name) for entry in program.entrypoints]
     all_initialized = _all_initialized(flags) if _initialized_flag else ()
     sub_warnings: list[str] = []
     # Why layer sharing skipped each entry point, when it was asked for.
@@ -915,16 +920,16 @@ def transpile_program(
         # the public blocks.
         _remove_canvas_calls(sprite, interface.FORWARD)
         _remove_canvas_calls(sprite, interface.INIT)
-        internal = f"_cattorch {entrypoint.name} compute"
+        internal = interface.entry_compute(entrypoint.name)
         _rename_procedure(sprite, interface.FORWARD, internal)
-        _rename_procedure(sprite, interface.INIT, f"_cattorch {entrypoint.name} init")
+        _rename_procedure(sprite, interface.INIT, interface.entry_init(entrypoint.name))
         _rename_procedure(
             sprite, interface.PREPARE_FOR_SAVE,
-            f"_cattorch {entrypoint.name} prepare for save",
+            interface.entry_prepare_for_save(entrypoint.name),
         )
         _rename_variable(
             sprite, interface.INITIALIZED_VARIABLE,
-            f"_cattorch {entrypoint.name} initialized",
+            interface.entry_initialized(entrypoint.name),
         )
         _namespace_entry_procedures(sprite, entrypoint.name)
         interface_renames: dict[str, str] = {}
@@ -972,18 +977,18 @@ def transpile_program(
             )
         if _guard_overlaps:
             combined = _add_epoch_procedure(
-                combined, f"cattorch {entrypoint.name}", wrapper_program,
+                combined, interface.entry_procedure(entrypoint.name), wrapper_program,
                 x=640, y=160 + 160 * position,
                 refusal=(
                     (set_var(STATUS_VARIABLE, interface.INTERRUPTED),) if program.states else None
                 ),
                 variables=(STATUS_VARIABLE,),
-                completion=interface.completion(f"cattorch {entrypoint.name}"),
+                completion=interface.completion(interface.entry_procedure(entrypoint.name)),
             )
         else:
             combined = _add_warp_procedure(
                 combined,
-                f"cattorch {entrypoint.name}",
+                interface.entry_procedure(entrypoint.name),
                 wrapper_program,
                 x=640,
                 y=160 + 160 * position,
@@ -1041,14 +1046,14 @@ def transpile_program(
     for state in program.states:
         values = state.initial.detach().cpu().flatten().tolist()
         if fills[state.name] is None:
-            _set_list_contents(combined, f"_cattorch initial state {state.name}", values)
+            _set_list_contents(combined, _initial_state_list(state.name), values)
         # Filled at run time instead.
         _set_list_contents(
             combined, _state_list(state.name), [] if state.name in empty_on_load else values,
         )
 
     lifecycle_lists = {_state_list(state.name) for state in program.states} | {
-        f"_cattorch initial state {state.name}"
+        _initial_state_list(state.name)
         for state in program.states if fills[state.name] is None
     }
     lifecycle_variables = {
@@ -1062,7 +1067,7 @@ def transpile_program(
             reset_body.append(call(_fill_procedure(index)))
             continue
         reset_body.extend(copy_list(
-            f"_cattorch initial state {state.name}",
+            _initial_state_list(state.name),
             _state_list(state.name),
             f"_cattorch reset {index}",
         ))
@@ -1077,7 +1082,7 @@ def transpile_program(
             if_(eq(length(_state_list(state.name)), 0), (
                 (call(_fill_procedure(index)),) if fills[state.name] is not None
                 else copy_list(
-                    f"_cattorch initial state {state.name}", _state_list(state.name),
+                    _initial_state_list(state.name), _state_list(state.name),
                     f"_cattorch reset {index}",
                 )
             ))
@@ -1120,7 +1125,7 @@ def transpile_program(
         if _guard_overlaps:
             # A call running meanwhile decodes the weights itself.
             init_body.append(set_var(flag, 0))
-        init_body.append(call(f"_cattorch {entry.name} init"))
+        init_body.append(call(interface.entry_init(entry.name)))
     if _guard_overlaps:
         init_body.append(_init_outcome(flags))
         init_body.extend(all_initialized)
@@ -1128,7 +1133,7 @@ def transpile_program(
         init_body.extend((*all_initialized, set_var(STATUS_VARIABLE, interface.OK)))
     init_body.append(broadcast_and_wait(interface.completion(interface.INIT)))
     prepare_body: list[Statement] = [
-        call(f"_cattorch {entry.name} prepare for save") for entry in program.entrypoints
+        call(interface.entry_prepare_for_save(entry.name)) for entry in program.entrypoints
     ]
     prepare_body.extend((
         *all_initialized, set_var(STATUS_VARIABLE, interface.OK),
@@ -1231,7 +1236,7 @@ def transpile_program(
         for state in program.states
     })
     program_capacities.update({
-        f"_cattorch initial state {state.name}": state.initial.numel()
+        _initial_state_list(state.name): state.initial.numel()
         for state in program.states if fills[state.name] is None
     })
     public_data_names = {STATUS_VARIABLE}
@@ -1250,7 +1255,7 @@ def transpile_program(
             *lifecycle_procedures,
             *(_state_list(state.name) for state in program.states),
             *(
-                f"cattorch {entry.name}{suffix}" for entry in program.entrypoints
+                interface.entry_procedure(entry.name) + suffix for entry in program.entrypoints
                 for suffix in ("", " complete")
             ),
             *(

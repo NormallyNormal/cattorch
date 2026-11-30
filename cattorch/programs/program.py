@@ -266,12 +266,14 @@ class ExportProgram:
         if len(state_names) != len(set(state_names)):
             raise ValueError("state names must be unique")
         states = {value.name: value for value in self.states}
-        public_names = {f"cattorch state {state.name}": ("state", state.name) for state in self.states}
+        public_names = {
+            interface.state_list(state.name): ("state", state.name) for state in self.states
+        }
         for entrypoint in self.entrypoints:
             for binding in (*entrypoint.arguments, *entrypoint.returns):
                 if not isinstance(binding, (Input, Output)):
                     continue
-                name = f"cattorch {entrypoint.name} {binding.name}"
+                name = interface.entry_list(entrypoint.name, binding.name)
                 owner = ("entrypoint", entrypoint.name)
                 if name in public_names and public_names[name] != owner:
                     raise ValueError(

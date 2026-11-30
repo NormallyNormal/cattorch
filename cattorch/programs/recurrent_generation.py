@@ -205,7 +205,7 @@ def _generation_interface(
         _remove_completion_broadcast(sprite, interface.completion(interface.RESET))
         _remove_completion_broadcast(sprite, interface.completion(interface.PREPARE_FOR_SAVE))
         _remove_completion_broadcast(sprite, interface.completion(interface.INIT))
-        rename_variable(sprite, f"_cattorch {_ENTRY} initialized", interface.INITIALIZED_VARIABLE)
+        rename_variable(sprite, interface.entry_initialized(_ENTRY), interface.INITIALIZED_VARIABLE)
 
         top_k_lists = (
             (interface.TOP_K_VALUES, interface.TOP_K_IDS) if program.top_k is not None else ()
