@@ -12,7 +12,7 @@ from cattorch import (
 from cattorch.kernels.api import Kernel, KernelContext, TensorInfo
 from cattorch.kernels.registry import default_registry
 from cattorch.transpiler import _transpile
-from cattorch.util.argument import Argument
+from cattorch.kernels.api import Argument
 from cattorch.scratch.dsl import (
     add,
     append,

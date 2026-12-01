@@ -49,8 +49,34 @@ import torch
 
 from cattorch.errors import warn
 from cattorch.config.fast import FastConfig
-from cattorch.util.argument import Argument
 from cattorch.scratch.dsl import Program, Statement
+
+
+class Argument:
+    """One argument of a kernel call as the compiler passes it: a list's name, its
+    tensor's shape and dtype, and a constant's value. ``TensorInfo`` is what a
+    kernel sees of it."""
+
+    def __init__(
+        self,
+        name: str,
+        shape: torch.Size,
+        value=None,
+        *,
+        dynamic_axis: int | None = None,
+        dtype: torch.dtype | None = None,
+        static: bool = False,
+    ):
+        self.name = name
+        self.shape = shape
+        self.value = value
+        self.dynamic_axis = dynamic_axis
+        self.dtype = dtype
+        self.static = static
+
+    @property
+    def dynamic(self) -> bool:
+        return self.dynamic_axis is not None
 
 
 @dataclass(frozen=True)
@@ -503,4 +529,3 @@ def validate_kernels(kernels) -> tuple[Kernel, ...]:
     if any(not isinstance(kernel, Kernel) for kernel in kernels):
         raise TypeError("kernels must contain cattorch.experimental.Kernel values")
     return kernels
-

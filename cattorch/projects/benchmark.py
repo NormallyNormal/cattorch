@@ -20,7 +20,7 @@ from cattorch.config.fast import FastConfig
 from cattorch.config.storage import StorageConfig
 from cattorch.config.quantization import QuantizationConfig
 from cattorch.programs.program import GenerationProgram, RecurrentGenerationProgram
-from cattorch.projects.templates.template import TEMPLATE_DIR
+from cattorch.projects.templates import TEMPLATE_DIR
 from cattorch.transpiler import transpile
 from cattorch.util.paths import output_file
 from cattorch.scratch.dsl import (

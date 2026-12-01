@@ -24,7 +24,7 @@ from cattorch import (
     StateInput, StateUpdate, entrypoint,
 )
 from cattorch.experimental import analyze
-from cattorch.capture.graph_transforms import fold_eval_batch_norms
+from cattorch.models.model_transforms import fold_eval_batch_norms
 from cattorch.kernels.registry import default_registry
 from cattorch.scratch.symbols import (
     read_logical_list,

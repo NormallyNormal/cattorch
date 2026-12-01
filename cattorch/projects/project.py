@@ -35,7 +35,7 @@ from cattorch.results import (
 from cattorch.sprite.procedures import (
     add_warp_procedure, detach_root, root_blocks, slot_id, suffix_ids,
 )
-from cattorch.projects.templates.template import TEMPLATE_DIR
+from cattorch.projects.templates import TEMPLATE_DIR
 from cattorch.scratch.archive import (
     PROJECT_JSON, read_archive, write_archive,
 )

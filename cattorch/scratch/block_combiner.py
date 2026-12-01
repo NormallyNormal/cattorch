@@ -14,6 +14,8 @@ Usage
     combined = combine(sprite_a, sprite_b)
 """
 
+import uuid
+
 from cattorch.scratch.remap import remap_ids
 from cattorch.sprite.procedures import chain_tail, detach_root, root_blocks
 
@@ -158,3 +160,26 @@ def combine(sprite_a: dict, sprite_b: dict, *, in_place: bool = False) -> dict:
         "lists": merged_lists,
         "blocks": combined_blocks,
     }
+
+
+class BlockManager:
+    """Keeps block IDs unique when generated fragments are strung together.
+
+    Each ``new_context()`` starts a fresh namespace: the next fragment's block
+    IDs get a suffix of their own, so they never collide with an earlier
+    fragment's.
+    """
+
+    def __init__(self):
+        self._suffix: str = ""
+
+    def new_context(self) -> None:
+        """Start a new fragment context with a fresh UUID suffix."""
+        self._suffix = uuid.uuid4().hex[:8]
+
+    def apply_to_blocks(self, blocks: dict) -> dict:
+        """Remap all block IDs in a fragment to globally unique IDs."""
+        if not self._suffix:
+            raise RuntimeError("call new_context() before apply_to_blocks()")
+        mapping = {bid: f"{bid}_{self._suffix}" for bid in blocks}
+        return remap_ids(blocks, mapping)

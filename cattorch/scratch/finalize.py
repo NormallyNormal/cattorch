@@ -21,7 +21,7 @@ from cattorch import interface
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import warn
 from cattorch.storage.codecs import BASE92_ALPHABET
-from cattorch.projects.templates.template import TEMPLATE_DIR
+from cattorch.projects.templates import TEMPLATE_DIR
 from cattorch.scratch.archive import write_archive
 from cattorch.scratch.dataflow import check_list_dataflow
 from cattorch.scratch.globals import globalize

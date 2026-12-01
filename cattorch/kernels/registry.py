@@ -35,7 +35,7 @@ from cattorch.kernels.generic import (
     INDEX_MAP_KERNEL, REDUCTION_KERNELS, REDUCTIONS,
 )
 from cattorch.errors import warn
-from cattorch.capture.graph_transforms import mode_dependent_modules
+from cattorch.models.model_transforms import mode_dependent_modules
 
 
 # A kernel's instruction class, or a function that picks one from the arguments.

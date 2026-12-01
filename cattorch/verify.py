@@ -33,7 +33,7 @@ from cattorch.programs.program import (
     ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram, State,
 )
 from cattorch.programs.runtime import default_program_calls, program_replay
-from cattorch.capture.graph_transforms import fold_eval_batch_norms
+from cattorch.models.model_transforms import fold_eval_batch_norms
 from cattorch.results import (
     GenerationResult, ProgramCallVerifyResult, ProgramResult, ProgramVerifyResult,
     TranspileResult, VerifyResult, MultiOutputVerifyResult,

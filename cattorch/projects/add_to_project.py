@@ -17,7 +17,7 @@ from typing import TypeAlias
 from cattorch import interface
 from cattorch.errors import collect_warnings, warn
 from cattorch.projects.stage import _claim, _install, _list_messages
-from cattorch.projects.templates.template import TEMPLATE_DIR
+from cattorch.projects.templates import TEMPLATE_DIR
 from cattorch.results import (
     GenerationResult, ProgramResult, ProjectResult, TokenizerResult, TranspileResult,
 )

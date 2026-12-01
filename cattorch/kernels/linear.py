@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from cattorch.kernels.api import Kernel, KernelContext, _kernel_instruction
+from cattorch.kernels.api import Argument, Kernel, KernelContext, _kernel_instruction
 from cattorch.scratch.dsl import (
     add,
     append,
@@ -26,7 +26,6 @@ from cattorch.scratch.dsl import (
 )
 
 
-from cattorch.util.argument import Argument
 from cattorch.kernels.common import (
     _unrolled_dot_statements,
     argument_at,

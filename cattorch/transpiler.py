@@ -18,7 +18,7 @@ from cattorch.capture.dynamic import check_lengths, per_unit_result, run_per_uni
 from cattorch.capture.lengths import at_length, normalize_dynamic
 from cattorch.capture.frontend import flat_example_inputs, keep_operations, tensor_output_leaves
 from cattorch.capture.graph import _GenerationSpec
-from cattorch.capture.graph_transforms import fold_eval_batch_norms
+from cattorch.models.model_transforms import fold_eval_batch_norms
 from cattorch.compiler.input_checks import refuse_runtime_index_checks  # noqa: F401  (a 1.0.0 name)
 from cattorch.compiler.pipeline import (
     _DynamicBound, _LayerSharingUnavailable, _compile_sprite, _finalize_sprite,

@@ -13,7 +13,7 @@ from cattorch.capture.graph import _GraphInfo, _unsupported_operation
 from cattorch.capture.op_sets import _get_dtype, _get_shape
 from cattorch.errors import UnsupportedModelError
 from cattorch.interface import PROJECT_OUTPUT
-from cattorch.kernels.api import _kernel_instruction
+from cattorch.kernels.api import Argument, _kernel_instruction
 from cattorch.kernels.elementwise import (
     ARITHMETIC_EXPRESSION_KERNEL, PAIRED_LINEAR_SWIGLU_KERNEL, SWIGLU_KERNEL,
 )
@@ -29,18 +29,15 @@ from cattorch.kernels.registry import INDEX_MAP_OPS, MATMUL_OPS, default_registr
 from cattorch.kernels.tensor import (
     CAT_KERNEL, EMBEDDING_ADD_KERNEL, GETITEM_KERNEL, STRIDED_SLICE_KERNEL,
 )
-from cattorch.scratch.block_combiner import combine
-from cattorch.scratch.block_manager import BlockManager
+from cattorch.scratch.block_combiner import BlockManager, combine
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
-from cattorch.scratch.tensor_adder import TensorAdder
-from cattorch.scratch.tensor_replacer import TensorReplacer
+from cattorch.scratch.tensor_adder import TensorAdder, TensorReplacer
 from cattorch.sprite.hidden_prefill import _LAYER_TAIL
 from cattorch.sprite.layer_sharing import _LAYER_CACHE_BASE
 from cattorch.sprite.procedures import root_blocks
 from cattorch.config.storage import StorageConfig
 from cattorch.storage.static import _static_storage_shard_limits
-from cattorch.util.argument import Argument
-from cattorch.util.scope import ScopeManager
+from cattorch.compiler.scope import ScopeManager
 from cattorch.kernels.row_loop import captured_programs, row_loop
 from cattorch.models.fast import prepare_fast_matmul_weights
 

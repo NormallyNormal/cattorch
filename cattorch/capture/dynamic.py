@@ -15,7 +15,7 @@ from cattorch.interface import (
     FORWARD, OK, entry_list, entry_procedure, input_name, output_name, state_list,
 )
 from cattorch.config.fast import FastConfig
-from cattorch.capture.graph_transforms import fold_eval_batch_norms
+from cattorch.models.model_transforms import fold_eval_batch_norms
 from cattorch.config.storage import StorageConfig
 from cattorch.programs.program import Input, Output, ProgramCall, StateInput, StateUpdate
 from cattorch.scratch.archive import read_json

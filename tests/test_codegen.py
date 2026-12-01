@@ -503,12 +503,12 @@ def test_compact_unrolling_emits_fewer_blocks(tmp_path):
 
 
 def test_batched_renames_apply_in_order_and_walk_the_blocks_once(monkeypatch):
-    import cattorch.scratch.symbols as interface
+    import cattorch.scratch.symbols as symbols
 
     walks = []
-    original = interface.refresh_data_display_names
+    original = symbols.refresh_data_display_names
     monkeypatch.setattr(
-        interface, "refresh_data_display_names",
+        symbols, "refresh_data_display_names",
         lambda blocks, names: (walks.append(dict(names)), original(blocks, names)),
     )
     sprite = {
@@ -520,8 +520,8 @@ def test_batched_renames_apply_in_order_and_walk_the_blocks_once(monkeypatch):
         },
     }
     # Later renames see earlier ones, as separate calls would.
-    interface.rename_lists(sprite, {"x": "y2", "y": "z", "y2": "w"})
-    interface.rename_variables(sprite, {"value": "total"})
+    symbols.rename_lists(sprite, {"x": "y2", "y": "z", "y2": "w"})
+    symbols.rename_variables(sprite, {"value": "total"})
     assert len(walks) == 2
     assert [entry[0] for entry in sprite["lists"].values()] == ["w", "w shard 2", "z"]
     assert sprite["variables"]["n"][0] == "cattorch w shard count"
@@ -531,7 +531,7 @@ def test_batched_renames_apply_in_order_and_walk_the_blocks_once(monkeypatch):
 
 def test_program_export_walks_the_blocks_independently_of_the_weight_count(tmp_path, monkeypatch):
     import cattorch.programs.export as program_export
-    import cattorch.scratch.symbols as interface
+    import cattorch.scratch.symbols as symbols
     from cattorch import EntryPoint, ExportProgram, Input, Output
 
     class Stack(torch.nn.Module):
@@ -543,8 +543,8 @@ def test_program_export_walks_the_blocks_independently_of_the_weight_count(tmp_p
             return self.layers(value)
 
     walks = []
-    original = interface.refresh_data_display_names
-    for module in (interface, program_export):
+    original = symbols.refresh_data_display_names
+    for module in (symbols, program_export):
         monkeypatch.setattr(
             module, "refresh_data_display_names",
             lambda blocks, names: (walks.append(names), original(blocks, names)),
