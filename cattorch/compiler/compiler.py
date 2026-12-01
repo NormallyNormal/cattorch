@@ -206,7 +206,7 @@ class _Compiler:
         loop, when that isn't its node's (one step of a multiway ``cat``).
         """
         if self.active_node in self.graph.row_loops:
-            data = self._row_looped(instruction, input_lists, target_list, output_row)
+            data = self._row_looped(instruction, input_lists, output_row)
         else:
             data = instruction.finalize()
 
@@ -229,7 +229,7 @@ class _Compiler:
         else:
             self.sprite = combine(self.sprite, data, in_place=True)
 
-    def _row_looped(self, instruction, input_lists, target_list, output_row=None) -> dict:
+    def _row_looped(self, instruction, input_lists, output_row=None) -> dict:
         """Run a one-row kernel once per row of its runtime-length inputs."""
 
         node = next(node for node in self.graph.nodes if node.name == self.active_node)
