@@ -1,8 +1,13 @@
-"""Operation-name sets and small FX node helpers. Imports only torch, so any module can use it."""
+"""Operation-name sets, PyTorch's own decompositions and small FX node helpers. Imports only
+torch, so any module can use it."""
 
 from __future__ import annotations
 
+import functools
+from typing import Callable
+
 import torch
+from torch._decomp import core_aten_decompositions
 
 
 # ── Op classification ────────────────────────────────────────────────────────
@@ -96,3 +101,38 @@ def _get_dtype(arg) -> torch.dtype | None:
 def _module_path(node) -> str | None:
     stack = node.meta.get("nn_module_stack", {}) or {}
     return next((entry[0] for entry in reversed(tuple(stack.values())) if entry[0]), None)
+
+
+def _resolve_operator(name: str):
+    """Return the ``OpOverload`` for a dispatcher name like ``aten::outer``."""
+    qualified, _, overload = name.partition(".")
+    packet_name = qualified.split("::", 1)[1]
+    try:
+        packet = getattr(torch.ops.aten, packet_name)
+        return getattr(packet, overload or "default")
+    except (AttributeError, RuntimeError):
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _available_decompositions() -> dict:
+    """Every ATen decomposition PyTorch provides, by operator overload.
+
+    Registered decompositions come first. Composite operations, which PyTorch
+    implements in terms of other operations but keeps whole when capturing
+    before autograd, decompose through ``OpOverload.decompose``.
+    """
+    table: dict[torch._ops.OpOverload, Callable] = {}
+    for source in (core_aten_decompositions(), torch._decomp.decomposition_table):
+        for operator, function in source.items():
+            if isinstance(operator, torch._ops.OpOverload):
+                table.setdefault(operator, function)
+    for name in torch._C._dispatch_get_all_op_names():
+        if not name.startswith("aten::") or not torch._C._dispatch_has_kernel_for_dispatch_key(
+            name, "CompositeImplicitAutograd",
+        ):
+            continue
+        operator = _resolve_operator(name)
+        if operator is not None and operator not in table:
+            table[operator] = operator.decompose
+    return table

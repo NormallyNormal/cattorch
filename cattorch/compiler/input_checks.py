@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from cattorch.capture.decompositions import INDEX_BOUND_META
+from cattorch.capture.index_checks import INDEX_BOUND_META
 from cattorch.capture.graph import _GraphInfo
 from cattorch.capture.op_sets import _NOOP_OPS, _get_shape, _module_path
 from cattorch.errors import UnsupportedModelError
