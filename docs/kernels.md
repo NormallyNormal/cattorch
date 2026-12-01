@@ -34,7 +34,9 @@ Where things live:
 | `cattorch.kernels.registry` | Operation validation, exact/fast kernel selection, quantization hooks, and internal module adapters. |
 | `cattorch.transpiler` | `transpile` itself, and the dispatch to each kind of export. |
 | `cattorch.compiler.pipeline` | The two stages of one graph's export: `_compile_sprite` turns graph nodes into instruction programs (`_Compiler`), stores the weights and shards the lists; `_finalize_sprite` adds a standalone sprite's input checks and guards, marks internal names, gives the sprite its global interface and writes the file. |
-| `cattorch.compiler.compiler` | `_Compiler`: walks the prepared graph, lays out each node's weights and emits its kernel. |
+| `cattorch.compiler.compiler` | `_Compiler`: walks the prepared graph, picks each node's lowering, names the lists it reads and writes, and chains the emitted blocks into the sprite. |
+| `cattorch.compiler.lowering` | `_Lowering`: what a lowering uses of the compiler. The lowerings are functions, by kind: `lower_fused` (several nodes run by one kernel), `lower_tensor` (`cat`, slices, split pieces, static index maps) and `lower_general` (an operation's registered kernel, and the static matmul and fast-mode cases around it). |
+| `cattorch.compiler.weight_layout` | `_StaticStore`, the lists of stored values a compilation makes, and `_WeightLayout`, which cuts the Linear, paired SwiGLU and static matmul weights into row shards and finds tied tables. |
 | `cattorch.compiler.input_checks` | What `cattorch forward` checks in its input lists, and the index inputs a sprite checks as it runs. |
 | `cattorch.programs.export` | Exports an `ExportProgram`: one compiled graph per entry point, joined into one sprite with its state lists. |
 | `cattorch.capture.autoregressive` | Derives a `GenerationProgram`'s one-token step and caches from the model, and checks it against the model. |
