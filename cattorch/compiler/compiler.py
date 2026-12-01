@@ -3,9 +3,7 @@
 import logging
 import math
 import operator
-import weakref
 from collections import Counter
-from typing import Callable, NamedTuple
 
 import torch
 
@@ -21,51 +19,26 @@ from cattorch.kernels.generic import INDEX_MAP_KERNEL, index_map
 from cattorch.kernels.linear import (
     CAUSAL_SCORE_KERNEL, CAUSAL_SOFTMAX_KERNEL, CAUSAL_VALUE_MATMUL_KERNEL,
     FAST_CAUSAL_SOFTMAX_KERNEL, LINEAR_KERNEL, LOW_RANK_MATMUL_KERNEL, QKV_LINEAR_KERNEL,
-    grouped_linear, linear_arguments, linear_instruction, matmul_kernel, pruned_matmul_blocks,
+    linear_arguments, linear_instruction, matmul_kernel, pruned_matmul_blocks,
     pruned_matmul_kernel, weight_shards,
 )
 from cattorch.kernels.moe import EXPERT_FAMILY_MOE_KERNEL, ROUTED_EXPERTS_KERNEL
-from cattorch.kernels.registry import INDEX_MAP_OPS, MATMUL_OPS, default_registry
+from cattorch.kernels.registry import INDEX_MAP_OPS, MATMUL_OPS
 from cattorch.kernels.tensor import (
     CAT_KERNEL, EMBEDDING_ADD_KERNEL, GETITEM_KERNEL, STRIDED_SLICE_KERNEL,
 )
 from cattorch.scratch.block_combiner import BlockManager, combine
-from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch.scratch.tensor_adder import TensorAdder, TensorReplacer
 from cattorch.sprite.hidden_prefill import _LAYER_TAIL
 from cattorch.sprite.layer_sharing import _LAYER_CACHE_BASE
 from cattorch.sprite.procedures import root_blocks
 from cattorch.config.storage import StorageConfig
-from cattorch.storage.static import _static_storage_shard_limits
 from cattorch.compiler.scope import ScopeManager
+from cattorch.compiler.weight_layout import _StaticStore, _tensor_identity, _WeightLayout
 from cattorch.kernels.row_loop import captured_programs, row_loop
 from cattorch.models.fast import prepare_fast_matmul_weights
 
 log = logging.getLogger(__name__)
-
-
-def _tensor_identity(tensor: torch.Tensor) -> tuple:
-    """What makes two tensors the same stored values: one view of one storage.
-
-    Quantization keys its parameter views the same way (without the dtype),
-    in ``quantization._storage_key``.
-    """
-    return (
-        tensor.untyped_storage().data_ptr(),
-        tensor.storage_offset(),
-        tuple(tensor.shape),
-        tuple(tensor.stride()),
-        tensor.dtype,
-    )
-
-
-class _RowShards(NamedTuple):
-    """How the library Linear kernel's weight is cut into row shards."""
-
-    # Whether the kernel runs four outputs at a time; its shards then hold
-    # whole four-row groups, stored interleaved.
-    grouped: bool
-    rows: int
 
 
 class _Compiler:
@@ -79,8 +52,6 @@ class _Compiler:
         self.scope = ScopeManager()
         self.block_manager = BlockManager()
         self.dynamic_lists: set[str] = set()
-        self.static_lists: dict[str, torch.Tensor | None] = {}
-        self.static_effective_ndims: dict[str, int] = {}
         self.sprite: dict | None = None
         self._static_tensor_names: dict[tuple, str] = {}
         self.logical_sizes: dict[str, int] = {}
@@ -88,177 +59,11 @@ class _Compiler:
         self.emitted_roots: list[tuple[str, str]] = []
         # How many of ``emitted_roots`` compute graph nodes; output copies follow.
         self.node_roots = 0
-        self.static_shard_alignments: dict[str, int] = {}
-        self.tied_storage_aliases: dict[str, tuple[str, ...]] = {}
-        # A tied table that ends up stored a second time, with the reason.
-        self.tied_storage_copies: dict[str, str] = {}
-        self.storage = storage
-        # Quantization groups each matrix along its rows, over its inputs.
-        self.row_aligned_weights = storage.precision in {"int8", "int6", "int4"}
-        # id(weight) -> (weak reference to it, its storage list cap).
-        self._storage_shard_limits: dict[int, tuple[weakref.ref, int]] = {}
-        self.interleaved_static_layouts: dict[str, tuple[tuple[int, int, int], ...]] = {}
-        # A row shard's source weight size, for storage to decide the shard's
-        # precision as the whole weight's.
-        self.static_source_numels: dict[str, int] = {}
-        self._tied_weights, self._grouped_tied_weights = self._find_tied_weights()
+        # Every list of stored values, and how the row-reading kernels'
+        # weights are laid out in them.
+        self.statics = _StaticStore()
+        self.weights = _WeightLayout(graph, storage, self.statics)
         self._compiled_output_lists: tuple[str, ...] = ()
-
-    def _row_shard_limit(self, weight: torch.Tensor) -> int:
-        """The most values in each row shard of an output-major ``weight``.
-
-        Storage caps each physical list by its encoded size, which is below
-        Scratch's list limit for a weight it keeps in float16 or float32.
-        Every weight is cut to that cap, at whole rows: a list the generic
-        sharder split instead would end mid-row, and the kernel would read
-        each weight as a sum over every shard, in its innermost loop. A
-        grouped weight under integer storage cut at the cap also never ends
-        a physical list inside a four-row group the codec must undo, and a
-        tied weight larger than a list is sharded at the same row boundaries
-        as the table, so the table can share the head's lists.
-        """
-        if weight.numel() <= SCRATCH_LIST_LIMIT // 4:
-            # No storage caps a list below a quarter of the limit.
-            return SCRATCH_LIST_LIMIT
-        # Cached by the tensor object, not its address: a transposed copy is
-        # a temporary, and the next one can reuse the address.
-        cached = self._storage_shard_limits.get(id(weight))
-        if cached is not None and cached[0]() is weight:
-            limit = cached[1]
-        else:
-            limit = _static_storage_shard_limits({"weight": weight}, self.storage).get(
-                "W_weight", SCRATCH_LIST_LIMIT
-            )
-            self._storage_shard_limits[id(weight)] = (weakref.ref(weight), limit)
-        return limit if weight.numel() > limit else SCRATCH_LIST_LIMIT
-
-    def _row_shards(self, weight: torch.Tensor) -> _RowShards | None:
-        """How to cut the library Linear kernel's output-major ``weight`` into
-        row shards, or ``None`` when no list holds a complete one.
-
-        The kernel runs four outputs at a time exactly when ``grouped_linear``
-        says so for the whole weight, however it is cut, so each shard of a
-        grouped weight holds whole four-row groups. When not even one row (or
-        one four-row group) fits, the caller keeps the weight whole and lets
-        the generic sharder split it.
-        """
-        columns, inner = weight.shape
-        grouped = grouped_linear(columns, inner)
-        rows = self._row_shard_limit(weight) // inner
-        if grouped:
-            rows -= rows % 4
-        if rows < (4 if grouped else 1):
-            return None
-        return _RowShards(grouped, rows)
-
-    def _store_row_shards(
-        self,
-        weight: torch.Tensor,
-        rows: int,
-        *,
-        interleaved: bool,
-        key: Callable[[int], str],
-    ) -> list[tuple[str, torch.Tensor]]:
-        """Store output-major ``weight`` as static lists of ``rows`` rows each.
-
-        Shard ``index`` (from 1) is stored as ``key(index)``. An
-        ``interleaved`` shard is stored in the grouped kernel's four-row
-        layout, and under integer storage that layout is recorded so storage
-        can undo it to find the quantized grid. Returns each shard's list name
-        and values.
-        """
-        inner = weight.shape[1]
-        shards = []
-        for index, start in enumerate(range(0, weight.shape[0], rows), 1):
-            shard = weight[start : start + rows].detach().clone()
-            if interleaved:
-                shard = (
-                    shard.reshape(-1, 4, inner).permute(0, 2, 1).contiguous().reshape(shard.shape)
-                )
-            name = key(index)
-            self.static_lists[name] = shard
-            self.static_source_numels[name] = weight.numel()
-            if interleaved and self.row_aligned_weights:
-                self.interleaved_static_layouts[name] = ((0, shard.shape[0], inner),)
-            shards.append((f"W_{name}", shard))
-        return shards
-
-    def _find_tied_weights(self) -> tuple[set[tuple], set[tuple]]:
-        """Weights a library Linear reads that something else reads too, and
-        those of them read only by embeddings and grouped Linears, all built in.
-
-        The second kind is stored once, in the Linear's four-row interleaved
-        layout (see ``_prepare_linear_weight``), and the embedding kernel reads
-        it that way. Any other reader, or a user's kernel for either
-        operation, needs the plain layout.
-        """
-
-        graph = self.graph
-        registry, fast, config = graph.registry, graph.fast, graph.fast_config
-        linear = registry.kernel("aten.linear.default", fast=fast, config=config)
-        embedding = registry.kernel("aten.embedding.default", fast=fast, config=config)
-        interleaving = (
-            # Weight pruning owns the Linear's layout.
-            not (fast and config.layers.enabled)
-            and getattr(linear, "kernel", None) is LINEAR_KERNEL
-            and embedding
-            is default_registry().kernel(
-                "aten.embedding.default",
-                fast=fast,
-                config=config,
-            )
-        )
-
-        def interleavable(tensor):
-            shards = self._row_shards(tensor)
-            return shards is not None and shards.grouped
-
-        readers: dict[tuple, set[str]] = {}
-        tensors: dict[tuple, torch.Tensor] = {}
-        for node in graph.nodes:
-            if node.op not in {"call_function", "output"}:
-                continue
-            target = str(node.target)
-            operands = [(position, value) for position, value in enumerate(node.args)] + [
-                (None, value) for value in node.kwargs.values()
-            ]
-            for position, value in operands:
-                for argument in value if isinstance(value, (list, tuple)) else (value,):
-                    if not hasattr(argument, "name"):
-                        continue
-                    tensor = graph.resolve_weight(argument.name)
-                    if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2:
-                        continue
-                    if target == "aten.embedding.default" and position == 0:
-                        kind = "embedding"
-                    elif target == "aten.linear.default" and position == 1:
-                        kind = "linear"
-                    else:
-                        kind = "other"
-                    identity = _tensor_identity(tensor)
-                    readers.setdefault(identity, set()).add(kind)
-                    tensors[identity] = tensor
-        tied = {
-            identity for identity, kinds in readers.items() if "linear" in kinds and len(kinds) > 1
-        }
-        grouped = {
-            identity
-            for identity in tied
-            if interleaving
-            and readers[identity] == {"embedding", "linear"}
-            and interleavable(tensors[identity])
-        }
-        return tied, grouped
-
-    def _uses_grouped_tied_weight(self, node) -> bool:
-        weight_index = 0 if str(node.target) == "aten.embedding.default" else 1
-        if len(node.args) <= weight_index or not hasattr(node.args[weight_index], "name"):
-            return False
-        tensor = self.graph.resolve_weight(node.args[weight_index].name)
-        return (
-            isinstance(tensor, torch.Tensor)
-            and _tensor_identity(tensor) in self._grouped_tied_weights
-        )
 
     def _argument(self, name: str, node) -> Argument:
         return Argument(
@@ -574,8 +379,8 @@ class _Compiler:
         instruction = _kernel_instruction(EMBEDDING_ADD_KERNEL, target_list, *args)
         instruction.options = {
             "interleaved_sides": (
-                self._uses_grouped_tied_weight(first),
-                self._uses_grouped_tied_weight(second),
+                self.weights.uses_grouped_tied_weight(first),
+                self.weights.uses_grouped_tied_weight(second),
             )
         }
         self._emit(instruction, input_lists, target_list)
@@ -611,7 +416,7 @@ class _Compiler:
             else Argument(name, torch.Size([]), value=None)
             for argument, name in zip(node_args, input_lists)
         ]
-        input_lists, shard_rows = self._prepare_paired_linear_weights(
+        input_lists, shard_rows = self.weights.paired_linear_weights(
             node,
             gate,
             value,
@@ -717,7 +522,7 @@ class _Compiler:
             else:
                 args.append(Argument(name, torch.Size([]), value=node_arg))
 
-        input_lists, weight_shard_rows, interleaved = self._prepare_linear_weight(
+        input_lists, weight_shard_rows, interleaved = self.weights.linear_weight(
             node,
             input_lists,
         )
@@ -792,7 +597,7 @@ class _Compiler:
             }
             for position, location in enumerate(locations):
                 key = input_lists[3 + position].removeprefix("W_")
-                self.static_effective_ndims[key] = template_state[first_names[location]].ndim
+                self.statics.effective_ndims[key] = template_state[first_names[location]].ndim
             self._emit(instruction, input_lists, target_list)
             for approximated in instruction.context.approximated:
                 self.approximate[approximated] += 1
@@ -872,7 +677,7 @@ class _Compiler:
                 isinstance(rhs, torch.Tensor)
                 and rhs.ndim > 2
                 and math.prod(rhs.shape[:-2]) == 1
-                and self.row_aligned_weights
+                and self.weights.row_aligned
             ):
                 # A batch of one matrix, as ``torch.einsum`` lowers a product
                 # with a weight on the right: one matrix, stored like one.
@@ -881,15 +686,6 @@ class _Compiler:
                 isinstance(rhs, torch.Tensor)
                 and rhs.ndim == 2
                 and rhs.is_floating_point()
-                # Quantization groups every matrix over its input width, so
-                # store quantized weights output-major like linear weights. A
-                # weight more than a stored list holds is cut into whole rows
-                # too, not split mid-row by the generic sharder.
-                and (
-                    self.row_aligned_weights
-                    or rhs.numel() > SCRATCH_LIST_LIMIT
-                    or self._row_shard_limit(rhs.T) < rhs.numel()
-                )
             ):
                 large = self._large_static_matmul(node, target_list, args[0], rhs)
                 if large is not None:
@@ -900,7 +696,7 @@ class _Compiler:
                 isinstance(rhs, torch.Tensor)
                 and rhs.ndim > 2
                 and rhs.is_floating_point()
-                and self.row_aligned_weights
+                and self.weights.row_aligned
                 and len(args[0].shape) == rhs.ndim
                 and tuple(args[0].shape[:-2]) == tuple(rhs.shape[:-2])
             ):
@@ -910,7 +706,7 @@ class _Compiler:
                 # other quantized matrix.
                 key = f"matmul_{node.name}_weight_t"
                 weight = rhs.transpose(-1, -2).contiguous()
-                self.static_lists[key] = weight
+                self.statics.lists[key] = weight
                 instruction = _kernel_instruction(
                     matmul_kernel(aten_op),
                     target_list,
@@ -927,7 +723,7 @@ class _Compiler:
         )
         library_linear = getattr(kernel, "kernel", None) is LINEAR_KERNEL
         if library_linear:
-            input_lists, weight_shard_rows, interleaved = self._prepare_linear_weight(
+            input_lists, weight_shard_rows, interleaved = self.weights.linear_weight(
                 node,
                 input_lists,
             )
@@ -955,7 +751,7 @@ class _Compiler:
                 factor_args = []
                 for index, factor in enumerate(factors):
                     key = f"fast_{node.name}_factor_{index}"
-                    self.static_lists[key] = factor
+                    self.statics.lists[key] = factor
                     factor_lists.append(f"W_{key}")
                     factor_args.append(Argument(f"W_{key}", factor.shape, static=True))
                 options = {}
@@ -984,7 +780,7 @@ class _Compiler:
 
             # A pruned copy: other operations may read the original.
             key = f"fast_{node.name}_pruned"
-            self.static_lists[key] = factors[0]
+            self.statics.lists[key] = factors[0]
             input_lists[1] = f"W_{key}"
             args[1] = Argument(f"W_{key}", factors[0].shape, static=True)
             pruned = pruned_matmul_blocks(factors[0]) is not None
@@ -1018,7 +814,7 @@ class _Compiler:
             )
             instruction.options = {
                 **instruction.options,
-                "interleaved_weight": self._uses_grouped_tied_weight(node),
+                "interleaved_weight": self.weights.uses_grouped_tied_weight(node),
             }
         elif node.name in self.graph.causal_value_matmuls:
             value_offset = self.graph.qkv_offsets.get(node.args[1].name, 0)
@@ -1043,7 +839,7 @@ class _Compiler:
                     target_list,
                     args,
                 )
-        instruction.transform_weights(self.static_lists)
+        instruction.transform_weights(self.statics.lists)
         self._emit(instruction, input_lists, target_list)
         # Context kernels report the scratch lists they allocated, so the
         # sharding pass can size them like any other tensor list.
@@ -1258,160 +1054,12 @@ class _Compiler:
                 input_lists.append(f"C_{arg}")
         return input_lists
 
-    def _prepare_linear_weight(self, node, input_lists):
-        """Lay out dense Linear rows for grouped execution and safe sharding.
-
-        Four-row groups are interleaved at export time so the hot kernel needs
-        one running weight index. Oversized matrices are split only between
-        complete output rows (and complete four-row groups), keeping shard
-        selection outside every dot-product loop.
-        """
-        weight = self.graph.resolve_weight(node.args[1].name)
-        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
-            return input_lists, (), False
-        if self.graph.fast and self.graph.fast_config.layers.enabled:
-            # Structured pruning owns this weight's layout and sparse metadata;
-            # low-rank replacement may also rewrite the surrounding graph.
-            return input_lists, (), False
-        columns, inner = weight.shape
-        identity = _tensor_identity(weight)
-        table = input_lists[1] if input_lists[1].startswith("W_") else None
-        tied = table is not None and identity in self._tied_weights
-        plan = self._row_shards(weight)
-        if plan is None:
-            # Not one complete row (four-row group) fits in a list. The kernel
-            # reads the whole weight through the generic sharder instead.
-            return input_lists, (), False
-        grouped, rows_per_shard = plan
-        oversized = rows_per_shard < columns
-        if not grouped and not oversized:
-            return input_lists, (), False
-
-        interleaved_table = tied and grouped and identity in self._grouped_tied_weights
-        if interleaved_table and not oversized:
-            # Keep one physical copy of a tied token embedding/output head.
-            # The embedding kernel reads this four-row interleaved layout with
-            # a stride-four inner loop.
-            original_key = table.removeprefix("W_")
-            self._store_row_shards(weight, columns, interleaved=True, key=lambda _: original_key)
-            return input_lists, (columns,), True
-
-        shards = self._store_row_shards(
-            weight,
-            rows_per_shard,
-            interleaved=grouped,
-            key=lambda index: f"linear_{node.name}_weight_{index}",
-        )
-        names = [name for name, _ in shards]
-        tensors = [tensor for _, tensor in shards]
-        row_counts = [tensor.shape[0] for tensor in tensors]
-        if interleaved_table:
-            # The table becomes the shards end to end, sharded at the same
-            # row boundaries, so each table shard can be the head's list.
-            original_key = table.removeprefix("W_")
-            self.static_lists[original_key] = torch.cat(tensors, dim=0)
-            self.static_shard_alignments[table] = 4 * inner
-            self.tied_storage_aliases[table] = tuple(names)
-            if self.row_aligned_weights:
-                # Storage must see the four-row interleave to recognize the
-                # quantized grid and choose the head's precision and shard
-                # sizes.
-                self.interleaved_static_layouts[original_key] = tuple(
-                    (start * inner, count, inner)
-                    for start, count in zip(range(0, columns, rows_per_shard), row_counts)
-                )
-        elif tied and not grouped:
-            # Plain row shards: the table itself, sharded at their boundaries.
-            self.static_shard_alignments[table] = inner
-            self.tied_storage_aliases[table] = tuple(names)
-        elif tied:
-            self.tied_storage_copies[table] = (
-                "a Linear reads it in four-row groups, and another operation "
-                "or a custom kernel reads it in rows"
-            )
-        return [input_lists[0], *names, *input_lists[2:]], tuple(row_counts), grouped
-
-    def _prepare_paired_linear_weights(self, node, gate, value, input_lists):
-        gate_weight = self.graph.resolve_weight(gate.args[1].name)
-        value_weight = self.graph.resolve_weight(value.args[1].name)
-        if (
-            not isinstance(gate_weight, torch.Tensor)
-            or not isinstance(value_weight, torch.Tensor)
-            or gate_weight.ndim != 2
-            or gate_weight.shape != value_weight.shape
-        ):
-            return [
-                input_lists[0],
-                input_lists[1],
-                input_lists[3],
-                input_lists[2],
-                input_lists[4],
-            ], ()
-        hidden, inner = gate_weight.shape
-        # Cut at whole rows within what one stored list holds, as Linear
-        # weights are, so no list the generic sharder splits ends mid-row.
-        limit = self._row_shard_limit(gate_weight)
-        rows_per_shard = limit // inner
-        if rows_per_shard >= 4:
-            rows_per_shard -= rows_per_shard % 4
-        if rows_per_shard < 1:
-            return [
-                input_lists[0],
-                input_lists[1],
-                input_lists[3],
-                input_lists[2],
-                input_lists[4],
-            ], ()
-        if gate_weight.numel() <= limit:
-            return [
-                input_lists[0],
-                input_lists[1],
-                input_lists[3],
-                input_lists[2],
-                input_lists[4],
-            ], (hidden,)
-
-        names = []
-        row_counts = []
-        for index, start in enumerate(range(0, hidden, rows_per_shard), 1):
-            end = min(hidden, start + rows_per_shard)
-            gate_key = f"swiglu_{node.name}_gate_weight_{index}"
-            value_key = f"swiglu_{node.name}_value_weight_{index}"
-            self.static_lists[gate_key] = gate_weight[start:end].detach().clone()
-            self.static_lists[value_key] = value_weight[start:end].detach().clone()
-            self.static_source_numels[gate_key] = gate_weight.numel()
-            self.static_source_numels[value_key] = value_weight.numel()
-            names.extend((f"W_{gate_key}", f"W_{value_key}"))
-            row_counts.append(end - start)
-        return [input_lists[0], *names, input_lists[2], input_lists[4]], tuple(row_counts)
-
     def _large_static_matmul(self, node, target_list, left_arg, rhs):
-        """Use row-aligned output-major weights only when sharding dominates."""
-        weight = rhs.T.contiguous()
-        columns, inner = weight.shape
-        plan = self._row_shards(weight)
-        if plan is not None:
-            interleaved, rows_per_shard = plan
-        elif self.row_aligned_weights:
-            # Not one complete row (four-row group) fits in a list. Integer
-            # storage needs the weight output-major, as it was quantized, so
-            # keep it whole and plain, as a Linear's weight of this shape is
-            # kept, for the generic sharder to split.
-            interleaved, rows_per_shard = False, columns
-        else:
-            # The plain matmul reads the stored weight through the generic
-            # sharder instead.
+        """A matmul by a static matrix through the Linear kernel's row shards."""
+        plan = self.weights.matmul_weight(node, rhs)
+        if plan is None:
             return None
-
-        shards = self._store_row_shards(
-            weight,
-            rows_per_shard,
-            interleaved=interleaved,
-            key=lambda index: f"matmul_{node.name}_weight_{index}",
-        )
-        names = [name for name, _ in shards]
-        row_counts = [tensor.shape[0] for _, tensor in shards]
-
+        names, row_counts, inner, interleaved = plan
         matrix_inputs = [left_arg.name, *names, "_none", "_none"]
         empty = Argument("_none", torch.Size([]), value=None)
         instruction = linear_instruction(
@@ -1443,7 +1091,7 @@ class _Compiler:
             if identity in self._static_tensor_names:
                 return self._static_tensor_names[identity]
         name = f"W_{arg_name}"
-        self.static_lists[arg_name] = tensor
+        self.statics.lists[arg_name] = tensor
         if isinstance(tensor, torch.Tensor):
             self._static_tensor_names[identity] = name
         return name

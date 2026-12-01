@@ -228,7 +228,7 @@ def _logical_list_sizes(
         if node.name in graph.input_names:
             record(graph.input_names[node.name], _get_shape(node))
 
-    for key, tensor in compiler.static_lists.items():
+    for key, tensor in compiler.statics.lists.items():
         if isinstance(tensor, torch.Tensor):
             sizes[f"W_{key}"] = tensor.numel()
 

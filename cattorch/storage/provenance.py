@@ -189,7 +189,7 @@ class _StaticSourceRecorder:
             return value
 
         self.graph.resolve_weight = resolve_weight
-        compiler.static_lists = _SourceRecordingLists(compiler.static_lists, self)
+        compiler.statics.lists = _SourceRecordingLists(compiler.statics.lists, self)
 
     def finish(self) -> None:
         self.graph.resolve_weight = self.resolve

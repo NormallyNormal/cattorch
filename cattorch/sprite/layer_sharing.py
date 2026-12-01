@@ -494,7 +494,7 @@ def _share_repeated_transformer_layers(
         for commands in command_groups
     ]
 
-    static_names = {f"W_{name}" for name in compiler.static_lists}
+    static_names = {f"W_{name}" for name in compiler.statics.lists}
     list_ids = {entry[0]: identifier for identifier, entry in sprite["lists"].items()}
     role_names = []
     for owned in owned_groups:
@@ -567,12 +567,12 @@ def _share_repeated_transformer_layers(
 
     def stored_as(name: str) -> tuple[str, int]:
         key = name.removeprefix("W_")
-        tensor = compiler.static_lists[key]
-        layout = compiler.interleaved_static_layouts.get(key, ())
+        tensor = compiler.statics.lists[key]
+        layout = compiler.statics.interleaved_layouts.get(key, ())
         return (
             _static_storage_precision(
-                tensor, storage, compiler.static_effective_ndims.get(key), layout,
-                compiler.static_source_numels.get(key),
+                tensor, storage, compiler.statics.effective_ndims.get(key), layout,
+                compiler.statics.source_numels.get(key),
             ),
             _static_storage_group_size(tensor, storage, layout),
         )
@@ -656,14 +656,14 @@ def _share_repeated_transformer_layers(
             # A weight that keeps its own list keeps its own storage too.
             return table.get(key, default) if name in standalone else table.pop(key, default)
 
-        tensors = [take(compiler.static_lists, name, name.removeprefix("W_")) for name in names]
+        tensors = [take(compiler.statics.lists, name, name.removeprefix("W_")) for name in names]
         combined_layouts = []
         layout_offset = 0
         shard_alignments = []
         for name, tensor in zip(names, tensors):
             key = name.removeprefix("W_")
-            shard_alignments.append(take(compiler.static_shard_alignments, name, name, 1))
-            for start, rows, inner in take(compiler.interleaved_static_layouts, name, key, ()):
+            shard_alignments.append(take(compiler.statics.shard_alignments, name, name, 1))
+            for start, rows, inner in take(compiler.statics.interleaved_layouts, name, key, ()):
                 combined_layouts.append((layout_offset + start, rows, inner))
             layout_offset += tensor.numel()
         all_matrix = all(isinstance(tensor, torch.Tensor) and tensor.ndim >= 2 for tensor in tensors)
@@ -678,19 +678,19 @@ def _share_repeated_transformer_layers(
                 bank_tensor = bank_tensor.reshape(len(names), *next(iter(matrix_shapes)))
             else:
                 bank_tensor = bank_tensor.reshape(len(names), -1)
-        compiler.static_lists[names[0].removeprefix("W_")] = bank_tensor
+        compiler.statics.lists[names[0].removeprefix("W_")] = bank_tensor
         if recorder is not None:
             # The report traces the bank to every layer's weight, not layer 0's.
             recorder.banks[names[0].removeprefix("W_")] = tuple(
                 (name.removeprefix("W_"), tensor) for name, tensor in zip(names, tensors)
             )
         sources = [
-            take(compiler.static_source_numels, name, name.removeprefix("W_"), 0)
+            take(compiler.statics.source_numels, name, name.removeprefix("W_"), 0)
             for name in names
         ]
         if any(sources):
             # Row shards of weights: kept like those weights.
-            compiler.static_source_numels[names[0].removeprefix("W_")] = max(
+            compiler.statics.source_numels[names[0].removeprefix("W_")] = max(
                 bank_tensor.numel(), *sources,
             )
         bank_alignment = math.lcm(
@@ -698,9 +698,9 @@ def _share_repeated_transformer_layers(
             *(4 * inner for _, _, inner in combined_layouts),
         )
         if bank_alignment > 1:
-            compiler.static_shard_alignments[names[0]] = bank_alignment
+            compiler.statics.shard_alignments[names[0]] = bank_alignment
         if combined_layouts:
-            compiler.interleaved_static_layouts[
+            compiler.statics.interleaved_layouts[
                 names[0].removeprefix("W_")
             ] = tuple(combined_layouts)
 

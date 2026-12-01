@@ -17,7 +17,8 @@ from cattorch.capture.graph import _GenerationSpec, _GraphInfo, _prepare_graph
 from cattorch.capture.fusions import _check_emission_plan
 from cattorch.capture.op_sets import _get_shape
 from cattorch.models.model_transforms import fold_eval_batch_norms
-from cattorch.compiler.compiler import _Compiler, _tensor_identity
+from cattorch.compiler.compiler import _Compiler
+from cattorch.compiler.weight_layout import _tensor_identity
 from cattorch.compiler.input_checks import (
     _input_checks, _input_lists, _kinds_of_items, _vocabulary, refuse_runtime_index_checks,
 )
@@ -337,25 +338,25 @@ def _compile_sprite(
             # A small list of a large quantized weight is stored as the
             # weight is (see ``_quantized_list_sources``).
             for key, size in _quantized_list_sources(
-                quantization_report, compiler.static_lists, recorder=static_sources,
+                quantization_report, compiler.statics.lists, recorder=static_sources,
                 model=model, minimum=storage.min_quantized_values,
-                effective_ndims=compiler.static_effective_ndims,
+                effective_ndims=compiler.statics.effective_ndims,
             ).items():
-                compiler.static_source_numels[key] = max(
-                    compiler.static_source_numels.get(key, 0), size,
+                compiler.statics.source_numels[key] = max(
+                    compiler.statics.source_numels.get(key, 0), size,
                 )
-    before_sharing = dict(compiler.static_lists)
+    before_sharing = dict(compiler.statics.lists)
     # Lists storage shares with an identical one: key -> that one's key.
     shared_lists: dict[str, str] = {}
-    compiler.static_lists = _deduplicate_static_tensors(
+    compiler.statics.lists = _deduplicate_static_tensors(
         sprite,
-        compiler.static_lists,
-        effective_ndims=compiler.static_effective_ndims,
+        compiler.statics.lists,
+        effective_ndims=compiler.statics.effective_ndims,
         shared=shared_lists,
         cost=lambda key, tensor: _static_storage_cost(
-            tensor, storage, compiler.static_effective_ndims.get(key),
-            compiler.interleaved_static_layouts.get(key, ()),
-            compiler.static_source_numels.get(key),
+            tensor, storage, compiler.statics.effective_ndims.get(key),
+            compiler.statics.interleaved_layouts.get(key, ()),
+            compiler.statics.source_numels.get(key),
         ),
     )
 
@@ -363,21 +364,21 @@ def _compile_sprite(
     # one or more derived lists. Keep only weights that survived into blocks;
     # otherwise compressed storage would retain an unreachable payload.
     used_lists = {entry[0] for entry in sprite.get("lists", {}).values()}
-    compiler.static_lists = {
-        key: tensor for key, tensor in compiler.static_lists.items() if f"W_{key}" in used_lists
+    compiler.statics.lists = {
+        key: tensor for key, tensor in compiler.statics.lists.items() if f"W_{key}" in used_lists
     }
-    compiler.interleaved_static_layouts = {
+    compiler.statics.interleaved_layouts = {
         key: value
-        for key, value in compiler.interleaved_static_layouts.items()
-        if key in compiler.static_lists
+        for key, value in compiler.statics.interleaved_layouts.items()
+        if key in compiler.statics.lists
     }
 
     # 3. Attach static weights and model inputs
     tensor_adder = TensorAdder()
     sprite = tensor_adder.apply(
         sprite,
-        [f"W_{k}" for k in compiler.static_lists],
-        weights={f"W_{k}": v for k, v in compiler.static_lists.items() if v is not None},
+        [f"W_{k}" for k in compiler.statics.lists],
+        weights={f"W_{k}": v for k, v in compiler.statics.lists.items() if v is not None},
         sig_figs=sig_figs,
     )
     sprite = tensor_adder.apply(sprite, list(graph.input_names.values()))
@@ -559,24 +560,24 @@ def _compile_sprite(
         sprite,
         logical_sizes,
         deferred_names=deferred_names,
-        alignments=compiler.static_shard_alignments,
+        alignments=compiler.statics.shard_alignments,
         limits=_static_storage_shard_limits(
-            compiler.static_lists,
+            compiler.statics.lists,
             storage,
-            effective_ndims=compiler.static_effective_ndims,
-            interleaved_layouts=compiler.interleaved_static_layouts,
-            source_numels=compiler.static_source_numels,
+            effective_ndims=compiler.statics.effective_ndims,
+            interleaved_layouts=compiler.statics.interleaved_layouts,
+            source_numels=compiler.statics.source_numels,
         ),
     )
     tied_copies = _apply_tied_static_aliases(
         sprite,
         layouts,
-        compiler.static_lists,
-        compiler.tied_storage_aliases,
+        compiler.statics.lists,
+        compiler.statics.tied_aliases,
     )
     tied_copies.update(
         (table, reason)
-        for table, reason in compiler.tied_storage_copies.items()
+        for table, reason in compiler.statics.tied_copies.items()
         if table in layouts
     )
     # Storage records what it stores of each list as it stores it.
@@ -584,11 +585,11 @@ def _compile_sprite(
     static_names = _apply_static_storage(
         sprite,
         layouts,
-        compiler.static_lists,
+        compiler.statics.lists,
         storage,
-        interleaved_layouts=compiler.interleaved_static_layouts,
-        effective_ndims=compiler.static_effective_ndims,
-        source_numels=compiler.static_source_numels,
+        interleaved_layouts=compiler.statics.interleaved_layouts,
+        effective_ndims=compiler.statics.effective_ndims,
+        source_numels=compiler.statics.source_numels,
         record=stored_lists,
     )
     misgrouped: tuple[str, ...] = ()
@@ -604,7 +605,7 @@ def _compile_sprite(
             quantization_report,
             stored=stored_lists,
             storage=storage,
-            effective_ndims=compiler.static_effective_ndims,
+            effective_ndims=compiler.statics.effective_ndims,
             recorder=static_sources,
             model=model,
         )
@@ -656,7 +657,7 @@ def _compile_sprite(
     uniquify_data_ids(sprite)
 
     log.info("Dynamic lists: %s", list(compiler.dynamic_lists))
-    log.info("Static lists: %s", list(compiler.static_lists.keys()))
+    log.info("Static lists: %s", list(compiler.statics.lists.keys()))
 
     # A caller's last changes, such as running the forward once per item,
     # come before finalization, so it sees the sprite whole.
