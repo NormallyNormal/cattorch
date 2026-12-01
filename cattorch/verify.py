@@ -22,7 +22,7 @@ from cattorch.config.export_options import (
 )
 from cattorch.capture.frontend import flat_example_inputs, model_failure, tensor_output_leaves
 from cattorch.models.huggingface import prepare_huggingface_models
-from cattorch.models.markers import interface_from_markers
+from cattorch.models.markers import generation_method, interface_from_markers
 from cattorch.kernels.registry import default_registry, eval_mode_copy_warning
 from cattorch.storage.quantization import (
     _canonical_spec, expert_bank_effective_ndims, quantize_model,
@@ -32,7 +32,7 @@ from cattorch.config.storage import StorageConfig, quantized_storage
 from cattorch.programs.program import (
     ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram, State,
 )
-from cattorch.programs.runtime import program_replay
+from cattorch.programs.runtime import default_program_calls, program_replay
 from cattorch.capture.graph_transforms import fold_eval_batch_norms
 from cattorch.results import (
     GenerationResult, ProgramCallVerifyResult, ProgramResult, ProgramVerifyResult,
@@ -45,6 +45,8 @@ from cattorch import interface
 from cattorch.interface import FORWARD, OK, input_name, output_name
 from cattorch.storage.computed_weights import _ComputedWeightHooks, _storage_numel
 from cattorch.capture.generation_vocabulary import EmbeddingLookup, MethodLeaves, lookup_vocabulary
+from cattorch.storage.codecs import rounded_values
+from cattorch.models.huggingface_recurrent import adapt_recurrent_model
 
 
 def _normalise_inputs(example_inputs):
@@ -189,8 +191,6 @@ def round_as_stored(
 def _stored_values(layout: torch.Tensor, precision: str, storage, sig_figs) -> list:
     """The values storage holds of ``layout`` at ``precision``."""
     from cattorch.storage.static import _static_storage_group_size
-    from cattorch.storage.codecs import rounded_values
-
     flat = layout.detach().flatten().tolist()
     if sig_figs is not None:
         flat = [float(f"%.{sig_figs}g" % item) for item in flat]
@@ -411,8 +411,6 @@ def _program_reference(
     )
     if quantization is not None:
         from cattorch.programs.export import _ProgramCalibrationModule, _program_output
-        from cattorch.programs.runtime import default_program_calls
-
         observed_calls = default_program_calls(program)
         report = quantize_model(
             _ProgramCalibrationModule(owned, program, observed_calls),
@@ -455,7 +453,6 @@ def _verify_program(
     if calls is not None:
         passes = [(owned, calls)]
     else:
-        from cattorch.programs.runtime import default_program_calls
         calls = default_program_calls(program)
         passes = [(owned, calls)]
         if len(calls) > 1:
@@ -565,8 +562,6 @@ class _GenerationReference:
         lossy = _lossy(quantization, storage, sig_figs)
         self.whole: str | None = None
         if isinstance(program, GenerationProgram):
-            from cattorch.models.markers import generation_method
-
             method = program.method or generation_method(model) or "forward"
             if not callable(getattr(model, method, None)):
                 raise ValueError(
@@ -597,7 +592,6 @@ class _GenerationReference:
             self.max_context: int | None = program.max_context
             self.states = None
             return
-        from cattorch.models.huggingface_recurrent import adapt_recurrent_model
         from cattorch.programs.recurrent_generation import step_program
 
         states, step = program.states, program.step

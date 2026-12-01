@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import inspect
 import types
-from typing import TYPE_CHECKING, Callable, NamedTuple
+from typing import Callable, NamedTuple
 
 import torch
 from torch import nn
@@ -23,9 +23,9 @@ from cattorch.errors import UnsupportedModelError, warn
 from cattorch.interface import output_name
 from cattorch.util.validation import is_int
 from cattorch.capture.lengths import varied_at_length
-
-if TYPE_CHECKING:
-    from cattorch.programs.program import ExportProgram
+from cattorch.programs.program import (
+    EntryPoint, ExportProgram, Input, Output, State, StateInput, StateUpdate, _name,
+)
 
 MARKER = "__cattorch__"
 
@@ -87,7 +87,6 @@ def entrypoint(
     between those bounds at run time, as ``transpile(dynamic=...)`` does;
     keys are input names, and ``(1, 64)`` is short for the first dimension.
     """
-    from cattorch.programs.program import _name
 
     if name is not None:
         name = _name(name, "@entrypoint name")
@@ -869,7 +868,6 @@ def marked_program(model: nn.Module) -> MarkedProgram:
     state. ``transpile``, ``verify`` and ``analyze`` do this themselves when
     given the model and ``None``; call it to inspect the program.
     """
-    from cattorch.programs.program import EntryPoint, ExportProgram, Input, Output, State, StateInput, StateUpdate
 
     methods = marked_methods(type(model), "entrypoint")
     if not methods:

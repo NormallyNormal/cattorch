@@ -11,7 +11,18 @@ from cattorch.capture.lengths import (  # noqa: F401  (normalize_dynamic: a 1.0.
     at_length, normalize_dynamic, varied_at_length,
 )
 from cattorch.errors import UnsupportedModelError
-from cattorch.interface import FORWARD, input_name, output_name
+from cattorch.interface import (
+    FORWARD, OK, entry_list, entry_procedure, input_name, output_name, state_list,
+)
+from cattorch.config.fast import FastConfig
+from cattorch.capture.graph_transforms import fold_eval_batch_norms
+from cattorch.config.storage import StorageConfig
+from cattorch.programs.program import Input, Output, ProgramCall, StateInput, StateUpdate
+from cattorch.scratch.archive import read_json
+from cattorch.scratch.emulator import ScratchEmulator
+from cattorch.sprite.procedures import add_warp_procedure, retarget_canvas_calls
+from cattorch.scratch.symbols import rename_lists, rename_procedure
+from cattorch.results import BoundedDimension, TensorSpec
 
 _LONGEST_CHECKED = 1024
 
@@ -30,7 +41,6 @@ def reproducible_export(*, optimization, quantization, fast_config=None, registr
         return False
     if optimization == "exact":
         return True
-    from cattorch.config.fast import FastConfig
     from cattorch.kernels.registry import default_registry
 
     config = fast_config or FastConfig()
@@ -80,8 +90,6 @@ class _FastReference:
 def fast_reference(optimization, fast_config):
     """A context in which PyTorch computes as the export's kernels do."""
     import contextlib
-
-    from cattorch.config.fast import FastConfig
 
     if optimization != "fast":
         return contextlib.nullcontext()
@@ -197,9 +205,7 @@ def _stored_values_model(
     norms, quantized weights), then rounded as storage rounds it, so its
     output differs from the sprite's only by float32 arithmetic.
     """
-    from cattorch.capture.graph_transforms import fold_eval_batch_norms
     from cattorch.storage.quantization import quantize_model
-    from cattorch.config.storage import StorageConfig
     from cattorch.verify import round_as_stored
 
     owned = copy.deepcopy(model).eval()
@@ -388,7 +394,6 @@ def _entry_reference(
     gptq_reference, gptq_report,
 ):
     """``(reference model, whether the check reproduces the export)``."""
-    from cattorch.config.storage import StorageConfig
     from cattorch.verify import _program_reference, round_as_stored
 
     exact = reproducible_export(
@@ -434,14 +439,8 @@ def check_entry_lengths(
     with the ``QuantizationReport`` its quantization gave as ``gptq_report``.
     """
     from cattorch.models.experts import _expert_family_context
-    from cattorch.interface import (
-        OK, entry_list, entry_procedure, state_list,
-    )
     from cattorch.kernels.registry import default_registry
-    from cattorch.programs.program import Input, Output, ProgramCall, StateInput, StateUpdate
     from cattorch.programs.runtime import program_replay
-    from cattorch.scratch.archive import read_json
-    from cattorch.scratch.emulator import ScratchEmulator
     from cattorch.verify import (
         _compare_values, _reading_stored_uses,
     )
@@ -750,13 +749,10 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
     ``_unit_inputs`` gives it, around the new forward. The sprite is changed
     in place and returned.
     """
-    from cattorch.sprite.procedures import add_warp_procedure, retarget_canvas_calls
     from cattorch.scratch.dsl import (
         Program, add, append, call, change_var, clear, copy_list, div, for_each, item, length, mul,
         set_var, var,
     )
-    from cattorch.scratch.symbols import rename_lists, rename_procedure
-
     ((index, _),) = spec.items()
     names = {entry[0] for entry in sprite.get("lists", {}).values()}
     if any(" shard " in value for value in names if value.startswith(("input", "output"))):
@@ -804,8 +800,6 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
 def per_unit_result(result, spec, output_axes, input_shapes, output_shapes):
     """``result`` of ``run_per_unit``'s export, with the dynamic dimension bounded."""
     import dataclasses
-
-    from cattorch.results import BoundedDimension, TensorSpec
 
     ((index, (name, minimum, maximum, axis)),) = spec.items()
 

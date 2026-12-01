@@ -33,6 +33,10 @@ change; new ones may be added.
 from __future__ import annotations
 
 import re
+from cattorch.scratch.dsl import (
+    add, eq, for_each, gt, if_, if_else, item, length, lt, mod, mul, not_, round_, set_var, sub,
+    var,
+)
 
 # 1.0 is the first release whose sprites carry the version: a sprite without
 # the variable is from before 1.0. It changes only when a public name or
@@ -432,9 +436,6 @@ def item_checks(
     split list, or a copy). ``status`` names the variable to set,
     ``cattorch status`` by default.
     """
-    from cattorch.scratch.dsl import (
-        add, eq, for_each, if_, item, length, lt, mul, not_, round_, set_var, sub, var,
-    )
 
     if kind is None:
         return ()
@@ -482,7 +483,6 @@ def length_checks(
     not whole rows is reported.
     ``lists`` are the lists counted, by default ``list_name``.
     """
-    from cattorch.scratch.dsl import add, eq, gt, if_, if_else, length, lt, mod, not_, set_var
 
     status = status or STATUS_VARIABLE
     reads = list(lists or (list_name,))
@@ -522,7 +522,6 @@ def shard_checks(list_name: str, shards, size: int, *, status=None):
     which holds the rest. A list laid out otherwise reports
     ``wrong_number_of_items(list_name)``.
     """
-    from cattorch.scratch.dsl import eq, gt, if_, length, not_, set_var
 
     status = status or STATUS_VARIABLE
     wrong = (set_var(status, wrong_number_of_items(list_name)),)

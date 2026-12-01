@@ -7,6 +7,7 @@ import logging
 import sys
 
 import torch
+from cattorch.errors import UnsupportedModelError
 
 log = logging.getLogger(__name__)
 
@@ -140,8 +141,6 @@ def convert_huggingface_experts(module: torch.nn.Module, path: str) -> HuggingFa
     """Build the ``routed_experts`` form of a Hugging Face experts module."""
     from transformers.integrations.moe import _default_apply_gate
 
-    from cattorch.errors import UnsupportedModelError
-
     where = repr(path) if path else "the top level"
     name = type(module).__name__
 
@@ -209,7 +208,6 @@ def _family(module, template, banks, experts, width, dtype, where, name) -> Hugg
 
 def _convert_custom_gate(module, matrix, where, name) -> HuggingFaceExperts:
     """Experts whose class defines ``_apply_gate``, such as GPT-OSS's clamped GLU."""
-    from cattorch.errors import UnsupportedModelError
 
     gate_up = matrix(module.gate_up_proj)
     down = matrix(module.down_proj)

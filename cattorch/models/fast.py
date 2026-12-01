@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 from torch.fx import GraphModule, Tracer
 from cattorch.config.fast import FastConfig, FastLayerConfig
+from cattorch.errors import UnsupportedModelError, warn
+from cattorch.models.experts import ExpertFamily, StackedSwiGLUMoE, _BankedSparseMoE
 
 
 log = logging.getLogger(__name__)
@@ -27,8 +29,6 @@ def _selected_rank(
     else:
         return None
     if rank >= full_rank:
-        from cattorch.errors import warn
-
         warn(
             f"{where} was exported without its low-rank factorization: rank {rank} is not "
             f"below the weight's full rank {full_rank}, so it would change nothing"
@@ -198,8 +198,6 @@ def prepare_fast_matmul_weights(
     rank = _selected_rank(weight, policy, where)
     factors: tuple[torch.Tensor, ...]
     if rank is not None and rank * (inner + columns) >= inner * columns:
-        from cattorch.errors import warn
-
         warn(
             f"{where} was exported without its low-rank factorization at rank {rank}, "
             "which would not make it smaller or faster"
@@ -251,8 +249,6 @@ class _ModelUses:
     """
 
     def __init__(self, model: nn.Module, methods: tuple[str, ...]):
-        from cattorch.models.experts import _BankedSparseMoE
-
         class _FastTransformTracer(Tracer):
             def is_leaf_module(self, module, qualified_name):
                 if isinstance(module, _BankedSparseMoE):
@@ -305,7 +301,6 @@ def _prune_sequential_neurons(model: nn.Module, fraction: float, uses: _ModelUse
     """Remove neurons from dataflow-connected Linear/activation/Linear MLPs."""
     if not fraction:
         return
-    from cattorch.errors import warn
 
     activations = (
         nn.ReLU, nn.GELU, nn.SiLU, nn.Tanh, nn.Sigmoid,
@@ -411,14 +406,11 @@ def _prune_stacked_swiglu_neurons(
     """
     if not fraction:
         return
-    from cattorch.models.experts import StackedSwiGLUMoE
 
     for name, module in model.named_modules():
         if not isinstance(module, StackedSwiGLUMoE):
             continue
         if uses is not None and uses.read_elsewhere(name):
-            from cattorch.errors import warn
-
             warn(_skipped_warning("neuron pruning", (name,)))
             continue
         hidden = module.gate_weight.shape[1]
@@ -462,13 +454,11 @@ def prepare_fast_model(
     """
     if not config.has_weight_transforms:
         return model
-    from cattorch.errors import UnsupportedModelError, warn
 
     # Generic expert templates are compiled once against fixed bank geometry.
     # Kernel-level approximations remain valid, but changing hidden widths or
     # replacing a template Linear with a low-rank Sequential would invalidate
     # every expert-major stride.
-    from cattorch.models.experts import ExpertFamily
     expert_prefixes = tuple(
         name or "<root>" for name, module in model.named_modules()
         if isinstance(module, ExpertFamily)
@@ -515,8 +505,6 @@ def prepare_fast_model(
                 else _factor_conv(transformed, rank)
             )
             if replacement is None:
-                from cattorch.errors import warn
-
                 warn(
                     f"the model was exported without its low-rank factorization at rank "
                     f"{rank}, which would not make it smaller or faster"
@@ -561,8 +549,6 @@ def prepare_fast_model(
             else:
                 replacement = _factor_conv(module, rank)
             if replacement is None:
-                from cattorch.errors import warn
-
                 warn(
                     f"{name!r} was exported without its low-rank factorization at rank "
                     f"{rank}, which would not make it smaller or faster"

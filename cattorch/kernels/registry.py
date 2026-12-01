@@ -34,6 +34,8 @@ from cattorch.kernels.tensor import (
 from cattorch.kernels.generic import (
     INDEX_MAP_KERNEL, REDUCTION_KERNELS, REDUCTIONS,
 )
+from cattorch.errors import warn
+from cattorch.capture.graph_transforms import mode_dependent_modules
 
 
 # A kernel's instruction class, or a function that picks one from the arguments.
@@ -71,9 +73,6 @@ class OperationRule:
 
 def eval_mode_copy_warning(model: torch.nn.Module) -> None:
     """Warn when exporting ``model`` in evaluation mode changes what it computes."""
-    from cattorch.errors import warn
-    from cattorch.capture.graph_transforms import mode_dependent_modules
-
     modules = mode_dependent_modules(model)
     if modules:
         shown = ", ".join(repr(path) for path in modules[:3])

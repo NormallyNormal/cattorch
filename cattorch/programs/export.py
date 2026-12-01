@@ -63,6 +63,9 @@ from cattorch.scratch.symbols import (
 )
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT, shard_sprite_lists
+from cattorch.capture.dynamic import (
+    check_entry_lengths, per_unit_result, run_per_unit, unit_output_axes,
+)
 
 
 class _ProgramCalibrationModule(nn.Module):
@@ -1366,8 +1369,6 @@ def transpile_program(
         approximate_operations=tuple(sorted(approximations.items())),
     )
     if _has_lengths(program):
-        from cattorch.capture.dynamic import check_entry_lengths
-
         check_entry_lengths(
             model, program, result, adapters=adapters, optimization=optimization,
             storage=storage, quantization=quantization, sig_figs=sig_figs,
@@ -1421,7 +1422,6 @@ def _entry_by_item(error, entrypoint, wrapper, args, dynamic_inputs, capture):
     The input must be its only variable-length one, with no append state,
     the method must update no state, and its items must be independent.
     """
-    from cattorch.capture.dynamic import per_unit_result, run_per_unit, unit_output_axes
 
     if len(dynamic_inputs) != 1 or any(
         isinstance(binding, StateUpdate) for binding in entrypoint.returns

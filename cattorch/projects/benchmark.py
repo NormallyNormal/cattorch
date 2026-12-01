@@ -46,6 +46,8 @@ from cattorch.projects.benchmark_analysis import (
     COMPARISON, EXACT_TIMINGS, FAST_TIMINGS, REPEATS, STORAGE_SIZES, STORAGE_VARIANTS,
     SUITE_RESULTS, WARMUPS,
 )
+from cattorch.models.markers import generation_method
+from cattorch.models.huggingface_recurrent import adapt_recurrent_model
 
 # The internal stage lists a storage benchmark restores each case's inputs
 # from, and a generation benchmark its prompts.
@@ -517,15 +519,11 @@ def _generation_baseline(model, program, tokens: torch.Tensor):
     """
 
     if isinstance(program, GenerationProgram):
-        from cattorch.models.markers import generation_method
-
         method = program.method or generation_method(model) or "forward"
         return model if method == "forward" else MethodLeaves(model, method)
     if program.reference is not None:
         return MethodLeaves(model, program.reference)
     if program.states is None:
-        from cattorch.models.huggingface_recurrent import adapt_recurrent_model
-
         adapted = adapt_recurrent_model(model)
         if adapted is not None:
             return MethodLeaves(adapted.module, adapted.reference)

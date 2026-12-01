@@ -23,6 +23,7 @@ from cattorch.sprite.procedures import (
 )
 from cattorch.util.paths import output_file
 from cattorch.util.validation import is_int
+from cattorch.config.export_options import validate_export_options
 
 
 # The Scratch interface; see ``docs/scratch-interface.md``.
@@ -146,7 +147,6 @@ def _check_codegen(name, codegen) -> None:
     A tokenizer has no layers or loops to generate, so ``CodegenConfig``'s
     ``layer_sharing`` and ``unrolling`` can't apply and raise when set.
     """
-    from cattorch.config.export_options import validate_export_options
 
     validate_export_options(name=name, codegen=codegen)
     if codegen is not None:
