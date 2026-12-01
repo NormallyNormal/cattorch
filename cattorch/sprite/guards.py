@@ -72,7 +72,7 @@ Where each policy is written: ``_guard_plain_calls`` (plain);
 off with ``_guard_overlaps=False`` and gets the generation guards instead);
 ``generation_blocks._add_generation_blocks`` and
 ``generation_blocks._finish_generation_prepare``, with
-``_guard_generation_init`` (generation); ``tokenizer._add_tokenizer_interface``.
+``_guard_generation_init`` (generation); ``tokenizer.base._add_tokenizer_interface``.
 """
 
 from __future__ import annotations

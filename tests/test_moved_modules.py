@@ -24,7 +24,7 @@ def test_a_moved_module_imports_by_its_old_path_with_a_warning(old):
 
 
 def test_modules_that_became_packages_keep_their_names():
-    # cattorch.storage and cattorch.sprite were modules in 1.0.0.
+    # cattorch.storage, cattorch.sprite and cattorch.tokenizer were modules in 1.0.0.
     from cattorch.sprite import assemble
     from cattorch.storage import codecs
 
@@ -37,6 +37,16 @@ def test_modules_that_became_packages_keep_their_names():
     with pytest.warns(DeprecationWarning, match="cattorch.sprite.assemble"):
         from cattorch.sprite import _remove_unused
     assert _remove_unused is assemble._remove_unused
+    # cattorch.tokenizer keeps its public names, and finds the others where they moved.
+    from cattorch.tokenizer import added, char_bpe
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        from cattorch.tokenizer import BPETokenizer, TEXT_VARIABLE, transpile_tokenizer  # noqa: F401
+    assert BPETokenizer is cattorch.BPETokenizer is char_bpe.BPETokenizer
+    with pytest.warns(DeprecationWarning, match="cattorch.tokenizer.added._sprite_matching"):
+        from cattorch.tokenizer import _sprite_matching
+    assert _sprite_matching is added._sprite_matching
     with pytest.raises(ImportError):
         from cattorch.storage import no_such_name  # noqa: F401
     with pytest.raises(ModuleNotFoundError):
