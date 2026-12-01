@@ -93,3 +93,22 @@ def test_cattorch_itself_uses_no_old_path():
         capture_output=True, text=True,
     )
     assert done.returncode == 0, done.stderr[-2000:]
+
+
+def test_every_name_of_1_0_0_is_still_at_its_module_path():
+    """``tests/names_1_0_0.json``: each 1.0.0 module's own public-looking names.
+
+    Submodules are internal, but a patch release shouldn't break imports
+    that worked. The few unused names 1.0.1 removed are left out of the file.
+    """
+    import json
+    from pathlib import Path
+
+    recorded = json.loads((Path(__file__).parent / "names_1_0_0.json").read_text())
+    missing = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for path, names in recorded.items():
+            module = importlib.import_module(path)
+            missing += [f"{path}.{name}" for name in names if not hasattr(module, name)]
+    assert not missing
