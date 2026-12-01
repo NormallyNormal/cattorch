@@ -10,9 +10,9 @@ from typing import Any, Callable, Iterable, Literal, Sequence
 import torch
 
 from cattorch import interface
-from cattorch.capture.autoregressive import (
-    EmbeddingLookup, GenerationStepModule, MethodLeaves, build_generation_step,
-    check_calibration_tokens, lookup_vocabulary,
+from cattorch.capture.autoregressive import GenerationStepModule, build_generation_step
+from cattorch.capture.generation_vocabulary import (
+    EmbeddingLookup, MethodLeaves, check_calibration_tokens, lookup_vocabulary,
 )
 from cattorch.capture.dynamic import check_lengths, per_unit_result, run_per_unit, unit_output_axes
 from cattorch.capture.lengths import at_length, normalize_dynamic

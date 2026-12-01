@@ -19,7 +19,7 @@ import torch
 from torch import nn
 
 from cattorch.models.adapters import ModuleAdapter
-from cattorch.capture.autoregressive import (
+from cattorch.capture.generation_vocabulary import (
     EmbeddingLookup, check_calibration_tokens, lookup_vocabulary, row_mismatch,
 )
 from cattorch.config.codegen import CodegenConfig

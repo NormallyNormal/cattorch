@@ -42,6 +42,7 @@ from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch.interface import input_name
 from cattorch.interface import TOKEN_IDS
 from cattorch.util.validation import is_int
+from cattorch.capture.generation_vocabulary import MethodLeaves
 
 
 # The public names of a benchmark project, which analyze_benchmark and the
@@ -526,7 +527,6 @@ def _generation_baseline(model, program, tokens: torch.Tensor):
     It computes the logits of every token from all of them, as an export of
     the model without a cache does for each new token.
     """
-    from cattorch.capture.autoregressive import MethodLeaves
 
     if isinstance(program, GenerationProgram):
         from cattorch.models.markers import generation_method

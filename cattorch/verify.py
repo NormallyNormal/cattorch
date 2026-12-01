@@ -44,6 +44,7 @@ from cattorch.scratch.emulator import ScratchEmulator
 from cattorch import interface
 from cattorch.interface import FORWARD, OK, input_name, output_name
 from cattorch.storage.computed_weights import _ComputedWeightHooks, _storage_numel
+from cattorch.capture.generation_vocabulary import EmbeddingLookup, MethodLeaves, lookup_vocabulary
 
 
 def _normalise_inputs(example_inputs):
@@ -564,7 +565,6 @@ class _GenerationReference:
         lossy = _lossy(quantization, storage, sig_figs)
         self.whole: str | None = None
         if isinstance(program, GenerationProgram):
-            from cattorch.capture.autoregressive import MethodLeaves
             from cattorch.models.markers import generation_method
 
             method = program.method or generation_method(model) or "forward"
@@ -692,7 +692,6 @@ def _verify_generation(
         model, program, registry, quantization=quantization, storage=storage, sig_figs=sig_figs,
     )
     # The token IDs the sprite accepts.
-    from cattorch.capture.autoregressive import EmbeddingLookup, lookup_vocabulary
 
     vocabulary = sprite.vocabulary_size if isinstance(sprite, GenerationResult) else None
     if vocabulary is None:
