@@ -28,6 +28,7 @@ from cattorch.programs.runtime import (
 )
 from cattorch.results import TensorSpec, fallback_warning
 from cattorch.config.storage import StorageConfig
+from cattorch.kernels.expert_program import expert_program
 
 
 @dataclass(frozen=True)
@@ -167,7 +168,6 @@ def _analyze(model, program, adapters, storage, optimization, kernels) -> Analys
         model, state_names=frozenset(state.name for state in program.states),
     )
     generic_expert_errors = []
-    from cattorch.kernels.moe import expert_program
     probed = set()
     for path, module in owned.named_modules():
         # The expert program doesn't depend on how experts are routed.
