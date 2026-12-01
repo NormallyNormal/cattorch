@@ -24,6 +24,7 @@ from cattorch.capture.generation_vocabulary import (
 )
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import UnsupportedModelError
+from cattorch.util.validation import require_method
 from cattorch.config.fast import FastConfig
 from cattorch.capture.frontend import capture_model, tensor_output_leaves
 from cattorch.models.huggingface_recurrent import (
@@ -53,6 +54,36 @@ _COMPUTE = "_cattorch token compute"
 _RESTORE = "_cattorch restore states"
 # As in the check of a cached generation step.
 _TOLERANCE = 1e-4
+
+
+def adapted_recurrent_model(model: nn.Module):
+    """``model`` as a ``RecurrentGenerationProgram`` without ``states=``
+    exports it: a supported Hugging Face recurrent model, adapted. Any other
+    model is refused."""
+    adapted = adapt_recurrent_model(model)
+    if adapted is None:
+        found = find_recurrent_model(model)
+        if found is not None:
+            path, family = found
+            raise UnsupportedModelError(
+                f"RecurrentGenerationProgram() exports a Hugging Face {family} model "
+                f"only on its own, and this {type(model).__name__} holds one at "
+                f"{path!r}: export model.{path} directly, or pass states=... and a "
+                "step method"
+            )
+        raise UnsupportedModelError(
+            "RecurrentGenerationProgram needs states=... unless the model is a "
+            "supported Hugging Face recurrent model (Mamba, Mamba-2, RWKV)"
+        )
+    return adapted
+
+
+def float32_states(states) -> tuple[State, ...]:
+    """``states`` with floating initial values in float32, as the export's model is."""
+    return tuple(
+        State(state.name, state.initial.float()) if state.initial.is_floating_point() else state
+        for state in states
+    )
 
 
 def _check_step(model: nn.Module, program: RecurrentGenerationProgram) -> tuple[int, int]:
@@ -287,21 +318,7 @@ def transpile_recurrent_generation(
     # adapt and quantize in place instead of copying again.
     owned = False
     if program.states is None:
-        adapted = adapt_recurrent_model(model)
-        if adapted is None:
-            found = find_recurrent_model(model)
-            if found is not None:
-                path, family = found
-                raise UnsupportedModelError(
-                    f"RecurrentGenerationProgram() exports a Hugging Face {family} model "
-                    f"only on its own, and this {type(model).__name__} holds one at "
-                    f"{path!r}: export model.{path} directly, or pass states=... and a "
-                    "step method"
-                )
-            raise UnsupportedModelError(
-                "RecurrentGenerationProgram needs states=... unless the model is a "
-                "supported Hugging Face recurrent model (Mamba, Mamba-2, RWKV)"
-            )
+        adapted = adapted_recurrent_model(model)
         model = adapted.module
         owned = True
         program = replace(
@@ -310,11 +327,8 @@ def transpile_recurrent_generation(
         hint = version_hint()
     assert program.states is not None
     for method, field in ((program.step, "step"), (program.reference, "reference")):
-        if method is not None and not callable(getattr(model, method, None)):
-            raise ValueError(
-                f"model has no callable method {method!r}, which "
-                f"RecurrentGenerationProgram({field}=...) names"
-            )
+        if method is not None:
+            require_method(model, method, f", which RecurrentGenerationProgram({field}=...) names")
     if not owned:
         # The checks below run the step, which may change module state (an
         # embedding with max_norm renormalizes its rows): they run on the
@@ -330,13 +344,8 @@ def transpile_recurrent_generation(
         # Scratch computes in doubles either way; in float32 the step can be
         # checked against the reference without bfloat16 rounding noise.
         model.float()
-    states = tuple(
-        State(state.name, state.initial.float())
-        if state.initial.is_floating_point() else state
-        for state in program.states
-    )
     program = RecurrentGenerationProgram(
-        states,
+        float32_states(program.states),
         step=program.step,
         max_context=program.max_context,
         hidden_prefill=program.hidden_prefill,

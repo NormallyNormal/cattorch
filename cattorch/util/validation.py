@@ -15,3 +15,13 @@ def is_int(value: object) -> TypeGuard[int]:
 
 
 __all__ = ["is_int"]
+
+
+def require_method(model: object, method: str, context: str = "") -> None:
+    """Refuse a ``method`` name ``model`` has no callable for.
+
+    ``context`` ends the message with who named it, such as
+    ``", which GenerationProgram(method=...) names"``.
+    """
+    if not callable(getattr(model, method, None)):
+        raise ValueError(f"model has no callable method {method!r}{context}")

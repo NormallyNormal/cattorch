@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Sequence, cast
+from typing import Any, Callable, Sequence, cast
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -22,7 +22,7 @@ from cattorch.config.export_options import (
 )
 from cattorch.capture.frontend import flat_example_inputs, model_failure, tensor_output_leaves
 from cattorch.models.huggingface import prepare_huggingface_models
-from cattorch.models.markers import generation_method, interface_from_markers
+from cattorch.models.markers import interface_from_markers, resolved_generation_method
 from cattorch.kernels.registry import default_registry, eval_mode_copy_warning
 from cattorch.storage.quantization import (
     _canonical_spec, expert_bank_effective_ndims, quantize_model,
@@ -30,7 +30,7 @@ from cattorch.storage.quantization import (
 from cattorch.config.quantization import QuantizationConfig
 from cattorch.config.storage import StorageConfig, quantized_storage
 from cattorch.programs.program import (
-    ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram, State,
+    ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram,
 )
 from cattorch.programs.runtime import default_program_calls, program_replay
 from cattorch.models.model_transforms import fold_eval_batch_norms
@@ -39,14 +39,14 @@ from cattorch.results import (
     TranspileResult, VerifyResult, MultiOutputVerifyResult,
 )
 from cattorch.util.paths import input_file
+from cattorch.util.validation import require_method
 from cattorch.scratch.archive import SPRITE_JSON, read_json, read_user_archive
 from cattorch.scratch.emulator import ScratchEmulator
 from cattorch import interface
 from cattorch.interface import FORWARD, OK, input_name, output_name
 from cattorch.storage.computed_weights import _ComputedWeightHooks, _storage_numel
-from cattorch.capture.generation_vocabulary import EmbeddingLookup, MethodLeaves, lookup_vocabulary
+from cattorch.capture.generation_vocabulary import method_leaves, probe_vocabulary
 from cattorch.storage.codecs import rounded_values
-from cattorch.models.huggingface_recurrent import adapt_recurrent_model
 
 
 def _normalise_inputs(example_inputs):
@@ -383,6 +383,37 @@ def _lossy(quantization, storage, sig_figs) -> bool:
     )
 
 
+def _stored_reference(
+    prepared: torch.nn.Module,
+    *,
+    quantization: QuantizationConfig | None,
+    storage: StorageConfig | None,
+    sig_figs: int | None,
+    quantize: Callable[[torch.nn.Module, QuantizationConfig], Any],
+    fold_methods: tuple[str, ...] = ("forward",),
+) -> torch.nn.Module:
+    """``prepared``, an adapted copy of a model, made to hold what a sprite stores.
+
+    Every reference a sprite is compared with comes through here, so they
+    all follow an export's own preparation: nothing when no export option
+    loses precision; otherwise batch norms folded (in ``fold_methods``, a
+    program's entry points), weights quantized, then every value rounded as
+    storage and ``sig_figs`` round it. ``quantize(model, quantization)`` is
+    the kind of export's ``quantize_model`` call on the folded model,
+    returning its report; it runs only with ``quantization``.
+    """
+    if not _lossy(quantization, storage, sig_figs):
+        return prepared
+    # Stored values are those of the folded model.
+    prepared = fold_eval_batch_norms(prepared, methods=fold_methods)
+    report = quantize(prepared, quantization) if quantization is not None else None
+    round_as_stored(
+        prepared, storage or StorageConfig(), quantization=quantization, sig_figs=sig_figs,
+        report=report,
+    )
+    return prepared
+
+
 def _program_reference(
     model: torch.nn.Module,
     program: ExportProgram,
@@ -403,33 +434,26 @@ def _program_reference(
     owned = registry.adapt_model(
         model, state_names=frozenset(state.name for state in program.states),
     )
-    if not _lossy(quantization, storage, sig_figs):
-        return owned
-    # Stored values are those of the folded model.
-    owned = fold_eval_batch_norms(
-        owned, methods=tuple(entry.method for entry in program.entrypoints),
-    )
-    if quantization is not None:
+
+    def quantize(folded, quantization):
         from cattorch.programs.export import _ProgramCalibrationModule, _program_output
         observed_calls = default_program_calls(program)
-        report = quantize_model(
-            _ProgramCalibrationModule(owned, program, observed_calls),
+        return quantize_model(
+            _ProgramCalibrationModule(folded, program, observed_calls),
             quantization,
             None,
             orientation_inputs=[torch.zeros(1) for _ in observed_calls],
             _registry=registry,
-            _names_from=owned,
+            _names_from=folded,
             _logits_of=(
                 None if logits is None else _program_output(program, observed_calls, logits)
             ),
         )
-    else:
-        report = None
-    round_as_stored(
-        owned, storage or StorageConfig(), quantization=quantization, sig_figs=sig_figs,
-        report=report,
+
+    return _stored_reference(
+        owned, quantization=quantization, storage=storage, sig_figs=sig_figs,
+        quantize=quantize, fold_methods=tuple(entry.method for entry in program.entrypoints),
     )
-    return owned
 
 
 def _verify_program(
@@ -559,60 +583,42 @@ class _GenerationReference:
     """
 
     def __init__(self, model, program, registry, *, quantization, storage, sig_figs):
-        lossy = _lossy(quantization, storage, sig_figs)
         self.whole: str | None = None
         if isinstance(program, GenerationProgram):
-            method = program.method or generation_method(model) or "forward"
-            if not callable(getattr(model, method, None)):
-                raise ValueError(
-                    f"model has no callable method {method!r}, which "
-                    "GenerationProgram(method=...) names"
-                )
-            owned = copy.deepcopy(model).float()
-            module = owned if method == "forward" else MethodLeaves(owned, method)
-            prepared = registry.adapt_model(module, _copy=False)
-            if lossy:
-                prepared = fold_eval_batch_norms(prepared)
-                report = None
-                if quantization is not None:
-                    report = quantize_model(
-                        prepared, quantization, None,
-                        orientation_inputs=[
-                            (torch.zeros(1, program.max_context, dtype=torch.long),),
-                        ],
-                        _registry=registry,
-                        # The logits are the output's first tensor, as in the export.
-                        _logits_of=lambda output: tensor_output_leaves(output, warn=False)[0],
-                    )
-                round_as_stored(
-                    prepared, storage or StorageConfig(), quantization=quantization,
-                    sig_figs=sig_figs, report=report,
-                )
-            self.model = prepared
+            method = resolved_generation_method(model, program)
+            require_method(model, method, ", which GenerationProgram(method=...) names")
+            module = method_leaves(copy.deepcopy(model).float(), method)
+            self.model = _stored_reference(
+                registry.adapt_model(module, _copy=False),
+                quantization=quantization, storage=storage, sig_figs=sig_figs,
+                quantize=lambda folded, quantization: quantize_model(
+                    folded, quantization, None,
+                    orientation_inputs=[
+                        (torch.zeros(1, program.max_context, dtype=torch.long),),
+                    ],
+                    _registry=registry,
+                    # The logits are the output's first tensor, as in the export.
+                    _logits_of=lambda output: tensor_output_leaves(output, warn=False)[0],
+                ),
+            )
             self.max_context: int | None = program.max_context
             self.states = None
             return
-        from cattorch.programs.recurrent_generation import step_program
+        from cattorch.programs.recurrent_generation import (
+            adapted_recurrent_model, float32_states, step_program,
+        )
 
         states, step = program.states, program.step
         owned = model
         # A Hugging Face model's step is cattorch's own code, so its logits
         # come from the model's forward over every token read instead.
         if states is None:
-            adapted = adapt_recurrent_model(model)
-            if adapted is None:
-                raise UnsupportedModelError(
-                    "RecurrentGenerationProgram needs states=... unless the model is a "
-                    "supported Hugging Face recurrent model (Mamba, Mamba-2, RWKV)"
-                )
+            adapted = adapted_recurrent_model(model)
             owned, states, step = adapted.module, adapted.states, adapted.step
             self.whole = adapted.reference
         else:
             owned = copy.deepcopy(model).float()
-        states = tuple(
-            State(state.name, state.initial.float()) if state.initial.is_floating_point()
-            else state for state in states
-        )
+        states = float32_states(states)
         export = step_program(states, step)
         self.model = _program_reference(
             owned, export, registry, quantization=quantization, storage=storage,
@@ -689,15 +695,11 @@ def _verify_generation(
 
     vocabulary = sprite.vocabulary_size if isinstance(sprite, GenerationResult) else None
     if vocabulary is None:
-        token = torch.zeros(1, 1, dtype=torch.long)
-        lookup = EmbeddingLookup(token)
         run = (
             reference.model if reference.states is None
             else lambda value: getattr(reference.model, reference.step)(value, *reference.initial)
         )
-        with torch.no_grad(), lookup:
-            run(token)
-        vocabulary = lookup_vocabulary(run, lookup) or int(reference.logits([0]).numel())
+        vocabulary = probe_vocabulary(run) or int(reference.logits([0]).numel())
     if calls is None:
         calls = _generation_calls(vocabulary, reference.max_context)
     tokens: list[int] = []
@@ -834,21 +836,14 @@ def _tensor_reference(
     """
     if adapters or _lossy(quantization, storage, sig_figs):
         registry = default_registry().for_export(adapters=adapters)
-        owned = registry.adapt_model(model)
-        if not _lossy(quantization, storage, sig_figs):
-            return owned
-        owned = fold_eval_batch_norms(owned)
-        report = None
-        if quantization is not None:
-            report = quantize_model(
-                owned, quantization, None, orientation_inputs=[inputs],
+        return _stored_reference(
+            registry.adapt_model(model),
+            quantization=quantization, storage=storage, sig_figs=sig_figs,
+            quantize=lambda folded, quantization: quantize_model(
+                folded, quantization, None, orientation_inputs=[inputs],
                 call_kwargs=example_kwargs, _registry=registry,
-            )
-        round_as_stored(
-            owned, storage or StorageConfig(), quantization=quantization, sig_figs=sig_figs,
-            report=report,
+            ),
         )
-        return owned
     transformers = sys.modules.get("transformers")
     huggingface = transformers is not None and any(
         isinstance(module, transformers.PreTrainedModel) for module in model.modules()

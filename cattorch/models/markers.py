@@ -24,7 +24,8 @@ from cattorch.interface import output_name
 from cattorch.util.validation import is_int
 from cattorch.capture.lengths import varied_at_length
 from cattorch.programs.program import (
-    EntryPoint, ExportProgram, Input, Output, State, StateInput, StateUpdate, _name,
+    EntryPoint, ExportProgram, GenerationProgram, Input, Output, State, StateInput, StateUpdate,
+    _name,
 )
 
 MARKER = "__cattorch__"
@@ -231,6 +232,12 @@ def generation_method(model: nn.Module) -> str | None:
             + ", ".join(name for name, _, _ in methods)
         )
     return methods[0][0] if methods else None
+
+
+def resolved_generation_method(model: nn.Module, program: GenerationProgram) -> str:
+    """The method a ``GenerationProgram`` exports: the one it names, else the
+    model's ``@generate`` method, else ``forward``."""
+    return program.method or generation_method(model) or "forward"
 
 
 def apply_export_forward(module: nn.Module) -> None:

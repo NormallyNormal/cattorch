@@ -15,7 +15,6 @@ from cattorch.interface import (
     FORWARD, OK, entry_list, entry_procedure, input_name, output_name, state_list,
 )
 from cattorch.config.fast import FastConfig
-from cattorch.models.model_transforms import fold_eval_batch_norms
 from cattorch.config.storage import StorageConfig
 from cattorch.programs.program import Input, Output, ProgramCall, StateInput, StateUpdate
 from cattorch.scratch.archive import read_json
@@ -206,27 +205,20 @@ def _stored_values_model(
     output differs from the sprite's only by float32 arithmetic.
     """
     from cattorch.storage.quantization import quantize_model
-    from cattorch.verify import round_as_stored
+    from cattorch.verify import _lossy, _stored_reference
 
     owned = copy.deepcopy(model).eval()
-    lossy = (
-        quantization is not None or sig_figs is not None
-        or getattr(storage, "precision", "float32") != "float32"
-    )
-    if not lossy:
+    if not _lossy(quantization, storage, sig_figs):
+        # The sprite stores the model's own values: the copy as it is.
         return owned
-    owned = fold_eval_batch_norms(registry.adapt_model(owned, _copy=False))
-    report = None
-    if quantization is not None:
-        report = quantize_model(
-            owned, quantization, None, orientation_inputs=[tuple(positional)],
+    return _stored_reference(
+        registry.adapt_model(owned, _copy=False),
+        quantization=quantization, storage=storage, sig_figs=sig_figs,
+        quantize=lambda folded, quantization: quantize_model(
+            folded, quantization, None, orientation_inputs=[tuple(positional)],
             call_kwargs=example_kwargs, _registry=registry,
-        )
-    round_as_stored(
-        owned, storage or StorageConfig(), quantization=quantization, sig_figs=sig_figs,
-        report=report,
+        ),
     )
-    return owned
 
 
 _USES_LENGTH = (

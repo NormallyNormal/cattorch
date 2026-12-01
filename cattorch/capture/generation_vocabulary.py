@@ -100,6 +100,16 @@ def lookup_vocabulary(
     return 1 if first.rows == 1 else None
 
 
+def probe_vocabulary(run: Callable[[torch.Tensor], object]) -> int | None:
+    """The rows of the table ``run`` looks a ``[1, 1]`` token up in, if any,
+    found by running it on token 0 and then as ``lookup_vocabulary`` does."""
+    token = torch.zeros(1, 1, dtype=torch.long)
+    lookup = EmbeddingLookup(token)
+    with torch.no_grad(), lookup:
+        run(token)
+    return lookup_vocabulary(run, lookup)
+
+
 def check_calibration_tokens(
     sequences: Iterable, vocabulary: int | None, max_context: int | None = None,
 ) -> list:
@@ -145,3 +155,8 @@ class MethodLeaves(MethodModule):
 
     def forward(self, *args):
         return tuple(tensor_output_leaves(super().forward(*args), warn=False))
+
+
+def method_leaves(model: torch.nn.Module, method: str) -> torch.nn.Module:
+    """``model`` as ``forward(tokens) -> leaves`` through ``method``: itself for ``forward``."""
+    return model if method == "forward" else MethodLeaves(model, method)

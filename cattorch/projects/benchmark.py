@@ -35,7 +35,7 @@ from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch.interface import input_name
 from cattorch.interface import TOKEN_IDS
 from cattorch.util.validation import is_int
-from cattorch.capture.generation_vocabulary import MethodLeaves
+from cattorch.capture.generation_vocabulary import MethodLeaves, method_leaves
 from cattorch.projects.benchmark_analysis import (  # noqa: F401  (1.0.0 names of this module)
     LEGACY_TIMINGS, BenchmarkAnalysis, BenchmarkCase, StorageBenchmarkCase,
     StorageBenchmarkVariant, analyze_benchmark,
@@ -44,7 +44,7 @@ from cattorch.projects.benchmark_analysis import (
     COMPARISON, EXACT_TIMINGS, FAST_TIMINGS, REPEATS, STORAGE_SIZES, STORAGE_VARIANTS,
     SUITE_RESULTS, WARMUPS,
 )
-from cattorch.models.markers import generation_method
+from cattorch.models.markers import resolved_generation_method
 from cattorch.models.huggingface_recurrent import adapt_recurrent_model
 
 # The internal stage lists a storage benchmark restores each case's inputs
@@ -464,8 +464,7 @@ def _generation_baseline(model, program, tokens: torch.Tensor):
     """
 
     if isinstance(program, GenerationProgram):
-        method = program.method or generation_method(model) or "forward"
-        return model if method == "forward" else MethodLeaves(model, method)
+        return method_leaves(model, resolved_generation_method(model, program))
     if program.reference is not None:
         return MethodLeaves(model, program.reference)
     if program.states is None:

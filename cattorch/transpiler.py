@@ -12,7 +12,7 @@ import torch
 from cattorch import interface
 from cattorch.capture.autoregressive import GenerationStepModule, build_generation_step
 from cattorch.capture.generation_vocabulary import (
-    EmbeddingLookup, MethodLeaves, check_calibration_tokens, lookup_vocabulary,
+    check_calibration_tokens, method_leaves, probe_vocabulary,
 )
 from cattorch.capture.dynamic import check_lengths, per_unit_result, run_per_unit, unit_output_axes
 from cattorch.capture.lengths import at_length, normalize_dynamic
@@ -38,7 +38,7 @@ from cattorch.models.adapters import ModuleAdapter
 from cattorch.models.fast import prepare_fast_model
 from cattorch.config.fast import FastConfig
 from cattorch.models.huggingface_recurrent import contains_recurrent_model
-from cattorch.models.markers import generation_method, interface_from_markers
+from cattorch.models.markers import interface_from_markers, resolved_generation_method
 from cattorch.programs.export import transpile_program
 from cattorch.programs.program import ExportProgram, GenerationProgram, RecurrentGenerationProgram
 from cattorch.programs.recurrent_generation import transpile_recurrent_generation
@@ -47,6 +47,7 @@ from cattorch.sprite.layer_sharing import layer_sharing_warning
 from cattorch.config.storage import StorageConfig
 from cattorch.storage.quantization import quantize_model
 from cattorch.util.paths import output_file
+from cattorch.util.validation import require_method
 from cattorch.verify import verify
 
 
@@ -311,7 +312,7 @@ def _transpile_any(
         model, example_inputs = interface_from_markers(model)
     if isinstance(example_inputs, GenerationProgram) and example_inputs.method is None:
         example_inputs = dataclasses.replace(
-            example_inputs, method=generation_method(model) or "forward",
+            example_inputs, method=resolved_generation_method(model, example_inputs),
         )
     _only_for_tensor_inputs(example_inputs, dynamic=dynamic, example_kwargs=example_kwargs)
     check_calibration(example_inputs, quantization, calibration)
@@ -334,11 +335,9 @@ def _transpile_any(
             _calibration_name="calibration",
         )
     if isinstance(example_inputs, GenerationProgram):
-        if not callable(getattr(model, example_inputs.method, None)):
-            raise ValueError(
-                f"model has no callable method {example_inputs.method!r}, which "
-                "GenerationProgram(method=...) names"
-            )
+        require_method(
+            model, example_inputs.method, ", which GenerationProgram(method=...) names",
+        )
         family = contains_recurrent_model(model)
         if family is not None:
             raise UnsupportedModelError(
@@ -449,19 +448,15 @@ def _transpile_automatic_generation(
         # can be checked against the model without bfloat16 rounding noise.
         model = copy.deepcopy(model).float()
         owned = True
-    module = model if program.method == "forward" else MethodLeaves(model, program.method)
+    module = method_leaves(model, program.method)
     # A copy made above is this export's own; adapt it in place.
     prepared = registry.adapt_model(module, _copy=not owned)
     if optimization == "fast":
         prepared = prepare_fast_model(prepared, config)
     prepared = fold_eval_batch_norms(prepared)
     report = None
-    token = torch.zeros(1, 1, dtype=torch.long)
-    lookup = EmbeddingLookup(token)
     try:
-        with torch.no_grad(), lookup:
-            prepared(token)
-        vocabulary = lookup_vocabulary(prepared, lookup)
+        vocabulary = probe_vocabulary(prepared)
     except Exception:  # noqa: BLE001 - the step export reports what the model can't do
         vocabulary = None
     if quantization is not None:

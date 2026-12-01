@@ -9,14 +9,14 @@ from torch import nn
 from torch.utils._pytree import tree_flatten
 
 from cattorch.errors import UnsupportedModelError
+from cattorch.util.validation import require_method
 from cattorch.programs.program import ExportProgram, Input, Output, ProgramCall, StateUpdate
 
 
 class MethodModule(nn.Module):
     def __init__(self, model: nn.Module, method: str):
         super().__init__()
-        if not callable(getattr(model, method, None)):
-            raise ValueError(f"model has no callable method {method!r}")
+        require_method(model, method)
         self.model = model
         self.method = method
         self.training = model.training

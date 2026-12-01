@@ -50,6 +50,7 @@ from cattorch.sprite.procedures import (
     procedure_codes, remove_canvas_calls, suffix_ids,
 )
 from cattorch.util.paths import output_file
+from cattorch.util.validation import require_method
 from cattorch.scratch.block_combiner import _merge_slots
 from cattorch.scratch.dsl import (
     Program, Statement, add, append, argument, broadcast_and_wait, call, change_var, clear,
@@ -811,11 +812,7 @@ def transpile_program(
         # can't be found again without the calibration calls.
         gptq_reference = copy.deepcopy(prepared_model)
     for position, entrypoint in enumerate(program.entrypoints):
-        if not hasattr(model, entrypoint.method) or not callable(getattr(model, entrypoint.method)):
-            raise ValueError(
-                f"model has no callable method {entrypoint.method!r} for "
-                f"entry point {entrypoint.name!r}"
-            )
+        require_method(model, entrypoint.method, f" for entry point {entrypoint.name!r}")
         module_state.restore()
         args, dynamic_inputs = entry_examples(program, entrypoint)
         wrapper = MethodModule(prepared_model, entrypoint.method)
