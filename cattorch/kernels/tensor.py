@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from cattorch.kernels.api import Kernel, KernelContext
+from cattorch.kernels.api import Argument, Kernel, KernelContext, _kernel_instruction
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch.scratch.dsl import (
     add,
@@ -289,6 +289,22 @@ GETITEM_KERNEL = Kernel(
     "cattorch.getitem", _emit_getitem, name="getitem_optimized",
     arguments=("source", "chunk", "rows", "skip", "offset"),
 )
+
+
+def copy_instruction(output, source: Argument, *, chunk: int, rows=1, skip=0, offset=0):
+    """``GETITEM_KERNEL`` copying runs of ``source`` into ``output``: ``rows``
+    runs of ``chunk`` items, the first at ``offset`` and ``skip`` items between
+    one run and the next. The defaults copy one run from the start."""
+    scalar = torch.Size([])
+    return _kernel_instruction(
+        GETITEM_KERNEL,
+        output,
+        source,
+        Argument("C_chunk_size", scalar, value=chunk),
+        Argument("C_num_rows", scalar, value=rows),
+        Argument("C_skip", scalar, value=skip),
+        Argument("C_offset", scalar, value=offset),
+    )
 
 
 def _emit_strided_slice(ctx: KernelContext):

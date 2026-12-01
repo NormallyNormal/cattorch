@@ -2,48 +2,40 @@
 
 import logging
 import math
-import operator
 from collections import Counter
 
 import torch
 
 from cattorch.capture.graph import _GraphInfo, _unsupported_operation
 from cattorch.capture.op_sets import _get_dtype, _get_shape
-from cattorch.errors import UnsupportedModelError
-from cattorch.interface import PROJECT_OUTPUT
-from cattorch.kernels.api import Argument, _kernel_instruction
-from cattorch.kernels.elementwise import (
-    ARITHMETIC_EXPRESSION_KERNEL, PAIRED_LINEAR_SWIGLU_KERNEL, SWIGLU_KERNEL,
-)
-from cattorch.kernels.generic import INDEX_MAP_KERNEL, index_map
-from cattorch.kernels.linear import (
-    CAUSAL_SCORE_KERNEL, CAUSAL_SOFTMAX_KERNEL, CAUSAL_VALUE_MATMUL_KERNEL,
-    FAST_CAUSAL_SOFTMAX_KERNEL, LINEAR_KERNEL, LOW_RANK_MATMUL_KERNEL, QKV_LINEAR_KERNEL,
-    linear_arguments, linear_instruction, matmul_kernel, pruned_matmul_blocks,
-    pruned_matmul_kernel, weight_shards,
-)
-from cattorch.kernels.moe import EXPERT_FAMILY_MOE_KERNEL, ROUTED_EXPERTS_KERNEL
-from cattorch.kernels.registry import INDEX_MAP_OPS, MATMUL_OPS
-from cattorch.kernels.tensor import (
-    CAT_KERNEL, EMBEDDING_ADD_KERNEL, GETITEM_KERNEL, STRIDED_SLICE_KERNEL,
-)
-from cattorch.scratch.block_combiner import BlockManager, combine
-from cattorch.scratch.tensor_adder import TensorAdder, TensorReplacer
-from cattorch.sprite.hidden_prefill import _LAYER_TAIL
-from cattorch.sprite.layer_sharing import _LAYER_CACHE_BASE
-from cattorch.sprite.procedures import root_blocks
-from cattorch.config.storage import StorageConfig
+from cattorch.compiler.lower_fused import lower_fusion
+from cattorch.compiler.lower_general import lower_instruction
+from cattorch.compiler.lower_tensor import is_full_slice, tensor_lowering
 from cattorch.compiler.scope import ScopeManager
 from cattorch.compiler.weight_layout import _StaticStore, _tensor_identity, _WeightLayout
+from cattorch.config.storage import StorageConfig
+from cattorch.errors import UnsupportedModelError
+from cattorch.kernels.api import Argument
 from cattorch.kernels.row_loop import captured_programs, row_loop
-from cattorch.models.fast import prepare_fast_matmul_weights
+from cattorch.kernels.tensor import copy_instruction
+from cattorch.scratch.block_combiner import BlockManager, combine
+from cattorch.scratch.tensor_adder import TensorAdder, TensorReplacer
+from cattorch.sprite.procedures import root_blocks
 
 log = logging.getLogger(__name__)
 
 
 class _Compiler:
-    """Walk the graph, dispatch each node to the right handler, and produce
-    a single Scratch sprite dict with all blocks chained together."""
+    """Walk the graph, pick each node's lowering, and chain what the
+    lowerings emit into a single Scratch sprite dict.
+
+    A node is lowered as the fused group it stands for (``lower_fused``), as
+    data movement (``lower_tensor``) or by its operation's kernel
+    (``lower_general``). The lowerings are functions of this object, used
+    through the names in ``lowering._Lowering``: the graph, the temporary-list
+    scope, the stored lists and weight layout, and ``resolve_name``,
+    ``resolve_args``, ``argument`` and ``emit``.
+    """
 
     def __init__(self, graph: _GraphInfo, *, storage: StorageConfig):
         self.graph = graph
@@ -64,62 +56,6 @@ class _Compiler:
         self.statics = _StaticStore()
         self.weights = _WeightLayout(graph, storage, self.statics)
         self._compiled_output_lists: tuple[str, ...] = ()
-
-    def _argument(self, name: str, node) -> Argument:
-        return Argument(
-            name,
-            _get_shape(node),
-            dynamic_axis=self.graph.dynamic_axes.get(node.name),
-            dtype=_get_dtype(node),
-            # Parameters, buffers and folded constants live in W_ lists.
-            static=name.startswith("W_"),
-        )
-
-    def _instantiate(self, kernel, lowering_target, node, target_list, args):
-        """Create a kernel instruction; context kernels also get output info."""
-        output = target_list
-        if getattr(kernel, "wants_output_info", False):
-            output = Argument(target_list, _get_shape(node), dtype=_get_dtype(node))
-        instruction = kernel(lowering_target, output, *args)
-        options = self._lowering_options(node)
-        if options:
-            instruction.options = options
-        return instruction
-
-    def _automatic_bindings(self, node) -> dict[int, str]:
-        """Argument positions of an automatic-generation op bound to named lists."""
-        generation = self.graph.generation
-        target = str(node.target)
-        if target == "cattorch.cached_attention.default":
-            return {
-                3: generation.score_caches[node.name],
-                4: generation.value_caches[node.name],
-                5: "_none",
-            }
-        if target == "cattorch.sequence_row.default":
-            return {1: "_none"}
-        return {}
-
-    def _lowering_options(self, node) -> dict[str, object]:
-        """Compile-time facts for a context kernel (``KernelContext.options``)."""
-        generation = self.graph.generation
-        if str(node.target) != "cattorch.cached_attention.default":
-            return {}
-        if generation.banked_caches:
-            options: dict[str, object] = {
-                "cache_stride": generation.cache_widths[generation.score_caches[node.name]],
-                "cache_base_variable": _LAYER_CACHE_BASE,
-            }
-            if generation.hidden_prefill_attention is not None:
-                # Every shared layer reads the gate; only the final one sets it
-                # to skip work for hidden prefill tokens.
-                options["hidden_prefill_gate"] = _LAYER_TAIL
-            return options
-        if node.name == generation.hidden_prefill_attention:
-            return {"hidden_prefill_gate": PROJECT_OUTPUT}
-        return {}
-
-    # ── public ───────────────────────────────────────────────────────────
 
     def compile(self) -> dict:
         self.scope.analyze_lifetimes(
@@ -163,7 +99,7 @@ class _Compiler:
                 source_list = self.graph.input_names[source]
                 needs_copy = True
             elif isinstance(self.graph.resolve_weight(source), torch.Tensor):
-                source_list = self._resolve_name(source)
+                source_list = self.resolve_name(source)
                 needs_copy = True
             else:
                 raise UnsupportedModelError(
@@ -174,20 +110,15 @@ class _Compiler:
                 self.scope.peak_lists += 1
                 target_list = f"T{self.scope.peak_lists}"
                 self.dynamic_lists.add(target_list)
-                size = math.prod(output_shape)
-                args = (
-                    Argument(
-                        source_list,
-                        output_shape,
-                        dynamic_axis=self.graph.dynamic_axes.get(graph_output),
-                    ),
-                    Argument("C_chunk_size", torch.Size([]), value=size),
-                    Argument("C_num_rows", torch.Size([]), value=1),
-                    Argument("C_skip", torch.Size([]), value=0),
-                    Argument("C_offset", torch.Size([]), value=0),
+                source_argument = Argument(
+                    source_list,
+                    output_shape,
+                    dynamic_axis=self.graph.dynamic_axes.get(graph_output),
                 )
-                instruction = _kernel_instruction(GETITEM_KERNEL, target_list, *args)
-                self._emit(instruction, [source_list], target_list)
+                instruction = copy_instruction(
+                    target_list, source_argument, chunk=math.prod(output_shape)
+                )
+                self.emit(instruction, [source_list], target_list)
             else:
                 target_list = source_list
             result.append(target_list)
@@ -196,34 +127,13 @@ class _Compiler:
 
     # ── node dispatch ────────────────────────────────────────────────────
 
-    def _compile_node(self, node):
+    def _compile_node(self, node) -> None:
         self.active_node = node.name
-        aten_op = str(node.target)
-
-        if node.name in self.graph.causal_score_fusions:
-            self._compile_causal_score(node)
-            return
-        if node.name in self.graph.qkv_linear_fusions:
-            self._compile_qkv_linear(node)
-            return
-        if node.name in self.graph.embedding_add_fusions:
-            self._compile_embedding_add(node)
-            return
-        if node.name in self.graph.elementwise_fusions:
-            self._compile_fused_arithmetic(node)
-            return
-        if node.name in self.graph.linear_fusions:
-            self._compile_fused_linear(node)
-            return
-        if node.name in self.graph.paired_swiglu_fusions:
-            self._compile_paired_swiglu(node)
-            return
-        if node.name in self.graph.silu_mul_fusions:
-            self._compile_silu_mul(node)
+        if lower_fusion(self, node):
             return
 
         # Full-range slices become aliases — detect before allocating a list
-        if aten_op == "aten.slice.Tensor" and self._is_full_slice(node):
+        if str(node.target) == "aten.slice.Tensor" and is_full_slice(node):
             source = node.args[0]
             src_name = source.name
             while src_name in self.graph.aliases:
@@ -233,843 +143,25 @@ class _Compiler:
             return
 
         target_list = self.scope.get_list_for_node(node)
-
-        if aten_op == "aten.cat.default":
-            self._compile_cat(node, target_list)
-        elif aten_op == "aten.slice.Tensor":
-            self._compile_slice(node, target_list)
-        elif (
-            node.target is operator.getitem
-            and hasattr(node.args[0], "name")
-            and node.args[0].name in self.graph.split_meta
-        ):
-            self._compile_getitem(node, target_list)
-        elif aten_op in INDEX_MAP_OPS and not self._runtime_gather(node):
-            self._compile_index_map(node, target_list)
-        else:
-            self._compile_instruction(node, target_list, aten_op)
+        lower = tensor_lowering(self.graph, node) or lower_instruction
+        lower(self, node, target_list)
         self.scope.release_dependencies(node)
 
-    def _runtime_gather(self, node) -> bool:
-        """A ``gather`` whose indices are computed at run time."""
-        if str(node.target) != "aten.gather.default":
-            return False
-        index = node.args[2] if len(node.args) > 2 else node.kwargs.get("index")
-        name = getattr(index, "name", None)
-        while name in self.graph.aliases:
-            name = self.graph.aliases[name]
-        return name is not None and not isinstance(
-            self.graph.resolve_weight(name),
-            torch.Tensor,
-        )
+    # ── what the lowerings use (``lowering._Lowering``) ──────────────────
 
-    def _compile_index_map(self, node, target_list):
-        """Lower a data-movement operation through a static index table."""
-        source = node.args[0]
-
-        def static(value):
-            if hasattr(value, "name"):
-                name = value.name
-                while name in self.graph.aliases:
-                    name = self.graph.aliases[name]
-                tensor = self.graph.resolve_weight(name)
-                if not isinstance(tensor, torch.Tensor):
-                    raise _unsupported_operation(
-                        node,
-                        "only the first argument can vary at runtime",
-                    )
-                # Aliases are views such as reshapes; keep this value's shape.
-                return tensor.reshape(_get_shape(value))
-            if isinstance(value, (list, tuple)):
-                return type(value)(static(entry) for entry in value)
-            return value
-
-        if not hasattr(source, "name"):
-            raise _unsupported_operation(node, "the first argument must be a tensor")
-        if node.name not in self.graph.row_loops and (
-            node.name in self.graph.dynamic_axes or source.name in self.graph.dynamic_axes
-        ):
-            raise _unsupported_operation(
-                node,
-                "data movement on a runtime extent is not supported",
-            )
-        try:
-            indices, fill = index_map(
-                node.target,
-                tuple(_get_shape(source)),
-                static(tuple(node.args[1:])),
-                static(dict(node.kwargs)),
-            )
-        except ValueError as error:
-            raise _unsupported_operation(node, str(error)) from error
-        if len(indices) != math.prod(_get_shape(node)):
-            raise _unsupported_operation(node, "unexpected output size")
-        input_list = self._resolve_name(source.name)
-        instruction = INDEX_MAP_KERNEL.instruction_class()(
-            INDEX_MAP_KERNEL.target_name,
-            target_list,
-            self._argument(input_list, source),
-        )
-        instruction.options = {"indices": indices, "fill": fill}
-        self._emit(instruction, [input_list], target_list)
-
-    def _compile_causal_score(self, node):
-        fusion = self.graph.causal_score_fusions[node.name]
-        final_node, q, k = fusion.mask, fusion.query, fusion.key
-        scale, transposed_k, scale_node = fusion.scale, fusion.transposed_key, fusion.scale_node
-        target_list = self.scope.get_list_for_node(final_node)
-        input_lists = [self._resolve_name(q.name), self._resolve_name(k.name)]
-        args = [
-            Argument(input_lists[0], _get_shape(q)),
-            Argument(input_lists[1], _get_shape(k)),
-            Argument("C_scale", torch.Size([]), value=scale),
-            Argument(
-                "C_query_offset",
-                torch.Size([]),
-                value=self.graph.qkv_offsets.get(q.name, 0),
-            ),
-            Argument(
-                "C_key_offset",
-                torch.Size([]),
-                value=self.graph.qkv_offsets.get(k.name, 0),
-            ),
-        ]
-        instruction = _kernel_instruction(CAUSAL_SCORE_KERNEL, target_list, *args)
-        self._emit(instruction, input_lists, target_list)
-
-        # Mirror the dependency releases of the materialized chain that this
-        # single instruction replaces.
-        self.scope.release_dependencies(transposed_k)
-        self.scope.release_dependencies(node)
-        if scale_node is not None:
-            self.scope.release_dependencies(scale_node)
-        self.scope.release_dependencies(final_node)
-
-    def _compile_qkv_linear(self, node):
-        projection = self.graph.qkv_linear_fusions[node.name]
-        query_heads, kv_heads = projection.query_heads, projection.kv_heads
-        target_list = self.scope.get_list_for_node(node)
-        node_args = list(node.args)
-        input_lists = self._resolve_args(node)
-        if len(node_args) == 2:
-            node_args.append(None)
-            input_lists.append("_none")
-        args = []
-        for value, name in zip(node_args, input_lists):
-            if value is None:
-                args.append(Argument(name, torch.Size([]), value=None))
-            else:
-                args.append(self._argument(name, value))
-        args.extend(
-            (
-                Argument("C_query_heads", torch.Size([]), value=query_heads),
-                Argument("C_kv_heads", torch.Size([]), value=kv_heads),
-            )
-        )
-        instruction = _kernel_instruction(QKV_LINEAR_KERNEL, target_list, *args)
-        self._emit(instruction, input_lists, target_list)
-        self.scope.release_dependencies(node)
-
-    def _compile_embedding_add(self, node):
-        first, second = self.graph.embedding_add_fusions[node.name]
-        target_list = self.scope.get_list_for_node(node)
-        tensor_nodes = (first.args[0], first.args[1], second.args[0], second.args[1])
-        input_lists = [self._resolve_name(value.name) for value in tensor_nodes]
-        args = [self._argument(name, value) for name, value in zip(input_lists, tensor_nodes)]
-        instruction = _kernel_instruction(EMBEDDING_ADD_KERNEL, target_list, *args)
-        instruction.options = {
-            "interleaved_sides": (
-                self.weights.uses_grouped_tied_weight(first),
-                self.weights.uses_grouped_tied_weight(second),
-            )
-        }
-        self._emit(instruction, input_lists, target_list)
-        self.scope.release_dependencies(first)
-        self.scope.release_dependencies(second)
-        self.scope.release_dependencies(node)
-
-    def _compile_silu_mul(self, node):
-        silu, gate, value = self.graph.silu_mul_fusions[node.name]
-        target_list = self.scope.get_list_for_node(node)
-        input_lists = [self._resolve_name(gate.name), self._resolve_name(value.name)]
-        args = [self._argument(input_lists[0], gate), self._argument(input_lists[1], value)]
-        instruction = _kernel_instruction(SWIGLU_KERNEL, target_list, *args)
-        self._emit(instruction, input_lists, target_list)
-        self.scope.release_dependencies(silu)
-        self.scope.release_dependencies(node)
-
-    def _compile_paired_swiglu(self, node):
-        silu, gate, value = self.graph.paired_swiglu_fusions[node.name]
-        target_list = self.scope.get_list_for_node(node)
-
-        source = gate.args[0]
-        gate_bias = gate.args[2] if len(gate.args) > 2 else None
-        value_bias = value.args[2] if len(value.args) > 2 else None
-        node_args = (source, gate.args[1], gate_bias, value.args[1], value_bias)
-        input_lists = [
-            self._resolve_name(argument.name) if hasattr(argument, "name") else "_none"
-            for argument in node_args
-        ]
-        args = [
-            self._argument(name, argument)
-            if hasattr(argument, "name")
-            else Argument(name, torch.Size([]), value=None)
-            for argument, name in zip(node_args, input_lists)
-        ]
-        input_lists, shard_rows = self.weights.paired_linear_weights(
-            node,
-            gate,
-            value,
-            input_lists,
-        )
-        # The kernel takes the input, each shard's gate and value weights,
-        # then both biases, in the order of ``input_lists``.
-        if len(shard_rows) > 1:
-            inner = args[1].shape[-1]
-            shapes = [torch.Size([rows, inner]) for rows in shard_rows for _ in "gv"]
-        else:
-            shapes = [args[1].shape, args[3].shape]
-        weights = [Argument(name, shape) for name, shape in zip(input_lists[1:-2], shapes)]
-        instruction = _kernel_instruction(
-            PAIRED_LINEAR_SWIGLU_KERNEL,
-            target_list,
-            args[0],
-            *weights,
-            args[2],
-            args[4],
-            options={"shard_rows": shard_rows},
-        )
-        self._emit(instruction, input_lists, target_list)
-        self.scope.release_dependencies(gate)
-        self.scope.release_dependencies(value)
-        self.scope.release_dependencies(silu)
-        self.scope.release_dependencies(node)
-
-    def _compile_fused_arithmetic(self, node):
-        chain = self.graph.elementwise_fusions[node.name]
-        target_list = self.scope.get_list_for_node(node)
-
-        external_nodes = []
-        external_slots = {}
-        steps = {}
-
-        def operand(value):
-            if not hasattr(value, "name"):
-                return ("constant", value)
-            if value.name in steps:
-                return ("step", steps[value.name])
-            if value.name not in external_slots:
-                external_slots[value.name] = len(external_nodes)
-                external_nodes.append(value)
-            return ("input", external_slots[value.name])
-
-        chain_steps = []
-        for fused_node in chain:
-            arguments = (
-                fused_node.args[:1]
-                if str(fused_node.target) == "aten.neg.default"
-                else fused_node.args[:2]
-            )
-            chain_steps.append(
-                (str(fused_node.target), tuple(operand(value) for value in arguments))
-            )
-            steps[fused_node.name] = len(chain_steps) - 1
-
-        input_lists = [self._resolve_name(value.name) for value in external_nodes]
-        args = [self._argument(name, value) for name, value in zip(input_lists, external_nodes)]
-        instruction = _kernel_instruction(
-            ARITHMETIC_EXPRESSION_KERNEL,
-            target_list,
-            *args,
-            options={"steps": tuple(chain_steps), "size": math.prod(_get_shape(node))},
-        )
-        self._emit(instruction, input_lists, target_list)
-        for fused_node in chain:
-            self.scope.release_dependencies(fused_node)
-
-    def _compile_fused_linear(self, node):
-        fusion = self.graph.linear_fusions[node.name]
-        final_node, epilogue, chain = fusion.final, fusion.epilogue, fusion.chain
-        target_list = self.scope.get_list_for_node(final_node)
-
-        input_lists = self._resolve_args(node)
-        node_args = list(node.args)
-        if len(node_args) == 2:
-            node_args.append(None)
-            input_lists.append("_none")
-
-        residual_arg = next(
-            (operand for operation, operand in epilogue if operation == "tensor_add"),
-            None,
-        )
-        if residual_arg is None:
-            node_args.append(None)
-            input_lists.append("_none")
-        else:
-            node_args.append(residual_arg)
-            input_lists.append(self._resolve_name(residual_arg.name))
-        epilogue = tuple(
-            (operation, None if operation == "tensor_add" else operand)
-            for operation, operand in epilogue
-        )
-
-        args = []
-        for node_arg, name in zip(node_args, input_lists):
-            if node_arg is None:
-                args.append(Argument(name, torch.Size([]), value=None))
-            elif hasattr(node_arg, "name"):
-                args.append(self._argument(name, node_arg))
-            else:
-                args.append(Argument(name, torch.Size([]), value=node_arg))
-
-        input_lists, weight_shard_rows, interleaved = self.weights.linear_weight(
-            node,
-            input_lists,
-        )
-        instruction = linear_instruction(
-            target_list,
-            linear_arguments(args, input_lists, weight_shard_rows),
-            interleaved=interleaved,
-            epilogue=epilogue,
-            fast=self.graph.fast and self.graph.fast_config.activations,
-        )
-        self._emit(instruction, input_lists, target_list)
-        self.scope.release_dependencies(node)
-        for fused_node in chain:
-            self.scope.release_dependencies(fused_node)
-
-    # ── standard instruction ─────────────────────────────────────────────
-
-    def _compile_instruction(self, node, target_list, aten_op):
-        rule = self.graph.registry.operation(aten_op)
-        detail = (
-            None
-            if node.name in self.graph.causal_value_matmuls
-            else self.graph.registry.validate(
-                node,
-                fast=self.graph.fast,
-                config=self.graph.fast_config,
-                dynamic_axes=self.graph.dynamic_axes,
-                resolve_weight=self.graph.resolve_weight,
-            )
-        )
-        if detail is not None:
-            raise _unsupported_operation(node, detail)
-        if aten_op in {
-            "cattorch.expert_family_moe.default",
-            "cattorch.routed_experts.default",
-        }:
-            value_nodes = list(node.args[:3])
-            bank_nodes = list(node.args[3])
-            tensor_nodes = [*value_nodes, *bank_nodes]
-            input_lists = [self._resolve_name(value.name) for value in tensor_nodes]
-            args = [self._argument(name, value) for name, value in zip(input_lists, tensor_nodes)]
-            handle = int(node.args[4])
-            options = {
-                "family": self.graph.registry.expert_family(handle),
-                "fast_activations": self.graph.fast and self.graph.fast_config.activations,
-                "fast_layer_norm": self.graph.fast and self.graph.fast_config.layer_norm,
-            }
-            if aten_op == "cattorch.routed_experts.default":
-                kernel = ROUTED_EXPERTS_KERNEL
-            else:
-                kernel = EXPERT_FAMILY_MOE_KERNEL
-                options.update(top_k=int(node.args[5]), normalize_selected=bool(node.args[6]))
-            instruction = _kernel_instruction(kernel, target_list, *args, options=options)
-            family = self.graph.registry.expert_family(handle)
-            template_state = {}
-            template_state.update(
-                dict(
-                    family.template.named_parameters(remove_duplicate=False),
-                )
-            )
-            template_state.update(
-                dict(
-                    family.template.named_buffers(remove_duplicate=False),
-                )
-            )
-            locations = tuple(dict.fromkeys(family._bank_names.values()))
-            first_names = {
-                location: next(
-                    name for name in family._state_order if family._bank_names[name] == location
-                )
-                for location in locations
-            }
-            for position, location in enumerate(locations):
-                key = input_lists[3 + position].removeprefix("W_")
-                self.statics.effective_ndims[key] = template_state[first_names[location]].ndim
-            self._emit(instruction, input_lists, target_list)
-            for approximated in instruction.context.approximated:
-                self.approximate[approximated] += 1
-            return
-        lowering_target = (
-            node.target if rule is None or rule.lowering_target is None else rule.lowering_target
-        )
-        input_lists = self._resolve_args(node)
-        # Automatic generation binds a step module's cache buffers to the
-        # persistent K/V lists and drops its position input (the kernels read
-        # `cattorch cache length`), so none of them becomes a static weight.
-        for position, bound in self._automatic_bindings(node).items():
-            input_lists[position] = bound
-        node_args = list(node.args)
-        # The library Linear kernel takes a bias and then a residual slot
-        # for a fused add, both empty here. A user's kernel gets the call as
-        # traced.
-        if aten_op == "aten.linear.default" and aten_op not in self.graph.protected:
-            if len(node_args) == 2:
-                node_args.append(None)
-                input_lists.append("_none")
-            node_args.append(None)
-            input_lists.append("_none")
-        # GELU's form is keyword-only in the captured graph.
-        if aten_op == "aten.gelu.default" and len(node_args) == 1:
-            approximate = node.kwargs.get("approximate", "none")
-            node_args.append(approximate)
-            input_lists.append(f"C_{approximate}")
-        if aten_op in {"aten.conv1d.default", "aten.conv2d.default"}:
-            dimensions = 1 if aten_op == "aten.conv1d.default" else 2
-            defaults = (None, [1] * dimensions, [0] * dimensions)
-            while len(node_args) < 5:
-                value = defaults[len(node_args) - 2]
-                node_args.append(value)
-                input_lists.append("_none" if value is None else f"C_{value}")
-        # Other keyword arguments, such as ``include_self``, take their schema
-        # positions; skipped ones before them get their defaults.
-        schema = getattr(node.target, "_schema", None)
-        if (
-            schema is not None
-            and node.kwargs
-            and not any(hasattr(value, "name") for value in node.kwargs.values())
-        ):
-            names = [argument.name for argument in schema.arguments]
-            last = max(
-                (names.index(key) for key in node.kwargs if key in names),
-                default=-1,
-            )
-            for argument in schema.arguments[len(node_args) : last + 1]:
-                value = node.kwargs.get(
-                    argument.name,
-                    argument.default_value if argument.has_default_value() else None,
-                )
-                node_args.append(value)
-                input_lists.append("_none" if value is None else f"C_{value}")
-        log.info("%s -> %s (%s) (Inputs: %s)", aten_op, target_list, node.name, input_lists)
-
-        args = []
-        for i, name in enumerate(input_lists):
-            node_arg = node_args[i]
-            if node_arg is None:
-                args.append(Argument(name, torch.Size([]), value=None))
-            elif hasattr(node_arg, "name"):
-                args.append(self._argument(name, node_arg))
-            else:
-                args.append(Argument(name, torch.Size([]), value=node_arg))
-
-        if (
-            aten_op in MATMUL_OPS
-            and aten_op not in self.graph.protected
-            and len(node.args) > 1
-            and hasattr(node.args[1], "name")
-            and not (self.graph.fast and self.graph.fast_config.layers.enabled)
-        ):
-            rhs = self.graph.resolve_weight(node.args[1].name)
-            if (
-                isinstance(rhs, torch.Tensor)
-                and rhs.ndim > 2
-                and math.prod(rhs.shape[:-2]) == 1
-                and self.weights.row_aligned
-            ):
-                # A batch of one matrix, as ``torch.einsum`` lowers a product
-                # with a weight on the right: one matrix, stored like one.
-                rhs = rhs.reshape(rhs.shape[-2:])
-            if (
-                isinstance(rhs, torch.Tensor)
-                and rhs.ndim == 2
-                and rhs.is_floating_point()
-            ):
-                large = self._large_static_matmul(node, target_list, args[0], rhs)
-                if large is not None:
-                    instruction, matrix_inputs = large
-                    self._emit(instruction, matrix_inputs, target_list)
-                    return
-            if (
-                isinstance(rhs, torch.Tensor)
-                and rhs.ndim > 2
-                and rhs.is_floating_point()
-                and self.weights.row_aligned
-                and len(args[0].shape) == rhs.ndim
-                and tuple(args[0].shape[:-2]) == tuple(rhs.shape[:-2])
-            ):
-                # A stored batch of matrices on the right, such as per-head
-                # einsum weights: keep each one transposed, output-major,
-                # so integer storage groups it over its inputs like any
-                # other quantized matrix.
-                key = f"matmul_{node.name}_weight_t"
-                weight = rhs.transpose(-1, -2).contiguous()
-                self.statics.lists[key] = weight
-                instruction = _kernel_instruction(
-                    matmul_kernel(aten_op),
-                    target_list,
-                    args[0],
-                    Argument(f"W_{key}", weight.shape, static=True),
-                    options={"transposed_right": True},
-                )
-                self._emit(instruction, [input_lists[0], f"W_{key}"], target_list)
-                return
-        kernel = self.graph.registry.kernel(
-            aten_op,
-            fast=self.graph.fast,
-            config=self.graph.fast_config,
-        )
-        library_linear = getattr(kernel, "kernel", None) is LINEAR_KERNEL
-        if library_linear:
-            input_lists, weight_shard_rows, interleaved = self.weights.linear_weight(
-                node,
-                input_lists,
-            )
-            args = linear_arguments(args, input_lists, weight_shard_rows)
-        static_rhs = None
-        if (
-            self.graph.fast
-            and aten_op in MATMUL_OPS
-            and aten_op not in self.graph.protected
-            and len(node.args) > 1
-            and hasattr(node.args[1], "name")
-            and self.graph.fast_config.layers.enabled
-        ):
-            candidate = self.graph.resolve_weight(node.args[1].name)
-            if isinstance(candidate, torch.Tensor) and candidate.ndim == 2:
-                static_rhs = candidate
-
-        if static_rhs is not None:
-            factors = prepare_fast_matmul_weights(
-                static_rhs,
-                self.graph.fast_config.layers,
-            )
-            if len(factors) == 2:
-                factor_lists = []
-                factor_args = []
-                for index, factor in enumerate(factors):
-                    key = f"fast_{node.name}_factor_{index}"
-                    self.statics.lists[key] = factor
-                    factor_lists.append(f"W_{key}")
-                    factor_args.append(Argument(f"W_{key}", factor.shape, static=True))
-                options = {}
-                if args[0].dynamic_axis is not None:
-                    left = node.args[0]
-                    options["most_rows"] = (
-                        self.graph.runtime_capacity(
-                            left.name,
-                            _get_shape(left),
-                        )
-                        // _get_shape(left)[-1]
-                    )
-                instruction = _kernel_instruction(
-                    LOW_RANK_MATMUL_KERNEL,
-                    target_list,
-                    args[0],
-                    *factor_args,
-                    options=options,
-                )
-                self._emit(
-                    instruction,
-                    [input_lists[0], *factor_lists],
-                    target_list,
-                )
-                return
-
-            # A pruned copy: other operations may read the original.
-            key = f"fast_{node.name}_pruned"
-            self.statics.lists[key] = factors[0]
-            input_lists[1] = f"W_{key}"
-            args[1] = Argument(f"W_{key}", factors[0].shape, static=True)
-            pruned = pruned_matmul_blocks(factors[0]) is not None
-            instruction = _kernel_instruction(
-                (pruned_matmul_kernel if pruned else matmul_kernel)(aten_op),
-                target_list,
-                *args,
-            )
-        elif node.name in self.graph.causal_softmaxes:
-            if self.graph.fast and self.graph.fast_config.softmax:
-                instruction = _kernel_instruction(
-                    FAST_CAUSAL_SOFTMAX_KERNEL,
-                    target_list,
-                    *args,
-                )
-                self.approximate[aten_op] += 1
-            else:
-                instruction = _kernel_instruction(CAUSAL_SOFTMAX_KERNEL, target_list, *args)
-        elif aten_op == "aten.embedding.default":
-            kernel = self.graph.registry.kernel(
-                aten_op,
-                fast=self.graph.fast,
-                config=self.graph.fast_config,
-            )
-            instruction = self._instantiate(
-                kernel,
-                lowering_target,
-                node,
-                target_list,
-                args,
-            )
-            instruction.options = {
-                **instruction.options,
-                "interleaved_weight": self.weights.uses_grouped_tied_weight(node),
-            }
-        elif node.name in self.graph.causal_value_matmuls:
-            value_offset = self.graph.qkv_offsets.get(node.args[1].name, 0)
-            instruction = _kernel_instruction(
-                CAUSAL_VALUE_MATMUL_KERNEL,
-                target_list,
-                *args,
-                Argument("C_value_offset", torch.Size([]), value=value_offset),
-            )
-        else:
-            if kernel is None:
-                raise _unsupported_operation(node)
-            if self.graph.fast and rule is not None and kernel is rule.fast_kernel:
-                self.approximate[aten_op] += 1
-            if library_linear:
-                instruction = linear_instruction(target_list, args, interleaved=interleaved)
-            else:
-                instruction = self._instantiate(
-                    kernel,
-                    lowering_target,
-                    node,
-                    target_list,
-                    args,
-                )
-        instruction.transform_weights(self.statics.lists)
-        self._emit(instruction, input_lists, target_list)
-        # Context kernels report the scratch lists they allocated, so the
-        # sharding pass can size them like any other tensor list.
-        for list_name, size in getattr(instruction, "temporary_sizes", {}).items():
-            self.logical_sizes[list_name] = max(
-                self.logical_sizes.get(list_name, 0),
-                size,
-            )
-
-    # ── cat (pairwise chaining) ──────────────────────────────────────────
-
-    def _compile_cat(self, node, target_list):
-        tensor_list = node.args[0]
-        dim = node.args[1] if len(node.args) > 1 else 0
-
-        resolved = [(self._resolve_name(t.name), _get_shape(t)) for t in tensor_list]
-        if dim < 0:
-            dim = len(resolved[0][1]) + dim
-
-        if len(resolved) == 1:
-            source_list, source_shape = resolved[0]
-            size = math.prod(source_shape)
-            args = (
-                Argument(source_list, source_shape),
-                Argument("C_chunk_size", torch.Size([]), value=size),
-                Argument("C_num_rows", torch.Size([]), value=1),
-                Argument("C_skip", torch.Size([]), value=0),
-                Argument("C_offset", torch.Size([]), value=0),
-            )
-            instruction = _kernel_instruction(GETITEM_KERNEL, target_list, *args)
-            self._emit(instruction, [source_list], target_list)
-            return
-
-        cur_list, cur_shape = resolved[0]
-        accumulator_temp_id = None
-        for pair_idx in range(1, len(resolved)):
-            next_list, next_shape = resolved[pair_idx]
-            is_last = pair_idx == len(resolved) - 1
-
-            if is_last:
-                cat_target = target_list
-            else:
-                temp_id = self.scope.acquire_list()
-                cat_target = f"T{temp_id}"
-                self.dynamic_lists.add(cat_target)
-
-            num_outer = math.prod(cur_shape[:dim]) if dim > 0 else 1
-            chunk_1 = math.prod(cur_shape[dim:])
-            chunk_2 = math.prod(next_shape[dim:])
-            output_size = math.prod(cur_shape) + math.prod(next_shape)
-            self.logical_sizes[cat_target] = max(
-                self.logical_sizes.get(cat_target, 0),
-                output_size,
-            )
-            cat_inputs = [cur_list, next_list]
-
-            log.info(
-                "cat(dim=%d) [%d/%d] -> %s (%s) (Inputs: %s)",
-                dim,
-                pair_idx,
-                len(resolved) - 1,
-                cat_target,
-                node.name,
-                cat_inputs,
-            )
-
-            # Under a row loop each pair runs once per row: a running result
-            # holds that many items per row of the variable-length axis.
-            row_axis = self.graph.dynamic_axes.get(node.name) if pair_idx > 1 else None
-            cat_args = [
-                Argument(cur_list, cur_shape, dynamic_axis=row_axis),
-                Argument(next_list, next_shape),
-                Argument("C_num_outer", torch.Size([]), value=num_outer),
-                Argument("C_chunk_1", torch.Size([]), value=chunk_1),
-                Argument("C_chunk_2", torch.Size([]), value=chunk_2),
-            ]
-            instruction = _kernel_instruction(CAT_KERNEL, cat_target, *cat_args)
-            self._emit(instruction, cat_inputs, cat_target, output_row=output_size)
-
-            out_shape = list(cur_shape)
-            out_shape[dim] = cur_shape[dim] + next_shape[dim]
-            out_shape = torch.Size(out_shape)
-
-            previous_temp_id = accumulator_temp_id
-            if not is_last:
-                accumulator_temp_id = temp_id
-            cur_list, cur_shape = cat_target, out_shape
-
-            if previous_temp_id is not None:
-                self.scope.release_list(previous_temp_id)
-
-    # ── slice ────────────────────────────────────────────────────────────
-
-    def _compile_slice(self, node, target_list):
-        source = node.args[0]
-        dim = node.args[1] if len(node.args) > 1 else 0
-        start = node.args[2] if len(node.args) > 2 else 0
-        end = node.args[3] if len(node.args) > 3 else None
-        step = node.args[4] if len(node.args) > 4 else 1
-        input_shape = _get_shape(source)
-
-        if dim < 0:
-            dim = len(input_shape) + dim
-        dim_size = input_shape[dim]
-        start, end, step = slice(start, end, step).indices(dim_size)
-        src_list = self._resolve_name(source.name)
-        trailing = math.prod(input_shape[dim + 1 :]) if dim + 1 < len(input_shape) else 1
-        if step != 1:
-            selected = len(range(start, end, step))
-            num_rows = math.prod(input_shape[:dim]) if dim > 0 else 1
-            row_stride = math.prod(input_shape[dim:])
-            input_lists = [src_list]
-            args = [
-                Argument(src_list, input_shape),
-                Argument("C_num_rows", torch.Size([]), value=num_rows),
-                Argument("C_selected", torch.Size([]), value=selected),
-                Argument("C_trailing", torch.Size([]), value=trailing),
-                Argument("C_row_stride", torch.Size([]), value=row_stride),
-                Argument("C_offset", torch.Size([]), value=start * trailing),
-                Argument("C_step_skip", torch.Size([]), value=(step - 1) * trailing),
-            ]
-            instruction = _kernel_instruction(STRIDED_SLICE_KERNEL, target_list, *args)
-            self._emit(instruction, input_lists, target_list)
-            return
-
-        chunk_size = max(0, end - start) * trailing
-        num_rows = math.prod(input_shape[:dim]) if dim > 0 else 1
-        row_stride = math.prod(input_shape[dim:])
-        skip = row_stride - chunk_size
-        offset = start * trailing
-
-        input_lists = [src_list]
-        log.info(
-            "slice(dim=%d, %d:%d) -> %s (%s) (Inputs: %s)",
-            dim,
-            start,
-            end,
-            target_list,
-            node.name,
-            input_lists,
-        )
-
-        args = [
-            Argument(src_list, input_shape),
-            Argument("C_chunk_size", torch.Size([]), value=chunk_size),
-            Argument("C_num_rows", torch.Size([]), value=num_rows),
-            Argument("C_skip", torch.Size([]), value=skip),
-            Argument("C_offset", torch.Size([]), value=offset),
-        ]
-        instruction = _kernel_instruction(GETITEM_KERNEL, target_list, *args)
-        self._emit(instruction, input_lists, target_list)
-
-    # ── getitem on split/chunk ───────────────────────────────────────────
-
-    def _compile_getitem(self, node, target_list):
-        split_node = node.args[0]
-        chunk_index = node.args[1]
-        input_shape, split_size, dim = self.graph.split_meta[split_node.name]
-
-        source_name = self.graph.aliases[split_node.name]
-        src_list = self._resolve_name(source_name)
-
-        trailing = math.prod(input_shape[dim + 1 :]) if dim + 1 < len(input_shape) else 1
-        row_stride = math.prod(input_shape[dim:])
-        if isinstance(split_size, (list, tuple)):
-            output_count = len(split_size)
-            if chunk_index < 0:
-                chunk_index += output_count
-            chunk_size = split_size[chunk_index]
-            offset = sum(split_size[:chunk_index])
-        else:
-            dimension_size = input_shape[dim]
-            output_count = math.ceil(dimension_size / split_size)
-            if chunk_index < 0:
-                chunk_index += output_count
-            chunk_size = min(
-                split_size,
-                dimension_size - chunk_index * split_size,
-            )
-            offset = chunk_index * split_size
-        num_rows = math.prod(input_shape[:dim]) if dim > 0 else 1
-        chunk_size *= trailing
-        offset *= trailing
-        skip = row_stride - chunk_size
-
-        input_lists = [src_list]
-        log.info(
-            "getitem[%d] -> %s (%s) (Inputs: %s)", chunk_index, target_list, node.name, input_lists
-        )
-
-        args = [
-            Argument(src_list, input_shape),
-            Argument("C_chunk_size", torch.Size([]), value=chunk_size),
-            Argument("C_num_rows", torch.Size([]), value=num_rows),
-            Argument("C_skip", torch.Size([]), value=skip),
-            Argument("C_offset", torch.Size([]), value=offset),
-        ]
-        instruction = _kernel_instruction(GETITEM_KERNEL, target_list, *args)
-        self._emit(instruction, input_lists, target_list)
-
-    # ── helpers ──────────────────────────────────────────────────────────
-
-    def _resolve_args(self, node) -> list[str]:
+    def resolve_args(self, node) -> list[str]:
         """Map a node's args to Scratch list names."""
         input_lists = []
         for arg in node.args:
             if arg is None:
                 input_lists.append("_none")
             elif hasattr(arg, "name"):
-                input_lists.append(self._resolve_name(arg.name))
+                input_lists.append(self.resolve_name(arg.name))
             else:
                 input_lists.append(f"C_{arg}")
         return input_lists
 
-    def _large_static_matmul(self, node, target_list, left_arg, rhs):
-        """A matmul by a static matrix through the Linear kernel's row shards."""
-        plan = self.weights.matmul_weight(node, rhs)
-        if plan is None:
-            return None
-        names, row_counts, inner, interleaved = plan
-        matrix_inputs = [left_arg.name, *names, "_none", "_none"]
-        empty = Argument("_none", torch.Size([]), value=None)
-        instruction = linear_instruction(
-            target_list,
-            (left_arg, *weight_shards(names, row_counts, inner), empty, empty),
-            interleaved=interleaved,
-        )
-        return instruction, matrix_inputs
-
-    def _resolve_name(self, arg_name: str) -> str:
+    def resolve_name(self, arg_name: str) -> str:
         """Resolve a single node name to its Scratch list name."""
         visited = set()
         while arg_name in self.graph.aliases:
@@ -1096,7 +188,18 @@ class _Compiler:
             self._static_tensor_names[identity] = name
         return name
 
-    def _emit(self, instruction, input_lists, target_list, *, output_row=None):
+    def argument(self, name: str, node) -> Argument:
+        """The kernel argument for graph value ``node`` held in list ``name``."""
+        return Argument(
+            name,
+            _get_shape(node),
+            dynamic_axis=self.graph.dynamic_axes.get(node.name),
+            dtype=_get_dtype(node),
+            # Parameters, buffers and folded constants live in W_ lists.
+            static=name.startswith("W_"),
+        )
+
+    def emit(self, instruction, input_lists, target_list, *, output_row=None) -> None:
         """Generate Scratch blocks for an instruction and merge into sprite.
 
         ``output_row`` is the items per row the instruction writes under a row
@@ -1141,7 +244,7 @@ class _Compiler:
         # fusion, whose inputs (such as the SiLU of a SiLU-times product)
         # aren't the node's own.
         dynamic = {
-            self._resolve_name(arg.name): math.prod(_get_shape(arg))
+            self.resolve_name(arg.name): math.prod(_get_shape(arg))
             for arg in node.all_input_nodes
             if arg.name in self.graph.dynamic_axes
         }
@@ -1165,17 +268,3 @@ class _Compiler:
         if output_row is None:
             output_row = math.prod(_get_shape(node))
         return row_loop(programs[0], rows, output, output_row).compile()
-
-    @staticmethod
-    def _is_full_slice(node) -> bool:
-        """True if the slice covers the full dimension (i.e. is a no-op)."""
-        dim = node.args[1] if len(node.args) > 1 else 0
-        start = node.args[2] if len(node.args) > 2 else 0
-        end = node.args[3] if len(node.args) > 3 else None
-        step = node.args[4] if len(node.args) > 4 else 1
-        input_shape = _get_shape(node.args[0])
-        if dim < 0:
-            dim = len(input_shape) + dim
-        dim_size = input_shape[dim]
-        start, end, step = slice(start, end, step).indices(dim_size)
-        return start == 0 and end == dim_size and step == 1
