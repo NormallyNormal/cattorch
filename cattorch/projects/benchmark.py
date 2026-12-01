@@ -6,7 +6,6 @@ project and reads the timing lists after the user saves the completed project.
 
 from __future__ import annotations
 
-import hashlib
 import tempfile
 from pathlib import Path
 
@@ -20,7 +19,9 @@ from cattorch.config.fast import FastConfig
 from cattorch.config.storage import StorageConfig
 from cattorch.config.quantization import QuantizationConfig
 from cattorch.programs.program import GenerationProgram, RecurrentGenerationProgram
-from cattorch.projects.templates import TEMPLATE_DIR
+from cattorch.projects.document import (
+    cat_costume, monitor, project_document, stage_target, write_project,
+)
 from cattorch.transpiler import transpile
 from cattorch.util.paths import output_file
 from cattorch.scratch.dsl import (
@@ -28,10 +29,7 @@ from cattorch.scratch.dsl import (
     reset_timer, set_var, timer, var,
 )
 from cattorch.scratch.remap import remap_ids
-from cattorch.scratch.archive import (
-    PROJECT_JSON, read_archive, write_archive,
-)
-from cattorch.scratch.finalize import online_json_size_warning
+from cattorch.scratch.archive import read_archive
 from cattorch.scratch.globals import install
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch.interface import input_name
@@ -80,7 +78,10 @@ class _Project:
     """A benchmark project's stage, sprites and assets as they are added."""
 
     def __init__(self) -> None:
-        self.stage, self.stage_md5ext, self.stage_bytes = _stage_target({}, {}, {})
+        # The stage wears the sprites' costume as its backdrop; the asset is
+        # the last one the project file holds.
+        self._backdrop_asset: dict[str, bytes] = {}
+        self.stage = stage_target(cat_costume("backdrop", self._backdrop_asset))
         self.sprites: list[dict] = []
         self.assets: dict[str, bytes] = {}
 
@@ -109,10 +110,14 @@ class _Project:
         )
 
     def write(self, output_path: Path, description: str, monitors=None) -> Path:
-        return _write_project(
-            output_path, self.stage, self.sprites, self.assets,
-            (self.stage_md5ext, self.stage_bytes), description, monitors=monitors,
+        self.assets.update(self._backdrop_asset)
+        warning = write_project(
+            output_path, project_document([self.stage, *self.sprites], monitors or []),
+            self.assets, subject=f"{description} project JSON",
         )
+        if warning is not None:
+            warn(warning)
+        return output_path
 
 
 def _stage_blocks(
@@ -211,62 +216,6 @@ def _storage_statements(cases: list[dict], repeats: int, warmups: int) -> list:
     return statements
 
 
-def _stage_target(
-    blocks: dict,
-    broadcasts: dict[str, str],
-    lists: dict[str, list],
-    variables: dict[str, list] | None = None,
-) -> tuple[dict, str, bytes]:
-    source_svg = next((TEMPLATE_DIR / "sprite").glob("*.svg"))
-    source_bytes = source_svg.read_bytes()
-    stage_asset_id = hashlib.md5(source_bytes).hexdigest()
-    stage_md5ext = f"{stage_asset_id}.svg"
-    stage = {
-        "isStage": True,
-        "name": "Stage",
-        "variables": variables or {},
-        "lists": lists,
-        "broadcasts": {identifier: name for name, identifier in broadcasts.items()},
-        "blocks": blocks,
-        "comments": {},
-        "currentCostume": 0,
-        "costumes": [{
-            "name": "backdrop", "bitmapResolution": 1, "dataFormat": "svg",
-            "assetId": stage_asset_id, "md5ext": stage_md5ext,
-            "rotationCenterX": 48, "rotationCenterY": 50,
-        }],
-        "sounds": [], "volume": 100, "layerOrder": 0,
-        "tempo": 60, "videoTransparency": 50, "videoState": "on",
-        "textToSpeechLanguage": None,
-    }
-    return stage, stage_md5ext, source_bytes
-
-
-def _write_project(
-    output_path: Path,
-    stage: dict,
-    sprites: list[dict],
-    assets: dict[str, bytes],
-    stage_asset: tuple[str, bytes],
-    description: str,
-    monitors: list[dict] | None = None,
-) -> Path:
-    project = {
-        "targets": [stage, *sprites],
-        "monitors": monitors or [], "extensions": [],
-        "meta": {"semver": "3.0.0", "vm": "0.4.0-cattorch", "agent": "cattorch"},
-    }
-    stage_md5ext, stage_bytes = stage_asset
-    assets[stage_md5ext] = stage_bytes
-    project_json = write_archive(output_path, project, assets, PROJECT_JSON)
-    size_warning = online_json_size_warning(
-        len(project_json.encode("utf-8")), f"{description} project JSON",
-    )
-    if size_warning is not None:
-        warn(size_warning)
-    return output_path
-
-
 def _normalise_inputs(
     model, example_inputs: torch.Tensor | tuple[torch.Tensor, ...], where: str = "",
 ) -> tuple[torch.Tensor, ...]:
@@ -357,11 +306,7 @@ def _stage_settings(repeats: int, warmups: int, comparison: str | None = None) -
 
 
 def _results_monitor(identifier: str, name: str, values: list, *, height=330, x=10) -> dict:
-    return {
-        "id": identifier, "mode": "list", "opcode": "data_listcontents",
-        "params": {"LIST": name}, "spriteName": None, "value": values,
-        "width": 460, "height": height, "x": x, "y": 10, "visible": True,
-    }
+    return monitor(identifier, name, values, kind="list", x=x, y=10, width=460, height=height)
 
 
 def build_benchmark_suite(

@@ -7,7 +7,6 @@ stage, and nothing of yours changed.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import uuid
 from collections.abc import Sequence
@@ -17,14 +16,11 @@ from typing import TypeAlias
 from cattorch import interface
 from cattorch.errors import collect_warnings, warn
 from cattorch.projects.stage import _claim, _install, _list_messages
-from cattorch.projects.templates import TEMPLATE_DIR
+from cattorch.projects.document import cat_costume, note_comment, write_project
 from cattorch.results import (
     GenerationResult, ProgramResult, ProjectResult, TokenizerResult, TranspileResult,
 )
-from cattorch.scratch.archive import (
-    PROJECT_JSON, SPRITE_JSON, read_archive, read_user_archive, write_archive,
-)
-from cattorch.scratch.finalize import online_json_size_warning
+from cattorch.scratch.archive import PROJECT_JSON, SPRITE_JSON, read_archive, read_user_archive
 from cattorch.scratch.globals import global_references
 from cattorch.scratch.remap import remap_ids
 from cattorch.util.paths import input_file, output_file
@@ -130,22 +126,14 @@ def _media(target: dict) -> set[str]:
 
 
 def _blank_sprite(name: str, assets: dict[str, bytes], layer: int, note: str) -> dict:
-    costume = next((TEMPLATE_DIR / "sprite").glob("*.svg"))
-    data = costume.read_bytes()
-    asset = hashlib.md5(data).hexdigest()
-    assets[f"{asset}.svg"] = data
+    costume = cat_costume("costume1", assets)
+    # Not ``sprite_target``: 1.0.0 wrote this sprite's comments after its
+    # current costume, and the project file stays byte for byte what it was.
     return {
         "isStage": False, "name": name, "variables": {}, "lists": {}, "broadcasts": {},
         "blocks": {}, "currentCostume": 0,
-        "comments": {"cattorch_project_note": {
-            "blockId": None, "x": -400, "y": -300, "width": 400, "height": 280,
-            "minimized": False, "text": note,
-        }},
-        "costumes": [{
-            "name": "costume1", "bitmapResolution": 1, "dataFormat": "svg",
-            "assetId": asset, "md5ext": f"{asset}.svg",
-            "rotationCenterX": 48, "rotationCenterY": 50,
-        }],
+        "comments": {"cattorch_project_note": note_comment(note)},
+        "costumes": [costume],
         "sounds": [], "volume": 100, "layerOrder": layer,
         "visible": True, "x": 0, "y": 0, "size": 100, "direction": 90,
         "draggable": False, "rotationStyle": "all around",
@@ -380,11 +368,10 @@ def add_to_project(
         # leaves a half-written project in place of the one read.
         partial = output.with_name(f".{output.name}.{uuid.uuid4().hex[:8]}.partial")
         try:
-            text = write_archive(partial, data, assets, PROJECT_JSON)
+            size = write_project(partial, data, assets)
             os.replace(partial, output)
         finally:
             partial.unlink(missing_ok=True)
-        size = online_json_size_warning(len(text.encode("utf-8")), "project JSON")
         if size is not None:
             warn(size)
     return ProjectResult(

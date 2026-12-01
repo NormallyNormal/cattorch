@@ -18,7 +18,6 @@ sprites into a project of your own instead.
 
 from __future__ import annotations
 
-import hashlib
 import math
 import uuid
 from collections.abc import Sequence
@@ -35,10 +34,11 @@ from cattorch.results import (
 from cattorch.sprite.procedures import (
     add_warp_procedure, detach_root, root_blocks, slot_id, suffix_ids,
 )
-from cattorch.projects.templates import TEMPLATE_DIR
-from cattorch.scratch.archive import (
-    PROJECT_JSON, read_archive, write_archive,
+from cattorch.projects.document import (
+    cat_costume, monitor, note_comment, project_document, sprite_target, stage_target,
+    svg_costume, write_project,
 )
+from cattorch.scratch.archive import read_archive
 from cattorch.util.paths import output_file
 from cattorch.scratch.dsl import (
     Program,
@@ -69,7 +69,6 @@ from cattorch.scratch.dsl import (
     sub,
     var,
 )
-from cattorch.scratch.finalize import online_json_size_warning
 from cattorch.scratch.references import BROADCASTS, iter_references
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
@@ -137,19 +136,9 @@ def _sample(logits: str, temperature: str) -> tuple:
 
 class _Builder:
     def __init__(self) -> None:
-        backdrop = hashlib.md5(_BACKDROP).hexdigest()
-        self.assets: dict[str, bytes] = {f"{backdrop}.svg": _BACKDROP}
-        self.stage: dict[str, Any] = {
-            "isStage": True, "name": "Stage", "variables": {}, "lists": {},
-            "broadcasts": {}, "blocks": {}, "comments": {}, "currentCostume": 0,
-            "costumes": [{
-                "name": "backdrop1", "bitmapResolution": 1, "dataFormat": "svg",
-                "assetId": backdrop, "md5ext": f"{backdrop}.svg",
-                "rotationCenterX": 240, "rotationCenterY": 180,
-            }],
-            "sounds": [], "volume": 100, "layerOrder": 0, "tempo": 60,
-            "videoTransparency": 50, "videoState": "on", "textToSpeechLanguage": None,
-        }
+        backdrop, md5ext = svg_costume("backdrop1", _BACKDROP, center=(240, 180))
+        self.assets: dict[str, bytes] = {md5ext: _BACKDROP}
+        self.stage: dict[str, Any] = stage_target(backdrop)
         self.sprites: list[dict] = []
         self.monitors: list[dict] = []
         # The project's public messages, in order: each sprite's, then the
@@ -199,22 +188,9 @@ class _Builder:
         name, index = _DEMO, 2
         while name in taken:
             name, index = f"{_DEMO}{index}", index + 1
-        costume = next((TEMPLATE_DIR / "sprite").glob("*.svg"))
-        data = costume.read_bytes()
-        asset = hashlib.md5(data).hexdigest()
-        self.assets[f"{asset}.svg"] = data
-        sprite = {
-            "isStage": False, "name": name, "variables": {}, "lists": {}, "broadcasts": {},
-            "blocks": {}, "comments": {}, "currentCostume": 0,
-            "costumes": [{
-                "name": "costume1", "bitmapResolution": 1, "dataFormat": "svg",
-                "assetId": asset, "md5ext": f"{asset}.svg",
-                "rotationCenterX": 48, "rotationCenterY": 50,
-            }],
-            "sounds": [], "volume": 100, "layerOrder": 1,
-            "visible": True, "x": -150, "y": -100, "size": 100, "direction": 90,
-            "draggable": False, "rotationStyle": "all around",
-        }
+        sprite = sprite_target(
+            name, cat_costume("costume1", self.assets), layer=1, x=-150, y=-100,
+        )
         self.sprites.insert(0, sprite)
         return sprite
 
@@ -331,21 +307,12 @@ class _Builder:
     def monitor(self, name: str, *, kind: str, x: int, y: int, **extra) -> None:
         section = "lists" if kind == "list" else "variables"
         identifier = slot_id(self.stage, section, name)
-        self.monitors.append({
-            "id": identifier, "mode": kind,
-            "opcode": "data_listcontents" if kind == "list" else "data_variable",
-            "params": {"LIST" if kind == "list" else "VARIABLE": name},
-            "spriteName": None,
-            "value": self.global_lists[name] if kind == "list" else self.global_variables[name],
-            "width": 0, "height": 0, "x": x, "y": y, "visible": True, **extra,
-        })
+        value = self.global_lists[name] if kind == "list" else self.global_variables[name]
+        self.monitors.append(monitor(identifier, name, value, kind=kind, x=x, y=y, **extra))
 
     def note(self, target: dict, text: str) -> None:
         """A comment on ``target``'s canvas: the Demo's is what the project opens on."""
-        target["comments"]["cattorch_project_note"] = {
-            "blockId": None, "x": -400, "y": -300, "width": 400, "height": 280,
-            "minimized": False, "text": text,
-        }
+        target["comments"]["cattorch_project_note"] = note_comment(text)
 
     def _unify_broadcasts(self) -> None:
         """Give each message one ID, declared on the stage as Scratch expects."""
@@ -380,14 +347,9 @@ class _Builder:
                 entry[1] = self.global_variables[entry[0]]
         for position, sprite in enumerate(self.sprites):
             sprite["layerOrder"] = position + 1
-        project = {
-            "targets": [self.stage, *self.sprites], "monitors": self.monitors,
-            "extensions": [],
-            "meta": {"semver": "3.0.0", "vm": "0.4.0-cattorch", "agent": "cattorch"},
-        }
+        project = project_document([self.stage, *self.sprites], self.monitors)
         path.parent.mkdir(parents=True, exist_ok=True)
-        text = write_archive(path, project, self.assets, PROJECT_JSON)
-        warning = online_json_size_warning(len(text.encode("utf-8")), "project JSON")
+        warning = write_project(path, project, self.assets)
         return [] if warning is None else [warning]
 
 

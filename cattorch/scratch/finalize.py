@@ -21,7 +21,7 @@ from cattorch import interface
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import warn
 from cattorch.storage.codecs import BASE92_ALPHABET
-from cattorch.projects.templates import TEMPLATE_DIR
+from cattorch.projects.templates import costume_file
 from cattorch.scratch.archive import write_archive
 from cattorch.scratch.dataflow import check_list_dataflow
 from cattorch.scratch.globals import globalize
@@ -34,8 +34,6 @@ log = logging.getLogger(__name__)
 
 SCRATCH_ONLINE_JSON_LIMIT = 5_000_000
 SCRATCH_ONLINE_JSON_WARN_SIZE = 4_000_000
-
-SPRITE_ASSET_DIR = TEMPLATE_DIR / "sprite"
 
 
 @dataclass(frozen=True)
@@ -245,14 +243,7 @@ def finalize_sprite(
     asset_id = _make_asset_id(sprite_name)
     md5ext = f"{asset_id}.svg"
 
-    # Find the source SVG asset.
-    source_svg_candidates = list(SPRITE_ASSET_DIR.glob("*.svg"))
-    if not source_svg_candidates:
-        raise FileNotFoundError(
-            f"no SVG costume found in {SPRITE_ASSET_DIR}; the cattorch "
-            "installation may be incomplete, so try reinstalling it"
-        )
-    source_svg = source_svg_candidates[0]
+    source_svg = costume_file()
 
     costume = {
         "bitmapResolution": 1,
