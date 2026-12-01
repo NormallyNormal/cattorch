@@ -43,8 +43,13 @@ Where things live:
 | `cattorch.sprite.procedures` | Adds DSL programs to a sprite as custom blocks, and finds and edits them. |
 | `cattorch.sprite.guards` | Keeps stopped and overlapping calls of a sprite's blocks from reporting ok wrongly; its docstring compares what each kind of export does. |
 | `cattorch.storage.static` | Chooses each static tensor's storage precision, shares identical tensors, and installs the compressed payloads and their decoder. |
+| `cattorch.storage.quantization` | Quantizes a model's weights before export (`quantize_model`): observation, the symmetric and GPTQ grids, and the regions overrides select. `computed_weights` handles weights a model computes from its parameters, and `provenance` reports what storage did with each quantized weight. |
+| `cattorch.storage.codecs` | The numpy side of storage: quantization grids, Base92 and Huffman coding. `decoders` builds the Scratch programs that decode them when a sprite initializes. |
+| `cattorch.config` | The option dataclasses (`codegen`, `fast`, `quantization`, `storage`) and their validation (`export_options`); they import no implementation. |
 | `cattorch.sprite.generation_blocks` | Adds the reset, prefill and decode blocks, top-k selection and cache bookkeeping around a generation sprite's one-token step. |
 | `cattorch.sprite.layer_sharing` | Replaces a transformer's identical repeated layers with one custom block called once per layer. |
+| `cattorch.sprite.hidden_prefill` | Skips, for a prefill token whose output is hidden, the operations only that output needs. |
+| `cattorch.tokenizer` | Tokenizer exports: `base` (the interface and base class), `added` (added-token matching), `char_bpe`, `sentencepiece_bpe`, and `transpile` (`transpile_tokenizer`). |
 | `cattorch.kernels` | The library's kernels, one module per domain: `linear`, `elementwise`, `normalization`, `tensor`, `convolution`, and `moe` (with `expert_program`, which compiles an expert template for the routed kernels). `generic` holds kernels for operations without a specialized one, and `row_loop` runs a one-row kernel once per row of a variable-length input. |
 | `cattorch.scratch` | The DSL (`dsl`), the Python emulator (`emulator`), list sharding (`sharding`), the global interface every finished sprite gets (`globals`: broadcasts that run its blocks, and global lists and variables named after the export), and writing the `.sprite3` archive (`finalize_scratch`, `archive`). |
 
