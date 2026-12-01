@@ -24,13 +24,10 @@ from cattorch import (
 from cattorch.capture.graph import _prepare_graph
 from cattorch.models.fast import prepare_fast_matmul_weights, prepare_fast_model
 from cattorch.projects.benchmark import (
-    EXACT_TIMINGS,
-    FAST_TIMINGS,
-    SUITE_RESULTS,
-    analyze_benchmark,
-    build_benchmark_suite,
-    build_generation_benchmark_suite,
-    build_paired_benchmark,
+    build_benchmark_suite, build_generation_benchmark_suite, build_paired_benchmark,
+)
+from cattorch.projects.benchmark_analysis import (
+    EXACT_TIMINGS, FAST_TIMINGS, SUITE_RESULTS, analyze_benchmark,
 )
 from cattorch.scratch.dsl import (
     Program,

@@ -503,7 +503,7 @@ def _analyze(args) -> int:
     import dataclasses
     import zipfile
 
-    from cattorch.projects.benchmark import analyze_benchmark
+    from cattorch.projects.benchmark_analysis import analyze_benchmark
 
     if not Path(args.project).is_file():
         raise CommandError(f"no such file: {args.project}")

@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from cattorch.scratch.archive import PROJECT_JSON, write_archive
-from cattorch.projects.benchmark import (
+from cattorch.projects.benchmark_analysis import (
     STORAGE_SIZES, STORAGE_VARIANTS, SUITE_RESULTS, analyze_benchmark,
 )
 

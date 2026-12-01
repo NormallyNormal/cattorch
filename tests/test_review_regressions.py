@@ -599,7 +599,8 @@ def test_shared_logical_list_helpers_clear_stale_shards_and_rename_references():
 
 
 def test_benchmark_input_values_and_output_read_are_shard_aware():
-    from cattorch.projects.benchmark import _input_values, _target_output
+    from cattorch.projects.benchmark import _input_values
+    from cattorch.projects.benchmark_analysis import _target_output
 
     x = torch.zeros(200_001)
     x[-1] = 7
