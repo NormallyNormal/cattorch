@@ -107,6 +107,10 @@ def adapt_recurrent_model(model: nn.Module) -> RecurrentAdapter | None:
     builder = {"mamba2": _Mamba2Step, "mamba": _MambaStep, "rwkv": _RwkvStep}[model_type]
     builder.check(model)
     owned = copy.deepcopy(model).float()
+    # The reference asks for a ModelOutput per call; the copy's config says so
+    # too, since a Mamba-2 head of transformers 5.27 reads its backbone's
+    # output by field whatever the call asks, and fails on a tuple.
+    owned.config.return_dict = True
     step = builder(owned)
     return RecurrentAdapter(step, step.initial_states())
 

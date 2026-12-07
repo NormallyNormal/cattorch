@@ -7,12 +7,14 @@
   block IDs followed Python's per-process string hash seed.
 - A missing sprite costume template raises `FileNotFoundError` everywhere,
   not `StopIteration` in some places.
+- A Hugging Face Mamba-2 model whose config has `return_dict=False` exports
+  with transformers 5.27, whose Mamba-2 head fails on such a config itself.
 
 ## Compatibility
 
-- Tested with transformers 5.24, which renames a model's cache output from
-  `past_key_values` to `cache`, and with PyTorch 2.15 (1,940 OpInfo cases
-  pass; none that passed on 2.14 fails).
+- Tested with transformers 5.24 to 5.27 (5.24 renames a model's cache
+  output from `past_key_values` to `cache`) and with PyTorch 2.15 (1,940
+  OpInfo cases pass; none that passed on 2.14 fails).
 
 ## Internal
 
