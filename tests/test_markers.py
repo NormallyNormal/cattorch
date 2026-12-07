@@ -278,7 +278,7 @@ def test_markers_are_inherited_and_can_be_overridden():
     class Child(Base):
         pass
 
-    from cattorch.markers import marked_example_inputs
+    from cattorch.models.markers import marked_example_inputs
 
     assert marked_example_inputs(Base())[0].shape == (1,)
     assert marked_example_inputs(Child())[0].shape == (2,)

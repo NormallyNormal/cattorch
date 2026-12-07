@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -14,6 +16,22 @@ if os.environ.get("PYTEST_XDIST_WORKER"):
     # Parallel workers already use every core; PyTorch's own threads on top
     # of them oversubscribe the machine and make the run slower.
     torch.set_num_threads(1)
+
+
+@pytest.fixture(scope="module")
+def scratch_vm():
+    """Skip the module's tests unless Node.js and scratch-vm are installed.
+
+    With ``CATTORCH_REQUIRE_VM`` set, as in CI's scratch-vm job, they fail
+    instead. A module of scratch-vm tests asks for it with
+    ``pytest.mark.usefixtures("scratch_vm")`` in its ``pytestmark``.
+    """
+    modules = Path(__file__).resolve().parent.parent / "benchmarks" / "node_modules"
+    if shutil.which("node") is None or not (modules / "@scratch" / "scratch-vm").is_dir():
+        message = "needs Node.js and `npm ci` in benchmarks/"
+        if os.environ.get("CATTORCH_REQUIRE_VM"):
+            pytest.fail(message)
+        pytest.skip(message)
 
 
 @pytest.fixture

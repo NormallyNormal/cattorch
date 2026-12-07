@@ -18,7 +18,7 @@ from cattorch import CodegenConfig, QuantizationConfig, StorageConfig, interface
 
 from overlap_harness import Script, Scripts, pause_points, record_pauses, spread
 from scratch_status import OVERTAKEN
-from cattorch.util.scratch.globals import global_references
+from cattorch.scratch.globals import global_references
 from sprite_helpers import SpriteEmulator, load_sprite
 
 TOLERANCE = 1e-5

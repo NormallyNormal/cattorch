@@ -6,7 +6,7 @@ import torch.nn.functional as F
 import pytest
 
 from cattorch import FastConfig, UnsupportedOperationError, transpile, verify
-from cattorch.graph import _prepare_graph
+from cattorch.capture.graph import _prepare_graph
 
 
 class FunctionModel(nn.Module):

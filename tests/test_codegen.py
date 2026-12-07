@@ -5,15 +5,15 @@ import pytest
 import torch
 
 from cattorch import CodegenConfig, QuantizationConfig, StorageConfig, transpile
-from cattorch.util.scratch.finalize_scratch import finalize_sprite
-from cattorch.util.scratch.ids import (
+from cattorch.scratch.finalize import finalize_sprite
+from cattorch.scratch.ids import (
     ID_ALPHABET,
     SCRATCH_TOOLBOX_IDS,
     compact_sprite_ids,
 )
-from cattorch.util.scratch.remap import remap_ids
-from cattorch.generation_blocks import _build_compact_top_k_program, _build_top_k_program
-from cattorch.util.scratch.globals import global_references
+from cattorch.scratch.remap import remap_ids
+from cattorch.sprite.generation_blocks import _build_compact_top_k_program, _build_top_k_program
+from cattorch.scratch.globals import global_references
 from sprite_helpers import SpriteEmulator, load_sprite
 
 
@@ -344,7 +344,7 @@ def test_shared_quantized_bank_can_cross_physical_list_boundary(
     tmp_path, small_list_limit, monkeypatch,
 ):
     """A layer base may land in either shard of one logical weight bank."""
-    from cattorch.util.instruction import optimized_linear
+    from cattorch.kernels import linear as optimized_linear
 
     small_list_limit(2_000)
     # Keep the grouped linear layout a full-size model would use.
@@ -503,12 +503,12 @@ def test_compact_unrolling_emits_fewer_blocks(tmp_path):
 
 
 def test_batched_renames_apply_in_order_and_walk_the_blocks_once(monkeypatch):
-    import cattorch.util.scratch.interface as interface
+    import cattorch.scratch.symbols as symbols
 
     walks = []
-    original = interface.refresh_data_display_names
+    original = symbols.refresh_data_display_names
     monkeypatch.setattr(
-        interface, "refresh_data_display_names",
+        symbols, "refresh_data_display_names",
         lambda blocks, names: (walks.append(dict(names)), original(blocks, names)),
     )
     sprite = {
@@ -520,8 +520,8 @@ def test_batched_renames_apply_in_order_and_walk_the_blocks_once(monkeypatch):
         },
     }
     # Later renames see earlier ones, as separate calls would.
-    interface.rename_lists(sprite, {"x": "y2", "y": "z", "y2": "w"})
-    interface.rename_variables(sprite, {"value": "total"})
+    symbols.rename_lists(sprite, {"x": "y2", "y": "z", "y2": "w"})
+    symbols.rename_variables(sprite, {"value": "total"})
     assert len(walks) == 2
     assert [entry[0] for entry in sprite["lists"].values()] == ["w", "w shard 2", "z"]
     assert sprite["variables"]["n"][0] == "cattorch w shard count"
@@ -530,8 +530,8 @@ def test_batched_renames_apply_in_order_and_walk_the_blocks_once(monkeypatch):
 
 
 def test_program_export_walks_the_blocks_independently_of_the_weight_count(tmp_path, monkeypatch):
-    import cattorch.program_export as program_export
-    import cattorch.util.scratch.interface as interface
+    import cattorch.programs.export as program_export
+    import cattorch.scratch.symbols as symbols
     from cattorch import EntryPoint, ExportProgram, Input, Output
 
     class Stack(torch.nn.Module):
@@ -543,8 +543,8 @@ def test_program_export_walks_the_blocks_independently_of_the_weight_count(tmp_p
             return self.layers(value)
 
     walks = []
-    original = interface.refresh_data_display_names
-    for module in (interface, program_export):
+    original = symbols.refresh_data_display_names
+    for module in (symbols, program_export):
         monkeypatch.setattr(
             module, "refresh_data_display_names",
             lambda blocks, names: (walks.append(names), original(blocks, names)),
@@ -563,7 +563,7 @@ def test_program_export_walks_the_blocks_independently_of_the_weight_count(tmp_p
 
 
 def test_tensor_adder_copies_only_the_lists():
-    from cattorch.util.scratch.tensor_adder import TensorAdder
+    from cattorch.scratch.tensor_adder import TensorAdder
 
     sprite = {"blocks": {"b": {"opcode": "x"}}, "lists": {"l": ["W_a", [1.0]]}, "variables": {}}
     result = TensorAdder().apply(sprite, ["W_a", "W_b"], weights={"W_a": torch.tensor([2.0])})
@@ -575,8 +575,8 @@ def test_tensor_adder_copies_only_the_lists():
 
 def test_static_values_stand_in_for_the_list_tolist_makes():
     import numpy as np
-    from cattorch.static_storage import _deinterleave_static_values
-    from cattorch.util.scratch.tensor_adder import StaticValues, TensorAdder
+    from cattorch.storage.static import _deinterleave_static_values
+    from cattorch.scratch.tensor_adder import StaticValues, TensorAdder
 
     tensor = torch.tensor([1.5, -0.0, float("nan"), 3.25, 1e-30, 7.0, 2.0, -4.0])
     values = TensorAdder().apply({"lists": {}}, ["W_a"], weights={"W_a": tensor})["lists"][
@@ -613,12 +613,12 @@ def test_slot_merges_leave_the_other_blocks_as_a_full_remap_would(tmp_path, monk
     # remapping every block only if the others are already what remap_ids
     # makes of them: copied (no sub-object shared between blocks) and in
     # normal form.
-    import cattorch.procedures as procedures
+    import cattorch.sprite.procedures as procedures
     from cattorch import (
         EntryPoint, ExportProgram, GenerationProgram, Input, Output, RecurrentGenerationProgram,
         State, StateInput, StateUpdate,
     )
-    from cattorch.util.scratch.remap import _remap_blocks
+    from cattorch.scratch.remap import _remap_blocks
 
     checked = 0
     original = procedures._merge_slots_by_name

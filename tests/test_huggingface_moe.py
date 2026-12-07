@@ -7,9 +7,9 @@ import torch
 import torch.nn as nn
 
 from cattorch import transpile, verify
-from cattorch.huggingface import HuggingFaceExperts
-from cattorch.experts import _expert_family_context
-from cattorch.operator_registry import default_registry
+from cattorch.models.huggingface import HuggingFaceExperts
+from cattorch.models.experts import _expert_family_context
+from cattorch.kernels.registry import default_registry
 
 transformers = pytest.importorskip("transformers")
 moe = pytest.importorskip("transformers.integrations.moe")

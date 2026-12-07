@@ -1,3 +1,42 @@
+# 1.0.1
+
+## Fixes
+
+- Exports of programs, layer-shared models and recurrent models are now
+  byte-for-byte reproducible between runs: the order of some declarations and
+  block IDs followed Python's per-process string hash seed.
+- A missing sprite costume template raises `FileNotFoundError` everywhere,
+  not `StopIteration` in some places.
+- A Hugging Face Mamba-2 model whose config has `return_dict=False` exports
+  with transformers 5.27, whose Mamba-2 head fails on such a config itself.
+
+## Compatibility
+
+- Tested with transformers 5.24 to 5.27 (5.24 renames a model's cache
+  output from `past_key_values` to `cache`) and with PyTorch 2.15 (1,940
+  OpInfo cases pass; none that passed on 2.14 fails).
+
+## Internal
+
+No change to the public API, the command line, the Scratch interface or the
+sprites cattorch writes (apart from the reproducibility fix above): a fixed
+set of 72 exports is byte-for-byte the same as before the cleanup, and
+`tests/export_hashes.py` now checks that on every run.
+
+- cattorch's modules moved into subpackages: `capture` (tracing and graph
+  analysis), `compiler`, `kernels`, `models`, `programs`, `sprite`,
+  `storage`, `scratch`, `projects`, `config` and `tokenizer`. Submodules are
+  internal ([stability](docs/stability.md)); import from `cattorch` or
+  `cattorch.experimental`. A module imported by its 1.0.0 path, such as
+  `cattorch.kernel_api` or `cattorch.util.scratch.dsl`, still imports, with
+  a `DeprecationWarning` naming its new path, until 2.0. A few unused
+  internal names were removed.
+- The largest modules were split along their seams (`transpiler.py` from
+  3,500 lines to 600, the compiler class from 1,500 to 250), duplicated
+  helpers were merged, and dead code was removed.
+- Module logger names follow the modules, for example
+  `cattorch.compiler.pipeline` where it was `cattorch.transpiler`.
+
 # 1.0.0 - 2026-11-17
 
 cattorch 1.0 freezes the public Python API, the `cattorch` command line and

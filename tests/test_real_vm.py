@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -25,8 +24,8 @@ from cattorch import (
     CharTokenizer, CodegenConfig, GenerationProgram, QuantizationConfig, StorageConfig, build_project,
     entrypoint, transpile,
 )
-from cattorch.util.scratch.archive import dumps
-from cattorch.util.scratch.emulator import ProjectEmulator
+from cattorch.scratch.archive import dumps
+from cattorch.scratch.emulator import ProjectEmulator
 from cattorch import interface
 from sprite_helpers import SpriteEmulator
 
@@ -34,16 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RUNNER = ROOT / "benchmarks" / "run_project_vm.cjs"
 MODULES = ROOT / "benchmarks" / "node_modules"
 
-pytestmark = pytest.mark.vm
-
-
-@pytest.fixture(scope="module", autouse=True)
-def scratch_vm():
-    if shutil.which("node") is None or not (MODULES / "@scratch" / "scratch-vm").is_dir():
-        message = "needs Node.js and `npm ci` in benchmarks/"
-        if os.environ.get("CATTORCH_REQUIRE_VM"):
-            pytest.fail(message)
-        pytest.skip(message)
+pytestmark = [pytest.mark.vm, pytest.mark.usefixtures("scratch_vm")]
 
 
 def run_vm(project, tmp_path, *, answers=(), lists=None, calls=(), flag=True, sprites=()) -> dict:
@@ -84,7 +74,7 @@ FLAG = {"opcode": "event_whenflagclicked", "fields": {}}
 
 def project_file(tmp_path, name="project", build=None) -> SimpleNamespace:
     """A project of the stage alone, or what ``build(builder)`` adds to it."""
-    from cattorch.project import _Builder
+    from cattorch.projects.project import _Builder
 
     builder = _Builder()
     if build is not None:
@@ -102,8 +92,8 @@ def driver(tmp_path, scripts, *, name="Driver") -> Path:
     the sprite refers to it without defining it, as an exported sprite does,
     so uploading binds it to the global of that name or creates one.
     """
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.archive import SPRITE_JSON, write_archive
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.archive import SPRITE_JSON, write_archive
 
     builder = _Builder()
     sprite = builder.add_demo_sprite()
@@ -140,13 +130,13 @@ def run_uploaded(tmp_path, sprites, project=None, **options) -> dict:
 
 
 def fill(list_name, items) -> tuple:
-    from cattorch.util.scratch.dsl import append, clear
+    from cattorch.scratch.dsl import append, clear
 
     return (clear(list_name), *(append(list_name, value) for value in items))
 
 
 def copy_into(source, target) -> tuple:
-    from cattorch.util.scratch.dsl import append, clear, for_each, item, length, var
+    from cattorch.scratch.dsl import append, clear, for_each, item, length, var
 
     return (clear(target), for_each("_index", length(source), (
         append(target, item(source, var("_index"))),
@@ -155,7 +145,7 @@ def copy_into(source, target) -> tuple:
 
 def test_an_uploaded_model_runs_from_another_sprite(tmp_path):
     """Load an empty project, upload the model, and drive it from another sprite."""
-    from cattorch.util.scratch.dsl import broadcast_and_wait
+    from cattorch.scratch.dsl import broadcast_and_wait
 
     torch.manual_seed(7)
     model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3)).eval()
@@ -181,7 +171,7 @@ def test_an_uploaded_model_runs_from_another_sprite(tmp_path):
 
 
 def test_an_uploaded_generator_and_tokenizer_run_from_another_sprite(tmp_path):
-    from cattorch.util.scratch.dsl import broadcast_and_wait
+    from cattorch.scratch.dsl import broadcast_and_wait
     from shared_models import Language, char_tokenizer
     from sprite_helpers import logits_of
 
@@ -214,13 +204,13 @@ def test_an_uploaded_generator_and_tokenizer_run_from_another_sprite(tmp_path):
 
 
 def set_text(variable, text):
-    from cattorch.util.scratch.dsl import set_var
+    from cattorch.scratch.dsl import set_var
 
     return set_var(variable, text)
 
 
 def test_an_uploaded_program_keeps_its_state_between_calls(tmp_path):
-    from cattorch.util.scratch.dsl import broadcast_and_wait
+    from cattorch.scratch.dsl import broadcast_and_wait
 
     torch.manual_seed(3)
     model = Tally().eval()
@@ -243,7 +233,7 @@ def test_an_uploaded_program_keeps_its_state_between_calls(tmp_path):
 
 
 def test_an_upload_reuses_an_existing_global_of_the_same_name(tmp_path):
-    from cattorch.util.scratch.dsl import broadcast_and_wait
+    from cattorch.scratch.dsl import broadcast_and_wait
 
     model = nn.Linear(2, 2).eval()
     value = torch.tensor([[1.0, -2.0]])
@@ -267,7 +257,7 @@ def test_an_upload_reuses_an_existing_global_of_the_same_name(tmp_path):
 
 
 def test_two_uploaded_models_keep_their_own_globals(tmp_path):
-    from cattorch.util.scratch.dsl import broadcast_and_wait
+    from cattorch.scratch.dsl import broadcast_and_wait
 
     torch.manual_seed(8)
     first, second = nn.Linear(3, 2).eval(), nn.Linear(3, 4).eval()
@@ -319,7 +309,7 @@ def users_project(tmp_path, scripts, lists=(), variables=()) -> SimpleNamespace:
 
 def test_a_model_added_to_a_project_runs_from_the_users_sprite(tmp_path):
     from cattorch import add_to_project
-    from cattorch.util.scratch.dsl import broadcast_and_wait
+    from cattorch.scratch.dsl import broadcast_and_wait
 
     torch.manual_seed(7)
     model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3)).eval()
@@ -351,7 +341,7 @@ def test_a_model_added_to_a_project_runs_from_the_users_sprite(tmp_path):
 
 def test_a_generator_and_tokenizer_added_together_run_from_the_users_sprite(tmp_path):
     from cattorch import add_to_project
-    from cattorch.util.scratch.dsl import broadcast_and_wait
+    from cattorch.scratch.dsl import broadcast_and_wait
     from shared_models import CHARACTERS, Language, char_tokenizer
     from sprite_helpers import logits_of
 
@@ -391,7 +381,7 @@ def test_a_restarted_call_never_reads_an_earlier_status(tmp_path):
     # caller's broadcast and wait returns at once, while the second call is
     # still running. The first caller must not read an earlier call's ok,
     # nor ok from the working status the blocks set while they run.
-    from cattorch.util.scratch.dsl import (
+    from cattorch.scratch.dsl import (
         append, broadcast_and_wait, change_var, div, eq, for_each, length, mod, mul,
         repeat_until, set_var, sub, var,
     )
@@ -700,8 +690,8 @@ def test_non_finite_example_values_load_and_round_trip(tmp_path):
 def test_tokenizers_tell_characters_apart_by_case(tmp_path):
     # Scratch compares text case-insensitively, so tokenizer sprites look
     # characters up by costume name, which the VM matches exactly.
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import (
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import (
         append, broadcast_and_wait, clear, for_each, item, join, length, set_var, var,
     )
     from test_tokenizer import (
@@ -763,8 +753,8 @@ def test_a_reset_while_a_prefill_is_paused_stops_the_prefill(tmp_path):
     # second script, which resets: the prefill must not then report ok, and
     # decode must fail until the next prefill. Each script calls the sprite
     # as a project does, with a broadcast and wait.
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import (
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import (
         add, append, broadcast_and_wait, change_var, clear, eq, for_each, gt, item, length,
         repeat_until, set_var, var,
     )
@@ -828,9 +818,9 @@ def test_a_reset_while_a_program_call_is_paused_stops_the_call(tmp_path):
     from cattorch import (
         EntryPoint, ExportProgram, Input, Output, ProgramCall, State, StateInput, StateUpdate,
     )
-    from cattorch.program_runtime import ProgramReplay
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import (
+    from cattorch.programs.runtime import ProgramReplay
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import (
         append, broadcast_and_wait, change_var, div, eq, for_each, item, length, mod, mul,
         repeat_until, set_var, sub, var,
     )
@@ -906,8 +896,8 @@ def test_init_while_a_decode_is_decoding_the_weights_fails_the_decode(tmp_path):
     # Scratch pauses it once it has run for 500 ms. An init run by another
     # script meanwhile shares the decoder's variables: the decode must then
     # not report ok, and the weights must be right for the next blocks.
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import (
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import (
         add, append, broadcast_and_wait, change_var, clear, eq, for_each, gt, item, length,
         repeat_until, set_var, var,
     )
@@ -967,9 +957,9 @@ def test_an_init_taken_over_while_decoding_stops_writing_the_weights(tmp_path, m
     # rather than write the weights again, where a block running meanwhile
     # could read them, and leave them for the next block to decode. The
     # guard is off by default, for its cost.
-    monkeypatch.setattr("cattorch.guards._GUARD_DECODERS", True)
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import (
+    monkeypatch.setattr("cattorch.sprite.guards._GUARD_DECODERS", True)
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import (
         append, broadcast_and_wait, change_var, clear, eq, for_each, item, length, repeat_until,
         set_var, var,
     )
@@ -1038,8 +1028,8 @@ def test_inputs_are_checked_and_every_block_ends_with_its_broadcast(tmp_path):
     # A forward given the wrong number of items, or an index outside its
     # table, reports why, writes no output, and still sends its completion
     # broadcast; so does prepare for save.
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import append, broadcast_and_wait, clear, length, var
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import append, broadcast_and_wait, clear, length, var
 
     class Lookup(nn.Module):
         def __init__(self):
@@ -1101,7 +1091,7 @@ def test_inputs_are_checked_and_every_block_ends_with_its_broadcast(tmp_path):
 
 
 def test_a_project_holds_every_shard_of_a_long_input_and_output(tmp_path):
-    from cattorch.util.scratch.sharding import SCRATCH_LIST_LIMIT
+    from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 
     torch.manual_seed(0)
     size = SCRATCH_LIST_LIMIT + 5
@@ -1219,8 +1209,8 @@ def _same_value(vm_value, emulated) -> bool:
 def test_the_emulator_casts_compares_and_formats_values_as_scratch_vm_does(tmp_path):
     import copy
 
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import (
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import (
         add, append, change_var, clear, costume_number, delete, eq, for_each, gt, if_else,
         index_of, item, join, length, letter, lt, mod, not_, round_, set_var, string_length,
         switch_costume, var,
@@ -1318,8 +1308,8 @@ def test_the_emulator_casts_compares_and_formats_values_as_scratch_vm_does(tmp_p
 
 
 def test_tokenizers_match_added_tokens_as_hugging_face_does(tmp_path):
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import (
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import (
         append, broadcast_and_wait, clear, for_each, item, join, length, set_var, var,
     )
     from test_tokenizer import (
@@ -1407,8 +1397,8 @@ class BoolReader(nn.Module):
 
 
 def test_bool_items_mean_the_same_to_every_operation(tmp_path):
-    from cattorch.project import _Builder
-    from cattorch.util.scratch.dsl import append, broadcast_and_wait, clear, eq, item, var
+    from cattorch.projects.project import _Builder
+    from cattorch.scratch.dsl import append, broadcast_and_wait, clear, eq, item, var
 
     model = BoolReader().eval()
     example = (torch.tensor([True, False]), torch.tensor([2.0, 3.0]))
