@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import zipfile
 
 import pytest
 
-from cattorch.benchmark import (
+from cattorch.scratch.archive import PROJECT_JSON, write_archive
+from cattorch.projects.benchmark_analysis import (
     STORAGE_SIZES, STORAGE_VARIANTS, SUITE_RESULTS, analyze_benchmark,
 )
 
@@ -23,8 +22,7 @@ def _project(path, stage_lists, targets):
         },
         *targets,
     ]}
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("project.json", json.dumps(project))
+    write_archive(path, project, {}, PROJECT_JSON)
     return path
 
 

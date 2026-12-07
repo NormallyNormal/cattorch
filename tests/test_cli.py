@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from cattorch.cli import main
-from sprite_helpers import load_sprite
+from sprite_helpers import load_project, load_sprite
 
 MODELS = '''
 import torch
@@ -327,7 +327,7 @@ def max_context(sprite_path):
 
 def test_generate_detects_a_recurrent_hugging_face_model(models, capsys):
     transformers = pytest.importorskip("transformers")
-    from cattorch.util.scratch.emulator import ProjectEmulator
+    from cattorch.scratch.emulator import ProjectEmulator
 
     save_characters(models / "chars")
     torch.manual_seed(0)
@@ -475,7 +475,7 @@ def test_an_entry_point_failing_on_its_example_exits_without_a_traceback(models,
 
 
 def test_add_puts_sprites_after_the_projects_own(models, capsys):
-    from cattorch.project import _Builder
+    from cattorch.projects.project import _Builder
 
     mine = _Builder()
     game = mine.add_demo_sprite()
@@ -493,8 +493,7 @@ def test_add_puts_sprites_after_the_projects_own(models, capsys):
     assert report["lists"] == ["net input", "net output", "other input", "other output"]
     assert report["variables"] == ["net status", "other status"]
     assert "net forward" in report["broadcasts"] and report["warnings"] == []
-    with zipfile.ZipFile(models / "out.sb3") as archive:
-        targets = json.loads(archive.read("project.json"))["targets"]
+    targets = load_project(models / "out.sb3")["targets"]
     assert [target["name"] for target in targets] == ["Stage", "Game", "net", "other"]
 
     # A sprite the project has is refused, unless replaced; the output may

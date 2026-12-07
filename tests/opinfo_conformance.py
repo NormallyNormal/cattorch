@@ -435,6 +435,9 @@ def _short_reason(detail: str) -> str:
     elif "get value out of a tracing tensor with" in text:
         operation = re.search(r"tracing tensor with ([\w.]+)", text).group(1)
         text = f"needs an input's value at export (`{operation}`)"
+    elif "it converts a tensor to a Python number" in text:
+        # The same cause, when it is a conversion (`aten.item`).
+        text = "needs an input's value at export (`aten.item.default`)"
     else:
         text = re.sub(r"^\w+Error: ", "", text)
         text = text.replace("PyTorch couldn't trace this model ", "tracing failed ")

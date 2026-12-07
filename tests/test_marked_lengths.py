@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 
 from cattorch import UnsupportedModelError, entrypoint, marked_program, transpile
-from cattorch.program import StateInput
+from cattorch.programs.program import StateInput
 
 from sprite_helpers import load_emulator
 

@@ -15,7 +15,7 @@ from cattorch import (
     EntryPoint, ExportProgram, GenerationProgram, Input, Output, QuantizationConfig,
     RecurrentGenerationProgram, StorageConfig, transpile, verify,
 )
-from cattorch.quantization import _symmetric_matrix
+from cattorch.storage.quantization import _symmetric_matrix
 from cattorch.interface import TOKEN_IDS
 from sprite_helpers import SpriteEmulator, load_sprite
 

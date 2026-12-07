@@ -6,30 +6,31 @@ try:
 except _metadata.PackageNotFoundError:  # A source tree that isn't installed.
     __version__ = "0+unknown"
 
-from cattorch.transpiler import transpile
+from cattorch import _compat
+
+_compat.install()
+
+from cattorch.transpiler import transpile  # noqa: E402
 from cattorch.tokenizer import (
     BPETokenizer,
     CharTokenizer,
     SentencePieceBPETokenizer,
     transpile_tokenizer,
 )
-from cattorch.fast import FastConfig, FastLayerConfig
-from cattorch.storage import StorageConfig
-from cattorch.quantization import (
-    QuantizationConfig,
-    QuantizationOverride,
-    QuantizationReport,
-    TensorQuantizationReport,
+from cattorch.config.fast import FastConfig, FastLayerConfig
+from cattorch.config.storage import StorageConfig
+from cattorch.config.quantization import (
+    QuantizationConfig, QuantizationOverride, QuantizationReport, TensorQuantizationReport,
 )
-from cattorch.codegen import CodegenConfig
-from cattorch.ops import rotary_embedding
-from cattorch.adapters import AdapterContext, ModuleAdapter
-from cattorch.moe_detection import CustomMoEWarning
-from cattorch.markers import (
+from cattorch.config.codegen import CodegenConfig
+from cattorch.kernels.ops import rotary_embedding
+from cattorch.models.adapters import AdapterContext, ModuleAdapter
+from cattorch.models.moe_detection import CustomMoEWarning
+from cattorch.models.markers import (
     MarkedProgram, adapter, entrypoint, example_inputs, export_forward, generate, marked_program,
     moe,
 )
-from cattorch.program import (
+from cattorch.programs.program import (
     EntryPoint, ExportProgram, GenerationProgram, Input, Output, ProgramCall,
     RecurrentGenerationProgram, State, StateInput, StateUpdate,
 )
@@ -43,21 +44,26 @@ from cattorch.results import (
     TensorSpec, TokenizerResult, TranspileResult, VerifyResult, MultiOutputVerifyResult,
 )
 from cattorch.verify import verify
-from cattorch.project import add_to_project, build_project
+from cattorch.projects.add_to_project import add_to_project
+from cattorch.projects.project import build_project
 
 
+# Loaded when first used: the benchmark builders, and the analysis of a benchmark that ran.
 _BENCHMARK_EXPORTS = {
-    "analyze_benchmark", "build_benchmark_suite", "build_generation_benchmark_suite",
-    "build_paired_benchmark", "build_storage_benchmark_suite", "BenchmarkAnalysis",
-    "BenchmarkCase", "StorageBenchmarkCase", "StorageBenchmarkVariant",
+    "build_benchmark_suite": "benchmark", "build_generation_benchmark_suite": "benchmark",
+    "build_paired_benchmark": "benchmark", "build_storage_benchmark_suite": "benchmark",
+    "analyze_benchmark": "benchmark_analysis", "BenchmarkAnalysis": "benchmark_analysis",
+    "BenchmarkCase": "benchmark_analysis", "StorageBenchmarkCase": "benchmark_analysis",
+    "StorageBenchmarkVariant": "benchmark_analysis",
 }
 
 
 def __getattr__(name):
     if name in _BENCHMARK_EXPORTS:
-        from cattorch import benchmark
+        import importlib
 
-        value = getattr(benchmark, name)
+        module = importlib.import_module(f"cattorch.projects.{_BENCHMARK_EXPORTS[name]}")
+        value = getattr(module, name)
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

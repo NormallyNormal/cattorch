@@ -370,10 +370,10 @@ def test_token_ids_outside_the_vocabulary_are_rejected(tmp_path):
 
 
 def test_rotate_half_rope_uses_the_rotary_kernel(tmp_path, monkeypatch):
-    import cattorch.graph
+    import cattorch.capture.normalize
 
     fused = []
-    original = cattorch.graph._fuse_rotate_half
+    original = cattorch.capture.normalize._fuse_rotate_half
 
     def counting(graph):
         original(graph)
@@ -381,7 +381,7 @@ def test_rotate_half_rope_uses_the_rotary_kernel(tmp_path, monkeypatch):
             node for node in graph.nodes if str(node.target) == "cattorch.rotary_half.default"
         )
 
-    monkeypatch.setattr(cattorch.graph, "_fuse_rotate_half", counting)
+    monkeypatch.setattr(cattorch.capture.normalize, "_fuse_rotate_half", counting)
     torch.manual_seed(6)
     model = RopeLM(layers=1).eval()
     emulator, _ = emulator_for(model, tmp_path, max_context=8)
@@ -485,8 +485,8 @@ def test_int8_storage_and_quantization_cover_buffer_weights(tmp_path):
 
 
 def test_module_paths_survive_into_the_traced_step():
-    from cattorch.autoregressive import GenerationStepModule, build_generation_step
-    from cattorch.frontend import capture_model
+    from cattorch.capture.autoregressive import GenerationStepModule, build_generation_step
+    from cattorch.capture.frontend import capture_model
     import copy
     model = nano()
     step = GenerationStepModule(build_generation_step(model, 8))
