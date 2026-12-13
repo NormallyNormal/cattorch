@@ -6,9 +6,9 @@ import pytest
 
 from cattorch import interface
 from cattorch.interface import STATUS_VARIABLE
-from cattorch.generation_blocks import _add_generation_blocks
-from cattorch.sprite import _wrap_optimized_lifecycle
-from cattorch.util.scratch.dsl import (
+from cattorch.sprite.generation_blocks import _add_generation_blocks
+from cattorch.sprite.assemble import _wrap_optimized_lifecycle
+from cattorch.scratch.dsl import (
     Program, add, append, clear, eq, if_, item, length, replace, set_var, sub,
 )
 from sprite_helpers import SpriteEmulator
@@ -60,7 +60,7 @@ def test_top_k_matches_torch_with_infinite_nan_and_tied_logits(compact):
 
     import torch
 
-    from cattorch.generation_blocks import _build_compact_top_k_program, _build_top_k_program
+    from cattorch.sprite.generation_blocks import _build_compact_top_k_program, _build_top_k_program
 
     build = _build_compact_top_k_program if compact else _build_top_k_program
     emulator = SpriteEmulator(build(5, logits="output").compile())

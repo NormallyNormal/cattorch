@@ -10,12 +10,12 @@ import pytest
 import torch
 import torch.nn as nn
 
-import cattorch.frontend as frontend_module
+import cattorch.capture.frontend as frontend_module
 from cattorch import UnsupportedModelError, UnsupportedOperationError, transpile, verify
-from cattorch.frontend import capture_model
-from cattorch.operator_registry import OperationRule, default_registry
+from cattorch.capture.frontend import capture_model
+from cattorch.kernels.registry import OperationRule, default_registry
 from cattorch.transpiler import _transpile
-from cattorch.util.instruction.optimized_elementwise import elementwise_kernel
+from cattorch.kernels.elementwise import elementwise_kernel
 from sprite_helpers import SpriteEmulator
 
 
@@ -657,7 +657,7 @@ def _default_mismatches(operator, handler) -> list[str]:
 def test_decompositions_accept_every_schema_default_omitted():
     # The tracer leaves out arguments at their schema default (torch.cdist's
     # p=2), so a decomposition must not require one.
-    from cattorch.frontend import _primitive_decompositions, own_decompositions
+    from cattorch.capture.frontend import _primitive_decompositions, own_decompositions
 
     table = dict(own_decompositions())
     for name, decomposition in _primitive_decompositions().items():

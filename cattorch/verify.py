@@ -10,55 +10,47 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Sequence, cast
+from typing import Any, Callable, Sequence, cast
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from cattorch.errors import UnsupportedModelError
-from cattorch.adapters import ModuleAdapter
-from cattorch.export_options import validate_export_options, validate_model_and_inputs
-from cattorch.frontend import flat_example_inputs, model_failure, tensor_output_leaves
-from cattorch.huggingface import prepare_huggingface_models
-from cattorch.operator_registry import default_registry, eval_mode_copy_warning
-from cattorch.quantization import (
-    QuantizationConfig, expert_bank_effective_ndims, quantize_model,
+from cattorch.models.adapters import ModuleAdapter
+from cattorch.config.export_options import (
+    check_head_bits, validate_export_options, validate_model_and_inputs,
 )
-from cattorch.storage import StorageConfig, quantized_storage
-from cattorch.program import (
-    ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram, State,
+from cattorch.capture.frontend import flat_example_inputs, model_failure, tensor_output_leaves
+from cattorch.models.huggingface import prepare_huggingface_models
+from cattorch.models.markers import interface_from_markers, resolved_generation_method
+from cattorch.kernels.registry import default_registry, eval_mode_copy_warning
+from cattorch.storage.quantization import (
+    _canonical_spec, expert_bank_effective_ndims, quantize_model,
 )
-from cattorch.program_runtime import program_replay
-from cattorch.graph_transforms import fold_eval_batch_norms
+from cattorch.config.quantization import QuantizationConfig
+from cattorch.config.storage import StorageConfig, quantized_storage
+from cattorch.programs.program import (
+    ExportProgram, GenerationProgram, Input, Output, ProgramCall, RecurrentGenerationProgram,
+)
+from cattorch.programs.runtime import default_program_calls, program_replay
+from cattorch.models.model_transforms import fold_eval_batch_norms
 from cattorch.results import (
     GenerationResult, ProgramCallVerifyResult, ProgramResult, ProgramVerifyResult,
     TranspileResult, VerifyResult, MultiOutputVerifyResult,
 )
-from cattorch.util.paths import output_file
-from cattorch.util.scratch.archive import SPRITE_JSON, read_json, read_user_archive
-from cattorch.util.scratch.emulator import ScratchEmulator
-from cattorch.util.scratch.interface import read_logical_list, write_logical_list
-from cattorch.interface import FORWARD, OK, STATUS_VARIABLE, input_name, output_name
+from cattorch.util.paths import input_file
+from cattorch.util.validation import require_method
+from cattorch.scratch.archive import SPRITE_JSON, read_json, read_user_archive
+from cattorch.scratch.emulator import ScratchEmulator
+from cattorch import interface
+from cattorch.interface import FORWARD, OK, input_name, output_name
+from cattorch.storage.computed_weights import _ComputedWeightHooks, _storage_numel
+from cattorch.capture.generation_vocabulary import method_leaves, probe_vocabulary
+from cattorch.storage.codecs import rounded_values
 
 
 def _normalise_inputs(example_inputs):
     return (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
-
-
-def _set_logical_list(emulator: ScratchEmulator, name: str, values: list) -> None:
-    """Fill an exported sprite's public list ``name`` (as built), shard by shard."""
-    write_logical_list(emulator.lists, emulator.public(name), values)
-
-
-def _get_logical_list(emulator: ScratchEmulator, name: str) -> list:
-    return read_logical_list(emulator.lists, emulator.public(name))
-
-
-def _status(emulator: ScratchEmulator) -> str:
-    """How the exported sprite's last call ended: its ``NAME status``."""
-    return str(emulator.variables.get(
-        emulator.public(STATUS_VARIABLE, is_list=False), "missing runtime status",
-    ))
 
 
 def _compare_values(
@@ -198,9 +190,7 @@ def round_as_stored(
 
 def _stored_values(layout: torch.Tensor, precision: str, storage, sig_figs) -> list:
     """The values storage holds of ``layout`` at ``precision``."""
-    from cattorch.static_storage import _static_storage_group_size
-    from cattorch.storage import rounded_values
-
+    from cattorch.storage.static import _static_storage_group_size
     flat = layout.detach().flatten().tolist()
     if sig_figs is not None:
         flat = [float(f"%.{sig_figs}g" % item) for item in flat]
@@ -217,7 +207,6 @@ def _stored_tensors(model: torch.nn.Module) -> dict[tuple, torch.Tensor]:
     """The tensors a sprite stores matrices of, by a name that survives a
     copy of the model: its parameters, and the weights it computes from
     them as quantization stored them (see ``quantization._ComputedWeightHooks``)."""
-    from cattorch.quantization import _ComputedWeightHooks
 
     found: dict[tuple, torch.Tensor] = {
         ("parameter", name): parameter for name, parameter in model.named_parameters()
@@ -262,8 +251,7 @@ class _StoredUses:
         that hold exactly ``layout``'s values. ``min_quantized_values``
         applies to ``tensor`` as a whole, as it does in export.
         """
-        from cattorch.quantization import _storage_numel
-        from cattorch.static_storage import _static_storage_cost, _static_storage_precision
+        from cattorch.storage.static import _static_storage_cost, _static_storage_precision
 
         storage, source = self.storage, _storage_numel(tensor)
         candidates = [layout]
@@ -302,8 +290,6 @@ class _StoredUseMode(TorchDispatchMode):
         self.substitutes: dict[tuple, torch.Tensor | None] = {}
 
     def _substitute(self, weight: torch.Tensor, orientation: str) -> torch.Tensor | None:
-        from cattorch.quantization import _canonical_spec, _storage_numel
-
         pointer = weight.untyped_storage().data_ptr()
         found = self.by_storage.get(pointer)
         if found is None:
@@ -397,6 +383,37 @@ def _lossy(quantization, storage, sig_figs) -> bool:
     )
 
 
+def _stored_reference(
+    prepared: torch.nn.Module,
+    *,
+    quantization: QuantizationConfig | None,
+    storage: StorageConfig | None,
+    sig_figs: int | None,
+    quantize: Callable[[torch.nn.Module, QuantizationConfig], Any],
+    fold_methods: tuple[str, ...] = ("forward",),
+) -> torch.nn.Module:
+    """``prepared``, an adapted copy of a model, made to hold what a sprite stores.
+
+    Every reference a sprite is compared with comes through here, so they
+    all follow an export's own preparation: nothing when no export option
+    loses precision; otherwise batch norms folded (in ``fold_methods``, a
+    program's entry points), weights quantized, then every value rounded as
+    storage and ``sig_figs`` round it. ``quantize(model, quantization)`` is
+    the kind of export's ``quantize_model`` call on the folded model,
+    returning its report; it runs only with ``quantization``.
+    """
+    if not _lossy(quantization, storage, sig_figs):
+        return prepared
+    # Stored values are those of the folded model.
+    prepared = fold_eval_batch_norms(prepared, methods=fold_methods)
+    report = quantize(prepared, quantization) if quantization is not None else None
+    round_as_stored(
+        prepared, storage or StorageConfig(), quantization=quantization, sig_figs=sig_figs,
+        report=report,
+    )
+    return prepared
+
+
 def _program_reference(
     model: torch.nn.Module,
     program: ExportProgram,
@@ -417,35 +434,26 @@ def _program_reference(
     owned = registry.adapt_model(
         model, state_names=frozenset(state.name for state in program.states),
     )
-    if not _lossy(quantization, storage, sig_figs):
-        return owned
-    # Stored values are those of the folded model.
-    owned = fold_eval_batch_norms(
-        owned, methods=tuple(entry.method for entry in program.entrypoints),
-    )
-    if quantization is not None:
-        from cattorch.program_export import _ProgramCalibrationModule, _program_output
-        from cattorch.program_runtime import default_program_calls
 
+    def quantize(folded, quantization):
+        from cattorch.programs.export import _ProgramCalibrationModule, _program_output
         observed_calls = default_program_calls(program)
-        report = quantize_model(
-            _ProgramCalibrationModule(owned, program, observed_calls),
+        return quantize_model(
+            _ProgramCalibrationModule(folded, program, observed_calls),
             quantization,
             None,
             orientation_inputs=[torch.zeros(1) for _ in observed_calls],
             _registry=registry,
-            _names_from=owned,
+            _names_from=folded,
             _logits_of=(
                 None if logits is None else _program_output(program, observed_calls, logits)
             ),
         )
-    else:
-        report = None
-    round_as_stored(
-        owned, storage or StorageConfig(), quantization=quantization, sig_figs=sig_figs,
-        report=report,
+
+    return _stored_reference(
+        owned, quantization=quantization, storage=storage, sig_figs=sig_figs,
+        quantize=quantize, fold_methods=tuple(entry.method for entry in program.entrypoints),
     )
-    return owned
 
 
 def _verify_program(
@@ -469,7 +477,6 @@ def _verify_program(
     if calls is not None:
         passes = [(owned, calls)]
     else:
-        from cattorch.program_runtime import default_program_calls
         calls = default_program_calls(program)
         passes = [(owned, calls)]
         if len(calls) > 1:
@@ -499,7 +506,7 @@ def _program_calls(
     ``tentative`` calls, which the user didn't ask for, stop where the model
     itself can't take the next one, as a read of a state still empty can't.
     """
-    from cattorch.experts import _expert_family_context
+    from cattorch.models.experts import _expert_family_context
 
     # For a marked model, the user's own methods on live buffers.
     replay = program_replay(owned, program)
@@ -526,12 +533,12 @@ def _program_calls(
             (binding for binding in entry.arguments if isinstance(binding, Input)),
             invocation.inputs,
         ):
-            _set_logical_list(
-                emulator, f"cattorch {entry.name} {binding.name}",
+            emulator.write_public_list(
+                interface.entry_list(entry.name, binding.name),
                 value.detach().cpu().flatten().tolist(),
             )
-        emulator.call(f"cattorch {entry.name}")
-        status = _status(emulator)
+        emulator.call(interface.entry_procedure(entry.name))
+        status = emulator.status()
         output_results = []
         if status == OK:
             leaves = ran if ran is not None else run(invocation)
@@ -539,13 +546,13 @@ def _program_calls(
                 if isinstance(binding, Output):
                     output_results.append(_compare_values(
                         expected,
-                        _get_logical_list(emulator, f"cattorch {entry.name} {binding.name}"),
+                        emulator.read_public_list(interface.entry_list(entry.name, binding.name)),
                         atol=atol, rtol=rtol,
                     ))
         state_results = {
             state.name: _compare_values(
                 replay.states[state.name],
-                _get_logical_list(emulator, f"cattorch state {state.name}"),
+                emulator.read_public_list(interface.state_list(state.name)),
                 atol=atol, rtol=rtol,
             )
             for state in program.states
@@ -576,64 +583,42 @@ class _GenerationReference:
     """
 
     def __init__(self, model, program, registry, *, quantization, storage, sig_figs):
-        lossy = _lossy(quantization, storage, sig_figs)
         self.whole: str | None = None
         if isinstance(program, GenerationProgram):
-            from cattorch.autoregressive import MethodLeaves
-            from cattorch.markers import generation_method
-
-            method = program.method or generation_method(model) or "forward"
-            if not callable(getattr(model, method, None)):
-                raise ValueError(
-                    f"model has no callable method {method!r}, which "
-                    "GenerationProgram(method=...) names"
-                )
-            owned = copy.deepcopy(model).float()
-            module = owned if method == "forward" else MethodLeaves(owned, method)
-            prepared = registry.adapt_model(module, _copy=False)
-            if lossy:
-                prepared = fold_eval_batch_norms(prepared)
-                report = None
-                if quantization is not None:
-                    report = quantize_model(
-                        prepared, quantization, None,
-                        orientation_inputs=[
-                            (torch.zeros(1, program.max_context, dtype=torch.long),),
-                        ],
-                        _registry=registry,
-                        # The logits are the output's first tensor, as in the export.
-                        _logits_of=lambda output: tensor_output_leaves(output, warn=False)[0],
-                    )
-                round_as_stored(
-                    prepared, storage or StorageConfig(), quantization=quantization,
-                    sig_figs=sig_figs, report=report,
-                )
-            self.model = prepared
+            method = resolved_generation_method(model, program)
+            require_method(model, method, ", which GenerationProgram(method=...) names")
+            module = method_leaves(copy.deepcopy(model).float(), method)
+            self.model = _stored_reference(
+                registry.adapt_model(module, _copy=False),
+                quantization=quantization, storage=storage, sig_figs=sig_figs,
+                quantize=lambda folded, quantization: quantize_model(
+                    folded, quantization, None,
+                    orientation_inputs=[
+                        (torch.zeros(1, program.max_context, dtype=torch.long),),
+                    ],
+                    _registry=registry,
+                    # The logits are the output's first tensor, as in the export.
+                    _logits_of=lambda output: tensor_output_leaves(output, warn=False)[0],
+                ),
+            )
             self.max_context: int | None = program.max_context
             self.states = None
             return
-        from cattorch.huggingface_recurrent import adapt_recurrent_model
-        from cattorch.recurrent_generation import step_program
+        from cattorch.programs.recurrent_generation import (
+            adapted_recurrent_model, float32_states, step_program,
+        )
 
         states, step = program.states, program.step
         owned = model
         # A Hugging Face model's step is cattorch's own code, so its logits
         # come from the model's forward over every token read instead.
         if states is None:
-            adapted = adapt_recurrent_model(model)
-            if adapted is None:
-                raise UnsupportedModelError(
-                    "RecurrentGenerationProgram needs states=... unless the model is a "
-                    "supported Hugging Face recurrent model (Mamba, Mamba-2, RWKV)"
-                )
+            adapted = adapted_recurrent_model(model)
             owned, states, step = adapted.module, adapted.states, adapted.step
             self.whole = adapted.reference
         else:
             owned = copy.deepcopy(model).float()
-        states = tuple(
-            State(state.name, state.initial.float()) if state.initial.is_floating_point()
-            else state for state in states
-        )
+        states = float32_states(states)
         export = step_program(states, step)
         self.model = _program_reference(
             owned, export, registry, quantization=quantization, storage=storage,
@@ -695,8 +680,6 @@ def _verify_generation(
     rtol: float,
 ) -> ProgramVerifyResult:
     """Run generation block calls in the emulator and compare each with PyTorch."""
-    from cattorch import interface
-
     project = _sprite_json(sprite, GenerationResult, "a generation")
     path = getattr(sprite, "path", sprite)
     emulator = ScratchEmulator(project)
@@ -709,19 +692,14 @@ def _verify_generation(
         model, program, registry, quantization=quantization, storage=storage, sig_figs=sig_figs,
     )
     # The token IDs the sprite accepts.
-    from cattorch.autoregressive import EmbeddingLookup, lookup_vocabulary
 
     vocabulary = sprite.vocabulary_size if isinstance(sprite, GenerationResult) else None
     if vocabulary is None:
-        token = torch.zeros(1, 1, dtype=torch.long)
-        lookup = EmbeddingLookup(token)
         run = (
             reference.model if reference.states is None
             else lambda value: getattr(reference.model, reference.step)(value, *reference.initial)
         )
-        with torch.no_grad(), lookup:
-            run(token)
-        vocabulary = lookup_vocabulary(run, lookup) or int(reference.logits([0]).numel())
+        vocabulary = probe_vocabulary(run) or int(reference.logits([0]).numel())
     if calls is None:
         calls = _generation_calls(vocabulary, reference.max_context)
     tokens: list[int] = []
@@ -742,9 +720,9 @@ def _verify_generation(
             if len(invocation.inputs) != 1:
                 raise ValueError(f"ProgramCall({block!r}, ...) takes one tensor of token IDs")
             values = invocation.inputs[0].detach().cpu().flatten().tolist()
-            _set_logical_list(emulator, interface.TOKEN_IDS, values)
+            emulator.write_public_list(interface.TOKEN_IDS, values)
         emulator.call(f"cattorch {block}")
-        status = _status(emulator)
+        status = emulator.status()
         expected_status = _expected_generation_status(
             emulator.public(interface.TOKEN_IDS), block, values, len(tokens), vocabulary, reference.max_context,
         )
@@ -758,11 +736,11 @@ def _verify_generation(
         if block != "reset" and status == OK == expected_status:
             expected = reference.logits(tokens)
             outputs.append(_compare_values(
-                expected, _get_logical_list(emulator, interface.LOGITS), atol=atol, rtol=rtol,
+                expected, emulator.read_public_list(interface.LOGITS), atol=atol, rtol=rtol,
             ))
             if top_k:
-                values_found = _get_logical_list(emulator, interface.TOP_K_VALUES)
-                ids_found = _get_logical_list(emulator, interface.TOP_K_IDS)
+                values_found = emulator.read_public_list(interface.TOP_K_VALUES)
+                ids_found = emulator.read_public_list(interface.TOP_K_IDS)
                 largest = torch.topk(expected, len(values_found)).values
                 outputs.append(_compare_values(largest, values_found, atol=atol, rtol=rtol))
                 # Ties may list either ID, so the IDs are checked by the
@@ -792,8 +770,6 @@ def _check_generation_program(project: dict, sprite, program, top_k: bool) -> No
     compared lists its ``top_k``, so another program would report false
     failures or skip checks.
     """
-    from cattorch import interface
-
     stored = next(
         (entry[1] for entry in project.get("variables", {}).values()
          if entry[0] == interface.MAX_CONTEXT),
@@ -823,8 +799,6 @@ def _expected_generation_status(
     tokens: str, block: str, values: list, cached: int, vocabulary: int, max_context: int | None,
 ) -> str:
     """The status a generation block should end with; ``tokens`` is its token IDs' global."""
-    from cattorch import interface
-
     if block == "reset":
         return OK
     if block == "decode" and len(values) != 1:
@@ -862,21 +836,14 @@ def _tensor_reference(
     """
     if adapters or _lossy(quantization, storage, sig_figs):
         registry = default_registry().for_export(adapters=adapters)
-        owned = registry.adapt_model(model)
-        if not _lossy(quantization, storage, sig_figs):
-            return owned
-        owned = fold_eval_batch_norms(owned)
-        report = None
-        if quantization is not None:
-            report = quantize_model(
-                owned, quantization, None, orientation_inputs=[inputs],
+        return _stored_reference(
+            registry.adapt_model(model),
+            quantization=quantization, storage=storage, sig_figs=sig_figs,
+            quantize=lambda folded, quantization: quantize_model(
+                folded, quantization, None, orientation_inputs=[inputs],
                 call_kwargs=example_kwargs, _registry=registry,
-            )
-        round_as_stored(
-            owned, storage or StorageConfig(), quantization=quantization, sig_figs=sig_figs,
-            report=report,
+            ),
         )
-        return owned
     transformers = sys.modules.get("transformers")
     huggingface = transformers is not None and any(
         isinstance(module, transformers.PreTrainedModel) for module in model.modules()
@@ -915,7 +882,7 @@ def _verify_tensors(
     emulator = ScratchEmulator(project)
     for index, value in enumerate(flat_example_inputs(inputs, example_kwargs)):
         name = input_name(index)
-        _set_logical_list(emulator, name, value.detach().cpu().flatten().tolist())
+        emulator.write_public_list(name, value.detach().cpu().flatten().tolist())
     emulator.call(FORWARD)
 
     reference = _tensor_reference(
@@ -944,7 +911,7 @@ def _verify_tensors(
         )
     comparisons = tuple(
         _compare_values(
-            value, _get_logical_list(emulator, name), atol=atol, rtol=rtol,
+            value, emulator.read_public_list(name), atol=atol, rtol=rtol,
         )
         for value, name in zip(leaves, output_names)
     )
@@ -973,9 +940,7 @@ def _sprite_json(sprite, result_type, kind: str) -> dict:
     if isinstance(sprite, result_type):
         return read_json(sprite.path)
     if isinstance(sprite, (str, os.PathLike)) and not isinstance(sprite, bytes):
-        path = output_file(sprite, ".sprite3", parameter="sprite")
-        if not path.exists() and Path(sprite).is_file():
-            path = Path(sprite)
+        path = input_file(sprite, ".sprite3", parameter="sprite")
         return read_user_archive(path, SPRITE_JSON, parameter="sprite")
     raise TypeError(
         f"{kind} sprite is a {result_type.__name__} or a path, not a {type(sprite).__name__}"
@@ -1050,11 +1015,7 @@ def verify(
     adapters = tuple(adapters)
     _check_reproducible(quantization)
     if example_inputs is None:
-        from cattorch.transpiler import interface_from_markers
-
         model, example_inputs = interface_from_markers(model)
-    from cattorch.transpiler import check_head_bits
-
     check_head_bits(example_inputs, quantization)
     options: dict[str, Any] = dict(
         adapters=adapters, quantization=quantization, storage=storage, sig_figs=sig_figs,

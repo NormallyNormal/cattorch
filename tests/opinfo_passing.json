@@ -1,5 +1,5 @@
 {
- "torch": "2.14",
+ "torch": "2.15",
  "passing": [
   "H#0",
   "H#1",
@@ -189,6 +189,7 @@
   "baddbmm#1",
   "baddbmm#2",
   "baddbmm#3",
+  "baddbmm#4",
   "block_diag#0",
   "block_diag#1",
   "block_diag#2",

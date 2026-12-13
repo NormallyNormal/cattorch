@@ -24,9 +24,9 @@ from cattorch import (
     StateInput, StateUpdate, entrypoint,
 )
 from cattorch.experimental import analyze
-from cattorch.graph_transforms import fold_eval_batch_norms
-from cattorch.operator_registry import default_registry
-from cattorch.util.scratch.interface import (
+from cattorch.models.model_transforms import fold_eval_batch_norms
+from cattorch.kernels.registry import default_registry
+from cattorch.scratch.symbols import (
     read_logical_list,
     rename_list,
     write_logical_list,
@@ -267,7 +267,7 @@ def test_verification_fails_rejected_call_and_resumes_from_unmodified_state(tmp_
 
 
 def test_gptq_replays_state_updates_before_later_calls(tmp_path, monkeypatch):
-    import cattorch.program_export as export_module
+    import cattorch.programs.export as export_module
 
     class Model(nn.Module):
         def __init__(self):
@@ -325,7 +325,7 @@ def test_gptq_replays_state_updates_before_later_calls(tmp_path, monkeypatch):
 
 
 def test_gptq_replays_append_state_across_different_methods(tmp_path, monkeypatch):
-    import cattorch.program_export as export_module
+    import cattorch.programs.export as export_module
 
     class Model(nn.Module):
         def __init__(self):
@@ -385,7 +385,7 @@ def test_gptq_replays_append_state_across_different_methods(tmp_path, monkeypatc
 
 
 def test_eager_state_replay_rejects_overflow_without_partial_updates():
-    from cattorch.program_runtime import ProgramReplay
+    from cattorch.programs.runtime import ProgramReplay
 
     class Model(nn.Module):
         def forward(self, x):
@@ -599,7 +599,8 @@ def test_shared_logical_list_helpers_clear_stale_shards_and_rename_references():
 
 
 def test_benchmark_input_values_and_output_read_are_shard_aware():
-    from cattorch.benchmark import _input_values, _target_output
+    from cattorch.projects.benchmark import _input_values
+    from cattorch.projects.benchmark_analysis import _target_output
 
     x = torch.zeros(200_001)
     x[-1] = 7

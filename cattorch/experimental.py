@@ -10,11 +10,11 @@ stable top-level names; importing them from here still works but warns.
 
 from cattorch import scratch
 from cattorch.analysis import AnalysisReport, EntryPointAnalysis, analyze
-from cattorch.benchmark import build_kernel_benchmark
-from cattorch.custom_ops import Operation, op
-from cattorch.kernel_api import Kernel, KernelContext, TensorInfo
-from cattorch.kernel_testing import check_kernel
-from cattorch.experts import (
+from cattorch.projects.benchmark import build_kernel_benchmark
+from cattorch.kernels.custom_ops import Operation, op
+from cattorch.kernels.api import Kernel, KernelContext, TensorInfo
+from cattorch.kernels.testing import check_kernel
+from cattorch.models.experts import (
     ExpertFamily, RoutingScores, SparseMoE, StackedSwiGLUMoE, routed_experts,
     select_routes,
 )

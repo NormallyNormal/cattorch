@@ -8,7 +8,7 @@ without opening it: it broadcasts ``NAME OP`` (``message``) and reads and
 writes global lists and variables named ``NAME ...`` (``global_name``). The
 sprite is built with the names below (``cattorch forward``, ``input``,
 ``cattorch status``, ...), and finalization (``globalize`` in
-``cattorch.util.scratch.globals``) turns them into that interface:
+``cattorch.scratch.globals``) turns them into that interface:
 
 - The public blocks become internal procedures (``_cattorch forward``),
   each run by a ``when I receive [NAME forward]`` script, and every
@@ -33,6 +33,10 @@ change; new ones may be added.
 from __future__ import annotations
 
 import re
+from cattorch.scratch.dsl import (
+    add, eq, for_each, gt, if_, if_else, item, length, lt, mod, mul, not_, round_, set_var, sub,
+    var,
+)
 
 # 1.0 is the first release whose sprites carry the version: a sprite without
 # the variable is from before 1.0. It changes only when a public name or
@@ -153,6 +157,31 @@ def entry_procedure(entrypoint: str) -> str:
     return f"cattorch {entrypoint}"
 
 
+def entry_internal(entrypoint: str, name: str) -> str:
+    """Something internal that belongs to one program entry point."""
+    return f"_cattorch {entrypoint} {name}"
+
+
+def entry_compute(entrypoint: str) -> str:
+    """The procedure that runs an entry point's model code."""
+    return entry_internal(entrypoint, "compute")
+
+
+def entry_init(entrypoint: str) -> str:
+    """The procedure that decodes an entry point's weights."""
+    return entry_internal(entrypoint, "init")
+
+
+def entry_prepare_for_save(entrypoint: str) -> str:
+    """The procedure that clears an entry point's decoded weights."""
+    return entry_internal(entrypoint, "prepare for save")
+
+
+def entry_initialized(entrypoint: str) -> str:
+    """The variable that says an entry point's weights are decoded."""
+    return entry_internal(entrypoint, "initialized")
+
+
 # How the weights are stored, for display, and every value each can hold.
 STORAGE_VARIABLES = {
     "cattorch storage compression": ("none", "base92", "base92-huffman-int4"),
@@ -174,7 +203,6 @@ PUBLIC_DATA = frozenset({
     TOKEN_IDS, LOGITS, CACHE_LENGTH, MAX_CONTEXT, TOP_K_VALUES, TOP_K_IDS, TEXT,
     *STORAGE_VARIABLES,
 })
-PUBLIC_BROADCASTS = frozenset(completion(block) for block in PUBLIC_PROCEDURES)
 # A program sprite's blocks besides its entry points'.
 PROGRAM_LIFECYCLE = (INIT, RESET, PREPARE_FOR_SAVE)
 
@@ -202,7 +230,22 @@ def shard_name(list_name: str, position: int) -> str:
     return list_name if position == 0 else f"{list_name} shard {position + 1}"
 
 
-_SHARD = re.compile(r"(.+) shard (?:[2-9]|[1-9][0-9]+)")
+def shard_chunks(list_name: str, values: list, limit: int) -> dict[str, list]:
+    """``values`` split over ``list_name``'s shards of at most ``limit`` items, by shard name.
+
+    The first shard is always there, empty when there are no values.
+    """
+    return {
+        shard_name(list_name, position): values[position * limit:(position + 1) * limit]
+        for position in range(max(1, -(-len(values) // limit)))
+    }
+
+
+# What ``shard_name`` adds to a list's name for its second and later shards.
+SHARD_SUFFIX_PATTERN = r" shard (?:[2-9]|[1-9][0-9]+)"
+# Search a name with this to tell whether it ends in a shard's suffix.
+SHARD_SUFFIX = re.compile(SHARD_SUFFIX_PATTERN + "$")
+_SHARD = re.compile("(.+)" + SHARD_SUFFIX_PATTERN)
 _SHARD_VARIABLE = re.compile(r"cattorch (.+) (?:shard count|logical length)")
 _MODEL_LIST = re.compile(r"(?:input|output)(?:_[1-9][0-9]*)?")
 
@@ -235,13 +278,6 @@ def is_public_procedure(name: str, extra: frozenset[str] = frozenset()) -> bool:
 def internal_name(name: str) -> str:
     """The name an internal list, variable or block gets: ``_`` and its name."""
     return name if name.startswith(INTERNAL_PREFIX) else INTERNAL_PREFIX + name
-
-
-def final_data_name(
-    name: str, extra: frozenset[str] = frozenset(), *, is_list: bool = True,
-) -> str:
-    """The name a list or variable has in the finished sprite."""
-    return name if is_public_data(name, extra, is_list=is_list) else internal_name(name)
 
 
 # Only what a project reads or writes to use a sprite is global: every
@@ -400,9 +436,6 @@ def item_checks(
     split list, or a copy). ``status`` names the variable to set,
     ``cattorch status`` by default.
     """
-    from cattorch.util.scratch.dsl import (
-        add, eq, for_each, if_, item, length, lt, mul, not_, round_, set_var, sub, var,
-    )
 
     if kind is None:
         return ()
@@ -450,7 +483,6 @@ def length_checks(
     not whole rows is reported.
     ``lists`` are the lists counted, by default ``list_name``.
     """
-    from cattorch.util.scratch.dsl import add, eq, gt, if_, if_else, length, lt, mod, not_, set_var
 
     status = status or STATUS_VARIABLE
     reads = list(lists or (list_name,))
@@ -490,7 +522,6 @@ def shard_checks(list_name: str, shards, size: int, *, status=None):
     which holds the rest. A list laid out otherwise reports
     ``wrong_number_of_items(list_name)``.
     """
-    from cattorch.util.scratch.dsl import eq, gt, if_, length, not_, set_var
 
     status = status or STATUS_VARIABLE
     wrong = (set_var(status, wrong_number_of_items(list_name)),)

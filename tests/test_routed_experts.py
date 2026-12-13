@@ -8,8 +8,8 @@ import torch.nn as nn
 
 from cattorch import FastConfig, FastLayerConfig, QuantizationConfig, transpile, verify
 from cattorch.experimental import ExpertFamily, SparseMoE, routed_experts
-from cattorch.operator_registry import default_registry
-from cattorch.quantization import quantize_model
+from cattorch.kernels.registry import default_registry
+from cattorch.storage.quantization import quantize_model
 from sprite_helpers import load_sprite
 
 

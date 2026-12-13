@@ -21,18 +21,15 @@ from cattorch import (
     UnsupportedOperationError,
     verify,
 )
-from cattorch.transpiler import _prepare_graph
-from cattorch.fast import prepare_fast_matmul_weights, prepare_fast_model
-from cattorch.benchmark import (
-    EXACT_TIMINGS,
-    FAST_TIMINGS,
-    SUITE_RESULTS,
-    analyze_benchmark,
-    build_benchmark_suite,
-    build_generation_benchmark_suite,
-    build_paired_benchmark,
+from cattorch.capture.graph import _prepare_graph
+from cattorch.models.fast import prepare_fast_matmul_weights, prepare_fast_model
+from cattorch.projects.benchmark import (
+    build_benchmark_suite, build_generation_benchmark_suite, build_paired_benchmark,
 )
-from cattorch.util.scratch.dsl import (
+from cattorch.projects.benchmark_analysis import (
+    EXACT_TIMINGS, FAST_TIMINGS, SUITE_RESULTS, analyze_benchmark,
+)
+from cattorch.scratch.dsl import (
     Program,
     add,
     append,
@@ -49,11 +46,12 @@ from cattorch.util.scratch.dsl import (
     switch_costume,
     var,
 )
-from cattorch.util.instruction import optimized_linear
+from cattorch.kernels import linear as optimized_linear
 from cattorch.interface import TOKEN_IDS
 from shared_models import CachedAttention, CachedLM, CachedMQALM
-from cattorch.util.scratch.globals import global_references
-from sprite_helpers import SpriteEmulator, load_sprite
+from cattorch.scratch.globals import global_references
+from cattorch.scratch.archive import PROJECT_JSON, read_archive, write_archive
+from sprite_helpers import SpriteEmulator, load_project, load_sprite
 
 
 class LinearActivation(nn.Module):
@@ -621,9 +619,7 @@ def test_paired_benchmark_project_and_analyzer(tmp_path):
         LinearActivation().eval(), torch.randn(2, 3), tmp_path / "paired.sb3",
         warmups=1, repeats=3,
     )
-    with zipfile.ZipFile(project_path) as archive:
-        project = json.loads(archive.read("project.json"))
-        assets = {name: archive.read(name) for name in archive.namelist() if name != "project.json"}
+    project, assets = read_archive(project_path, PROJECT_JSON)
     assert [target["name"] for target in project["targets"]] == [
         "Stage", "cattorch exact", "cattorch fast",
     ]
@@ -633,10 +629,7 @@ def test_paired_benchmark_project_and_analyzer(tmp_path):
             entry[1] = [2.0, 2.2, 1.8]
         elif entry[0] == FAST_TIMINGS:
             entry[1] = [1.0, 1.1, 0.9]
-    with zipfile.ZipFile(project_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("project.json", json.dumps(project))
-        for name, data in assets.items():
-            archive.writestr(name, data)
+    write_archive(project_path, project, assets, PROJECT_JSON)
 
     report = analyze_benchmark(project_path)
     assert (report.kind, report.baseline, report.candidate) == ("paired", "exact", "fast")
@@ -657,10 +650,7 @@ def test_paired_benchmark_project_and_analyzer(tmp_path):
         entry for entry in stage["lists"].values() if entry[0] == "cattorch exact output"
     )
     exact_output[1] = [1.0]
-    with zipfile.ZipFile(project_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("project.json", json.dumps(project))
-        for name, data in assets.items():
-            archive.writestr(name, data)
+    write_archive(project_path, project, assets, PROJECT_JSON)
 
     (below_resolution,) = analyze_benchmark(project_path).cases
     assert below_resolution.speedup is None
@@ -679,13 +669,7 @@ def test_benchmark_suite_runs_init_before_timed_repeats_and_analyzes(tmp_path):
         tmp_path / "suite.sb3",
         repeats=3,
     )
-    with zipfile.ZipFile(suite_path) as archive:
-        project = json.loads(archive.read("project.json"))
-        assets = {
-            name: archive.read(name)
-            for name in archive.namelist()
-            if name != "project.json"
-        }
+    project, assets = read_archive(suite_path, PROJECT_JSON)
 
     assert [target["name"] for target in project["targets"]] == [
         "Stage", "first exact", "first fast", "second exact", "second fast",
@@ -730,10 +714,7 @@ def test_benchmark_suite_runs_init_before_timed_repeats_and_analyzes(tmp_path):
         "first exact: 3.0", "first fast: 2.0",
         "second exact: 8.0", "second fast: 4.0",
     ]
-    with zipfile.ZipFile(suite_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("project.json", json.dumps(project))
-        for name, data in assets.items():
-            archive.writestr(name, data)
+    write_archive(suite_path, project, assets, PROJECT_JSON)
 
     report = analyze_benchmark(suite_path)
     assert report.kind == "suite"
@@ -753,13 +734,7 @@ def test_fast_benchmark_suite_compares_exact_and_fast(tmp_path):
         tmp_path / "fast_suite.sb3",
         repeats=10,
     )
-    with zipfile.ZipFile(suite_path) as archive:
-        project = json.loads(archive.read("project.json"))
-        assets = {
-            name: archive.read(name)
-            for name in archive.namelist()
-            if name != "project.json"
-        }
+    project, assets = read_archive(suite_path, PROJECT_JSON)
     assert [target["name"] for target in project["targets"]] == [
         "Stage", "linear exact", "linear fast",
     ]
@@ -770,10 +745,7 @@ def test_fast_benchmark_suite_compares_exact_and_fast(tmp_path):
     stage = project["targets"][0]
     results = next(entry for entry in stage["lists"].values() if entry[0] == SUITE_RESULTS)
     results[1] = ["linear exact: 2.0", "linear fast: 1.0"]
-    with zipfile.ZipFile(suite_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("project.json", json.dumps(project))
-        for name, data in assets.items():
-            archive.writestr(name, data)
+    write_archive(suite_path, project, assets, PROJECT_JSON)
 
     report = analyze_benchmark(suite_path)
     assert (report.baseline, report.candidate) == ("exact", "fast")
@@ -1487,8 +1459,7 @@ def test_generation_benchmark_suite_bundles_stateless_and_cached(tmp_path):
         tmp_path / "generation_suite.sb3",
         repeats=2,
     )
-    with zipfile.ZipFile(path) as archive:
-        project = json.loads(archive.read("project.json"))
+    project = load_project(path)
     assert [target["name"] for target in project["targets"]] == [
         "Stage", "cached_lm stateless", "cached_lm cached",
     ]

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from cattorch import transpile, verify
 from cattorch.analysis import analyze
-from cattorch.program import EntryPoint, ExportProgram, Input, Output
+from cattorch.programs.program import EntryPoint, ExportProgram, Input, Output
 
 
 class Mixed(nn.Module):
@@ -107,7 +107,7 @@ def test_a_decomposition_cycle_keeps_the_operation():
     The guard makes the inner call keep the operation, so lowering can name
     it instead of the trace recursing.
     """
-    from cattorch.frontend import _without_cycles
+    from cattorch.capture.frontend import _without_cycles
 
     calls = []
 

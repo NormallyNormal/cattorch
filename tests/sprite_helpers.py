@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
-import zipfile
 
 import torch
 from torch import nn
 
 from cattorch.interface import TOKEN_IDS
+from cattorch.scratch.archive import PROJECT_JSON, read_json
 from cattorch.transpiler import transpile
-from cattorch.util.scratch.emulator import ScratchEmulator
+from cattorch.scratch.emulator import ScratchEmulator
 
 
 def load_sprite(source) -> dict:
     """The sprite JSON of a ``.sprite3`` file, given its path or a transpile result."""
-    with zipfile.ZipFile(getattr(source, "path", source)) as archive:
-        return json.loads(archive.read("sprite.json"))
+    return read_json(getattr(source, "path", source))
+
+
+def load_project(source) -> dict:
+    """The project JSON of a ``.sb3`` file, given its path or a project result."""
+    return read_json(getattr(source, "path", source), PROJECT_JSON)
 
 
 class _InterfaceView:

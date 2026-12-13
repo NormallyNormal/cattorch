@@ -13,7 +13,7 @@ an argument a model rarely uses, so a partial or failing operator may
 still work in your model; see [supported models](supported-models.md)
 for what cattorch is designed to handle.
 
-Of 2151 samples tried with PyTorch 2.14, 1939 pass.
+Of 2153 samples tried with PyTorch 2.15, 1940 pass.
 Samples were skipped when their output is random, complex, or not a tensor,
 or an input holds NaN, which a sprite rejects.
 
@@ -157,7 +157,7 @@ or an input holds NaN, which a sprite rejects.
 | `diagonal_scatter` | 0/7 | no kernel for `prims.copy_to.default` |
 | `erfinv` | 0/1 | no kernel for `prims.erf_inv.default` |
 | `exponential` | 0/3 | no kernel for `aten.rand_like.default` |
-| `frexp` | 0/3 | no kernel for `aten.frexp.Tensor` |
+| `frexp` | 0/4 | no kernel for `aten.frexp.Tensor` |
 | `geometric` | 0/3 | no kernel for `aten.rand_like.default` |
 | `grid_sampler_3d` | 0/5 | no kernel for `aten.grid_sampler_3d.default` |
 | `hash_tensor` | 0/8 | no kernel for `aten.hash_tensor.default` |

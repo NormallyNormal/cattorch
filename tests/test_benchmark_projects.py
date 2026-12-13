@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 
 from cattorch import build_benchmark_suite, build_paired_benchmark, build_storage_benchmark_suite
-from cattorch.util.scratch.emulator import ProjectEmulator
+from cattorch.scratch.emulator import ProjectEmulator
 
 
 def _stage_list(emulator, name):

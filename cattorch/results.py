@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 import math
 
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
+from cattorch.util.validation import is_int
 
 if TYPE_CHECKING:
-    from cattorch.quantization import QuantizationReport
+    from cattorch.config.quantization import QuantizationReport
 
 
 @dataclass(frozen=True)
@@ -29,8 +30,7 @@ class BoundedDimension:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("bounded dimension name must be non-empty")
         if (
-            isinstance(self.minimum, bool) or not isinstance(self.minimum, int)
-            or isinstance(self.maximum, bool) or not isinstance(self.maximum, int)
+            not is_int(self.minimum) or not is_int(self.maximum)
             or self.minimum < 0 or self.maximum < self.minimum
         ):
             raise ValueError("bounded dimension requires 0 <= minimum <= maximum")
@@ -179,7 +179,7 @@ def generation_result(
     them as a ``TranspileResult`` does.
     """
     from cattorch import interface
-    from cattorch.util.scratch.sharding import SCRATCH_LIST_LIMIT
+    from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 
     if logits is None:
         assert isinstance(result, TranspileResult)
@@ -199,14 +199,8 @@ def generation_result(
             TensorSpec(public(interface.TOP_K_IDS), (top_k,), "int64", top_k),
         ]
     return GenerationResult(
-        path=result.path,
-        sprite_name=result.sprite_name,
-        archive_bytes=result.archive_bytes,
-        expanded_json_bytes=result.expanded_json_bytes,
-        block_count=result.block_count,
-        list_count=result.list_count,
-        sharded_lists=result.sharded_lists,
-        warnings=result.warnings,
+        # What every export's result says of its file.
+        **{field.name: getattr(result, field.name) for field in fields(ArtifactResult)},
         inputs=(TensorSpec(
             public(interface.TOKEN_IDS), (1, BoundedDimension("tokens", 1, capacity)), "int64",
             None,

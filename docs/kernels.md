@@ -13,7 +13,7 @@ integer arithmetic don't carry over.
 ## Production path
 
 Both `exact` and `fast` kernels are written in Python with the
-`cattorch.util.scratch.dsl` module. The DSL describes Scratch expressions,
+`cattorch.scratch.dsl` module. The DSL describes Scratch expressions,
 statements, loops, conditions, variables, and lists, and compiles them to
 Scratch JSON. `Program.pseudocode()` prints a readable version for review.
 
@@ -25,22 +25,35 @@ Where things live:
 
 | Module | Responsibility |
 |---|---|
-| `cattorch.frontend` | Traces the model with FX and normalizes the graph. |
-| `cattorch.decompositions` | Rewrites operations without a kernel into ones that have one. |
-| `cattorch.graph` | Constant folding, aliases, validation, and recognizing fusable patterns. |
-| `cattorch.operator_registry` | Operation validation, exact/fast kernel selection, quantization hooks, and internal module adapters. |
-| `cattorch.transpiler` | `transpile` itself, and the two stages of one graph's export: `_compile_sprite` turns graph nodes into instruction programs (`_Compiler`), stores the weights and shards the lists; `_finalize_sprite` adds a standalone sprite's input checks and guards, marks internal names, gives the sprite its global interface and writes the file. |
-| `cattorch.program_export` | Exports an `ExportProgram`: one compiled graph per entry point, joined into one sprite with its state lists. |
-| `cattorch.autoregressive` | Derives a `GenerationProgram`'s one-token step and caches from the model, and checks it against the model. |
-| `cattorch.recurrent_generation` | Exports a `RecurrentGenerationProgram` around the model's step. |
-| `cattorch.sprite` | Wraps a plain export's compiled program in its init and forward procedures, adds input checks and prepare for save, and sizes the lists for sharding. |
-| `cattorch.procedures` | Adds DSL programs to a sprite as custom blocks, and finds and edits them. |
-| `cattorch.guards` | Keeps stopped and overlapping calls of a sprite's blocks from reporting ok wrongly; its docstring compares what each kind of export does. |
-| `cattorch.static_storage` | Chooses each static tensor's storage precision, shares identical tensors, and installs the compressed payloads and their decoder. |
-| `cattorch.generation_blocks` | Adds the reset, prefill and decode blocks, top-k selection and cache bookkeeping around a generation sprite's one-token step. |
-| `cattorch.layer_sharing` | Replaces a transformer's identical repeated layers with one custom block called once per layer. |
-| `cattorch.util.instruction.optimized_*` | Kernels, split by domain: `linear`, `elementwise`, `normalization`, `tensor`, `convolution`, and `moe`. `generic` holds kernels for operations without a specialized one, and `row_loop` runs a one-row kernel once per row of a variable-length input. |
-| `cattorch.util.scratch` | The DSL (`dsl`), the Python emulator (`emulator`), list sharding (`sharding`), the global interface every finished sprite gets (`globals`: broadcasts that run its blocks, and global lists and variables named after the export), and writing the `.sprite3` archive (`finalize_scratch`, `archive`). |
+| `cattorch.capture.frontend` | Traces the model with FX and normalizes the graph. |
+| `cattorch.capture.decompositions` | Rewrites operations without a kernel into ones that have one. |
+| `cattorch.capture.graph` | `_prepare_graph`: constant folding, aliases and validation, around the passes below. |
+| `cattorch.capture.normalize` | The rewrites that give later analysis and the kernels one form of each pattern. |
+| `cattorch.capture.runtime_axes` | Follows a variable-length input's axis through the graph. |
+| `cattorch.capture.fusions` | Recognizes the patterns a fused kernel computes, and checks the fusion plan. |
+| `cattorch.kernels.registry` | Operation validation, exact/fast kernel selection, quantization hooks, and internal module adapters. |
+| `cattorch.transpiler` | `transpile` itself, and the dispatch to each kind of export. |
+| `cattorch.compiler.pipeline` | The two stages of one graph's export: `_compile_sprite` turns graph nodes into instruction programs (`_Compiler`), stores the weights and shards the lists; `_finalize_sprite` adds a standalone sprite's input checks and guards, marks internal names, gives the sprite its global interface and writes the file. |
+| `cattorch.compiler.compiler` | `_Compiler`: walks the prepared graph, picks each node's lowering, names the lists it reads and writes, and chains the emitted blocks into the sprite. |
+| `cattorch.compiler.lowering` | `_Lowering`: what a lowering uses of the compiler. The lowerings are functions, by kind: `lower_fused` (several nodes run by one kernel), `lower_tensor` (`cat`, slices, split pieces, static index maps) and `lower_general` (an operation's registered kernel, and the static matmul and fast-mode cases around it). |
+| `cattorch.compiler.weight_layout` | `_StaticStore`, the lists of stored values a compilation makes, and `_WeightLayout`, which cuts the Linear, paired SwiGLU and static matmul weights into row shards and finds tied tables. |
+| `cattorch.compiler.input_checks` | What `cattorch forward` checks in its input lists, and the index inputs a sprite checks as it runs. |
+| `cattorch.programs.export` | Exports an `ExportProgram`: one compiled graph per entry point, joined into one sprite with its state lists. |
+| `cattorch.capture.autoregressive` | Derives a `GenerationProgram`'s one-token step and caches from the model, and checks it against the model. |
+| `cattorch.programs.recurrent_generation` | Exports a `RecurrentGenerationProgram` around the model's step. |
+| `cattorch.sprite.assemble` | Wraps a plain export's compiled program in its init and forward procedures, adds input checks and prepare for save, and sizes the lists for sharding. |
+| `cattorch.sprite.procedures` | Adds DSL programs to a sprite as custom blocks, and finds and edits them. |
+| `cattorch.sprite.guards` | Keeps stopped and overlapping calls of a sprite's blocks from reporting ok wrongly; its docstring compares what each kind of export does. |
+| `cattorch.storage.static` | Chooses each static tensor's storage precision, shares identical tensors, and installs the compressed payloads and their decoder. |
+| `cattorch.storage.quantization` | Quantizes a model's weights before export (`quantize_model`): observation, the symmetric and GPTQ grids, and the regions overrides select. `computed_weights` handles weights a model computes from its parameters, and `provenance` reports what storage did with each quantized weight. |
+| `cattorch.storage.codecs` | The numpy side of storage: quantization grids, Base92 and Huffman coding. `decoders` builds the Scratch programs that decode them when a sprite initializes. |
+| `cattorch.config` | The option dataclasses (`codegen`, `fast`, `quantization`, `storage`) and their validation (`export_options`); they import no implementation. |
+| `cattorch.sprite.generation_blocks` | Adds the reset, prefill and decode blocks, top-k selection and cache bookkeeping around a generation sprite's one-token step. |
+| `cattorch.sprite.layer_sharing` | Replaces a transformer's identical repeated layers with one custom block called once per layer. |
+| `cattorch.sprite.hidden_prefill` | Skips, for a prefill token whose output is hidden, the operations only that output needs. |
+| `cattorch.tokenizer` | Tokenizer exports: `base` (the interface and base class), `added` (added-token matching), `char_bpe`, `sentencepiece_bpe`, and `transpile` (`transpile_tokenizer`). |
+| `cattorch.kernels` | The library's kernels, one module per domain: `linear`, `elementwise`, `normalization`, `tensor`, `convolution`, and `moe` (with `expert_program`, which compiles an expert template for the routed kernels). `generic` holds kernels for operations without a specialized one, and `row_loop` runs a one-row kernel once per row of a variable-length input. |
+| `cattorch.scratch` | The DSL (`dsl`), the Python emulator (`emulator`), list sharding (`sharding`), the global interface every finished sprite gets (`globals`: broadcasts that run its blocks, and global lists and variables named after the export), and writing the `.sprite3` archive (`finalize_scratch`, `archive`). |
 
 A change to an operation should come with:
 
@@ -59,9 +72,9 @@ New kernels are written against the public, experimental interface described
 in [custom kernels and operations](custom-kernels.md): a `Kernel` with an
 `emit(ctx)` function returning `cattorch.scratch` statements. Rotary
 embedding, `topk`, runtime gather and scatter, and generation's cached
-attention (`cattorch/builtin_kernels.py`) are written this way, and register
+attention (`cattorch/kernels/builtin.py`) are written this way, and register
 in `_build_default_registry`. New built-in operations are declared with
-`cattorch.custom_ops.op`, as `cattorch/ops.py` does. Notes that only matter
+`cattorch.kernels.custom_ops.op`, as `cattorch/kernels/ops.py` does. Notes that only matter
 inside cattorch:
 
 - Lists are declared in request order, after the inputs, and the output is
@@ -82,7 +95,7 @@ inside cattorch:
   generation K/V cache, is read through `TensorInfo.list` like any other input.
   The kernel appends to or reads from it; the generation blocks clear and
   shard it. The `cattorch.cached_attention` and
-  `cattorch.sequence_row` kernels in `cattorch/builtin_kernels.py` are written
+  `cattorch.sequence_row` kernels in `cattorch/kernels/builtin.py` are written
   this way, and read the current position from the `cattorch cache length`
   variable.
 - `register_kernel` merges into the operation's existing rule, keeping its

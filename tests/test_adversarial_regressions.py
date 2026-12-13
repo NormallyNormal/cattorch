@@ -303,7 +303,7 @@ def _plain_linear(ctx):
 
 @pytest.mark.parametrize("target", ["embedding", "linear"])
 def test_a_correct_kernel_on_a_tied_table(tmp_path, target):
-    from cattorch.operator_registry import default_registry
+    from cattorch.kernels.registry import default_registry
 
     if target == "embedding":
         # The built-in kernel, passed as the user's own.
@@ -338,7 +338,7 @@ def test_a_kernel_on_a_variable_length_input(tmp_path):
 
 
 def _softmax_rows(calls):
-    from cattorch.util.instruction.optimized_normalization import SOFTMAX_KERNELS
+    from cattorch.kernels.normalization import SOFTMAX_KERNELS
 
     def emit(ctx):
         calls.append(ctx)
@@ -352,7 +352,7 @@ def test_a_validator_sees_what_emit_sees(tmp_path):
     def validator(ctx):
         seen.append((ctx.inputs["self"].dynamic_axis, ctx.inputs["self"].static))
 
-    from cattorch.util.instruction.optimized_elementwise import elementwise_kernel
+    from cattorch.kernels.elementwise import elementwise_kernel
 
     model = Lambda(lambda parts, x: torch.relu(x)).eval()
     relu = elementwise_kernel("aten.relu.default").emit
@@ -513,7 +513,7 @@ def test_nan_to_num_replaces_nan_and_infinities(tmp_path):
 def test_a_dynamic_tensor_reusing_a_longer_list_keeps_its_size(tmp_path, small_list_limit):
     # The [n] product reuses the list of the 650-value one; its smaller
     # dynamic capacity must not replace the list's size.
-    from cattorch.util.scratch.archive import read_json
+    from cattorch.scratch.archive import read_json
 
     small_list_limit(300)
 

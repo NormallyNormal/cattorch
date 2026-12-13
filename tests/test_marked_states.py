@@ -11,7 +11,7 @@ import torch.nn as nn
 from cattorch import (
     ProgramCall, UnsupportedModelError, UnsupportedOperationError, entrypoint, transpile, verify,
 )
-from cattorch import markers
+from cattorch.models import markers
 
 from sprite_helpers import load_emulator
 

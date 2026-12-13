@@ -42,3 +42,18 @@ def output_file(path, suffix: str, *, parameter: str = "output_path") -> Path:
     if result.is_dir():
         raise ValueError(f"{parameter} {str(result)!r} is a directory")
     return result
+
+
+def input_file(path, suffix: str, *, parameter: str) -> Path:
+    """The file to read for a ``path`` the user gave: as an export names it, else as given.
+
+    ``suffix`` is added unless the path ends in it, as ``output_file`` names
+    what an export writes, so the ``output_path`` given to an export names
+    its file here too. When that file doesn't exist and the path exactly as
+    given is a file, that one is read: a renamed file, or one of another
+    kind passed by mistake, which the reader can then explain.
+    """
+    result = output_file(path, suffix, parameter=parameter)
+    if not result.exists() and Path(path).is_file():
+        return Path(path)
+    return result

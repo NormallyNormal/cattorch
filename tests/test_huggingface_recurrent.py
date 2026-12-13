@@ -231,7 +231,7 @@ class Checked(Exception):
 @pytest.fixture
 def checks_only(monkeypatch):
     """Run an export's step and reference checks, but not the lowering."""
-    from cattorch import recurrent_generation
+    from cattorch.programs import recurrent_generation
 
     def stop(*_args, **_kwargs):
         raise Checked
@@ -355,7 +355,7 @@ def test_explicit_states_bypass_the_adapter(tmp_path):
 
 
 def test_the_generation_benchmark_takes_the_program_transpile_takes(tmp_path):
-    from cattorch.benchmark import build_generation_benchmark_suite
+    from cattorch.projects.benchmark import build_generation_benchmark_suite
 
     tokens = torch.tensor([TOKENS[:4]])
     with pytest.raises(UnsupportedModelError, match="RecurrentGenerationProgram"):
@@ -386,7 +386,7 @@ def test_verify_compares_with_the_models_own_forward(tmp_path, kind, monkeypatch
     assert verify(model, program, result, calls=calls).passed
     # The reference is the model's forward, not cattorch's step: a wrong
     # step doesn't change the comparison.
-    from cattorch import huggingface_recurrent
+    from cattorch.models import huggingface_recurrent
 
     step_class = type(huggingface_recurrent.adapt_recurrent_model(model).module)
     step = step_class.step

@@ -5,7 +5,8 @@ import torch
 import torch.nn.functional as F
 
 from cattorch import CodegenConfig, QuantizationConfig, StorageConfig, transpile
-from cattorch.quantization import _symmetric_matrix, effective_group_size, quantize_model
+from cattorch.storage.quantization import _symmetric_matrix, quantize_model
+from cattorch.config.quantization import effective_group_size
 from cattorch.interface import TOKEN_IDS
 from cattorch.verify import round_as_stored
 from sprite_helpers import SpriteEmulator, load_sprite
@@ -339,7 +340,7 @@ class _TiedHead(torch.nn.Module):
 def test_right_hand_matmul_weights_use_integer_storage_that_matches_eager(
     tmp_path, monkeypatch, method, model_type,
 ):
-    import cattorch.static_storage as static_storage
+    import cattorch.storage.static as static_storage
 
     torch.manual_seed(4)
     model = model_type().eval()
@@ -451,7 +452,7 @@ class _Conv1DPair(torch.nn.Module):
 
 
 def _record_matrix_precisions(monkeypatch):
-    import cattorch.static_storage as static_storage
+    import cattorch.storage.static as static_storage
 
     precisions = []
     original = static_storage._static_storage_decision
@@ -481,7 +482,7 @@ def test_addmm_weights_are_stored_as_integers_grouped_over_their_inputs(
     # constant-folding size limit (GPT-2's at full width) is still stored
     # transposed instead of transposed at run time.
     if fold_limit is not None:
-        import cattorch.graph as graph_module
+        import cattorch.capture.graph as graph_module
 
         monkeypatch.setitem(
             graph_module.fold_static_values.__kwdefaults__, "element_limit", fold_limit,
@@ -670,10 +671,10 @@ def test_matrix_product_weights_are_stored_as_integers_grouped_over_their_inputs
     # width, the axis storage groups it along, so it is stored in integers,
     # and GPTQ calibrates it. A weight above the folding size limit is still
     # rearranged at export, not in Scratch.
-    import cattorch.static_storage as static_storage
+    import cattorch.storage.static as static_storage
 
     if fold_limit is not None:
-        import cattorch.graph as graph_module
+        import cattorch.capture.graph as graph_module
 
         monkeypatch.setitem(
             graph_module.fold_static_values.__kwdefaults__, "element_limit", fold_limit,
@@ -873,7 +874,7 @@ def test_gptq_calibrates_grouped_and_transposed_convolutions(tmp_path, monkeypat
     # output channel's whole fan-in (2 x 3 x 3 here, so 6 of at most 8), and
     # a transposed convolution's within one kernel (3), as storage reads
     # them, so the kernels stay integers.
-    import cattorch.static_storage as static_storage
+    import cattorch.storage.static as static_storage
 
     torch.manual_seed(15)
     model = _Functional(
@@ -1038,8 +1039,8 @@ def test_quantized_values_are_a_fixed_point_of_the_storage_codec(bits, scale_pre
     # Group maxima across the subnormal scale range, where rounding the scale
     # used to leave a group's largest code one short and storage then
     # rejected the whole tensor.
-    from cattorch.static_storage import _check_integer_codec_grid
-    from cattorch.storage import StorageConfig, quantized_storage
+    from cattorch.storage.static import _check_integer_codec_grid
+    from cattorch.config.storage import StorageConfig, quantized_storage
 
     generator = torch.Generator().manual_seed(bits)
     low = -150 if scale_precision == "float32" else -30
@@ -1221,7 +1222,7 @@ def test_integers_no_smaller_than_float16_stay_float16(tmp_path, monkeypatch):
     example = torch.randn(1, 97)
     config = QuantizationConfig(bits=8, min_quantized_values=1024)
     precisions = []
-    import cattorch.static_storage as static_storage
+    import cattorch.storage.static as static_storage
     original = static_storage._static_storage_precision
 
     def record(tensor, storage, *args):
@@ -1300,7 +1301,7 @@ def test_overrides_choose_each_weights_precision(tmp_path, monkeypatch):
 
 def _sequential_gptq(matrix, hessian, config):
     """GPTQ with its error feedback applied after every column."""
-    from cattorch.storage import group_scales
+    from cattorch.storage.codecs import group_scales
 
     work = matrix.double().clone()
     width = work.shape[1]
@@ -1327,7 +1328,7 @@ def _sequential_gptq(matrix, hessian, config):
 def test_blocked_gptq_matches_column_by_column_error_feedback(monkeypatch):
     # Lazy batch updates only reorder the arithmetic; blocks hold whole
     # groups, so every group's scale sees the same columns.
-    from cattorch.quantization import _gptq_matrix
+    from cattorch.storage.quantization import _gptq_matrix
 
     torch.manual_seed(27)
     matrix = torch.randn(12, 48, dtype=torch.float64) * 0.2
@@ -1339,7 +1340,7 @@ def test_blocked_gptq_matches_column_by_column_error_feedback(monkeypatch):
     torch.testing.assert_close(blocked, _sequential_gptq(matrix, hessian, config), rtol=0, atol=1e-12)
 
     # A matrix too wide for a Hessian falls back to symmetric quantization.
-    import cattorch.quantization as quantization
+    import cattorch.storage.quantization as quantization
 
     monkeypatch.setattr(quantization, "_GPTQ_MAX_WIDTH", 16)
     model = _Functional(lambda s, x: F.linear(x, s.w), w=(8, 32)).eval()

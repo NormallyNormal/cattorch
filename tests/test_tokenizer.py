@@ -891,7 +891,7 @@ def test_single_word_added_tokens_are_rejected(tmp_path):
 def test_added_tokens_the_sprite_would_match_differently_are_rejected(tmp_path, monkeypatch):
     # A tokenizer whose matching the sprite's algorithm doesn't reproduce is
     # caught by the export's probe, rather than exported with other IDs.
-    from cattorch import tokenizer as module
+    from cattorch.tokenizer import added as module
 
     monkeypatch.setattr(module, "_match_added", lambda text, tokens: [(None, text)] if text else [])
     with pytest.raises(ValueError, match="can't reproduce how this tokenizer matches"):
@@ -967,7 +967,7 @@ def test_the_export_checks_the_tables_the_sprite_uses(tmp_path, monkeypatch):
     # The check compares the tokenizer with the sprite's own tables, so a
     # sprite that would leave out a token the tokenizer matches is caught.
     from tokenizers import AddedToken
-    from cattorch import tokenizer as module
+    from cattorch.tokenizer import added as module
 
     real = module._sprite_matching
 
@@ -1075,7 +1075,7 @@ def test_tokens_a_post_processor_adds_are_written_too(tmp_path, kind, processor)
 
 
 def test_post_processors_the_sprite_cant_reproduce_are_rejected():
-    from cattorch.tokenizer import _post_processor_wrap
+    from cattorch.tokenizer.char_bpe import _post_processor_wrap
 
     with pytest.raises(ValueError, match="can't reproduce this tokenizer's Mystery post-processor"):
         _post_processor_wrap({"type": "Mystery"}, "BPETokenizer")

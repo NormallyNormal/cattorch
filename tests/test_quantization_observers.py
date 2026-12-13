@@ -7,7 +7,7 @@ from torch import nn
 
 from cattorch import QuantizationConfig, transpile
 from cattorch.experimental import ExpertFamily, SparseMoE, StackedSwiGLUMoE, routed_experts
-from cattorch.operator_registry import _DECOMPOSED_OBSERVERS, default_registry
+from cattorch.kernels.registry import _DECOMPOSED_OBSERVERS, default_registry
 
 
 class _Model(nn.Module):

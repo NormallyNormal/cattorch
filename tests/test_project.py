@@ -13,9 +13,9 @@ from torch import nn
 from cattorch import (
     CharTokenizer, GenerationProgram, build_project, entrypoint, transpile,
 )
-from cattorch.project import _sample
-from cattorch.util.scratch.dsl import Program
-from cattorch.util.scratch.emulator import ProjectEmulator
+from cattorch.projects.project import _sample
+from cattorch.scratch.dsl import Program
+from cattorch.scratch.emulator import ProjectEmulator
 from shared_models import CHARACTERS, Language, char_tokenizer, greedy
 from sprite_helpers import SpriteEmulator
 
@@ -181,7 +181,7 @@ def test_generation_stops_at_the_end_token_and_the_context(generator):
 
 
 def test_sampling_follows_the_softmax(tmp_path):
-    from cattorch.project import _BEST, _INDEX, _PICK, _TOTAL
+    from cattorch.projects.project import _BEST, _INDEX, _PICK, _TOTAL
 
     program = Program(
         "sample", lists=("logits",), variables=(_INDEX, _BEST, _TOTAL, _PICK, "heat"),

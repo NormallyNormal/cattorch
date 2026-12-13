@@ -72,6 +72,7 @@ _RAW_WARN_ALLOWED = {
     ("errors.py", "warn"),
     ("errors.py", "with_warnings"),
     ("experimental.py", "__getattr__"),
+    ("_compat.py", "_warn"),
 }
 
 

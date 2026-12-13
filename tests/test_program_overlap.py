@@ -18,7 +18,7 @@ from cattorch import (
     EntryPoint, ExportProgram, Input, Output, ProgramCall, State, StateInput, StateUpdate,
     transpile,
 )
-from cattorch.program_runtime import ProgramReplay
+from cattorch.programs.runtime import ProgramReplay
 
 from overlap_harness import LOOPS, Script, Scripts, record_pauses
 from scratch_status import INTERRUPTED, OVERTAKEN

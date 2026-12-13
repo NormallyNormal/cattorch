@@ -360,8 +360,8 @@ def test_dynamic_is_rejected_for_programs(tmp_path):
 def test_row_loop_capture_sees_only_its_own_thread():
     import threading
 
-    from cattorch.util.instruction.row_loop import captured_programs
-    from cattorch.util.scratch.dsl import Program, set_var
+    from cattorch.kernels.row_loop import captured_programs
+    from cattorch.scratch.dsl import Program, set_var
 
     started, finish = threading.Event(), threading.Event()
 
@@ -498,7 +498,7 @@ def test_each_item_can_give_several_output_rows(tmp_path):
 
 def test_running_once_per_item_is_built_before_finalizing(tmp_path):
     from cattorch import CodegenConfig
-    from cattorch.util.scratch.archive import read_json
+    from cattorch.scratch.archive import read_json
 
     # Attention that reorders its batch runs once per item.
     layer = nn.TransformerEncoderLayer(8, 2, 16, dropout=0.0, batch_first=True).eval()

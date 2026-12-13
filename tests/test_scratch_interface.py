@@ -30,8 +30,8 @@ from cattorch import (
     RecurrentGenerationProgram, SentencePieceBPETokenizer, State, StateInput, StateUpdate,
     build_project, entrypoint, interface, transpile,
 )
-from cattorch.util.scratch.archive import PROJECT_JSON, read_archive
-from cattorch.util.scratch.globals import global_references
+from cattorch.scratch.archive import PROJECT_JSON, read_archive
+from cattorch.scratch.globals import global_references
 from sprite_helpers import SpriteEmulator, load_sprite
 from scratch_status import INTERRUPTED, OVERTAKEN
 
