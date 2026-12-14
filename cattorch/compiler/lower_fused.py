@@ -19,7 +19,8 @@ from cattorch.kernels.elementwise import (
     ARITHMETIC_EXPRESSION_KERNEL, PAIRED_LINEAR_SWIGLU_KERNEL, SWIGLU_KERNEL,
 )
 from cattorch.kernels.linear import (
-    CAUSAL_SCORE_KERNEL, QKV_LINEAR_KERNEL, linear_arguments, linear_instruction,
+    CAUSAL_SCORE_KERNEL, CAUSAL_VALUE_MATMUL_KERNEL, QKV_LINEAR_KERNEL, linear_arguments,
+    linear_instruction,
 )
 from cattorch.kernels.tensor import EMBEDDING_ADD_KERNEL
 
@@ -29,6 +30,8 @@ def lower_fusion(c: _Lowering, node) -> bool:
     graph, name = c.graph, node.name
     if name in graph.causal_score_fusions:
         lower_causal_score(c, node)
+    elif name in graph.causal_value_transposes:
+        lower_causal_value_transpose(c, node)
     elif name in graph.qkv_linear_fusions:
         lower_qkv_linear(c, node)
     elif name in graph.embedding_add_fusions:
@@ -78,6 +81,25 @@ def lower_causal_score(c: _Lowering, node) -> None:
     if scale_node is not None:
         c.scope.release_dependencies(scale_node)
     c.scope.release_dependencies(final_node)
+
+
+def lower_causal_value_transpose(c: _Lowering, node) -> None:
+    """Causal attention ``probs @ values`` written directly in ``[token, head, dim]`` order."""
+    transposed = c.graph.causal_value_transposes[node.name]
+    target_list = c.scope.get_list_for_node(transposed)
+    input_lists = c.resolve_args(node)
+    args = call_arguments(c, node.args, input_lists)
+    value_offset = c.graph.qkv_offsets.get(node.args[1].name, 0)
+    instruction = _kernel_instruction(
+        CAUSAL_VALUE_MATMUL_KERNEL,
+        target_list,
+        *args,
+        Argument("C_value_offset", torch.Size([]), value=value_offset),
+    )
+    instruction.options = {"transposed": True}
+    c.emit(instruction, input_lists, target_list)
+    c.scope.release_dependencies(node)
+    c.scope.release_dependencies(transposed)
 
 
 def lower_qkv_linear(c: _Lowering, node) -> None:
@@ -270,7 +292,6 @@ def lower_fused_linear(c: _Lowering, node) -> None:
         linear_arguments(args, input_lists, weight_shard_rows),
         interleaved=interleaved,
         epilogue=epilogue,
-        fast=c.graph.fast and c.graph.fast_config.activations,
     )
     c.emit(instruction, input_lists, target_list)
     c.scope.release_dependencies(node)

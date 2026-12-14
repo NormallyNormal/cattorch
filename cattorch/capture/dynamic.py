@@ -14,7 +14,7 @@ from cattorch.errors import UnsupportedModelError
 from cattorch.interface import (
     FORWARD, OK, entry_list, entry_procedure, input_name, output_name, state_list,
 )
-from cattorch.config.fast import FastConfig
+from cattorch.config.compression import CompressionConfig
 from cattorch.config.storage import StorageConfig
 from cattorch.programs.program import Input, Output, ProgramCall, StateInput, StateUpdate
 from cattorch.scratch.archive import read_json
@@ -26,73 +26,17 @@ from cattorch.results import BoundedDimension, TensorSpec
 _LONGEST_CHECKED = 1024
 
 
-def reproducible_export(*, optimization, quantization, fast_config=None, registry=None) -> bool:
+def reproducible_export(*, quantization, compression=None) -> bool:
     """Whether a length check can reproduce the export's numbers exactly.
 
     Storage precision, ``sig_figs`` and symmetric quantization change only
-    the stored values, which the reference model can hold too. Fast mode's
-    built-in approximations are reproduced by running the reference under
-    ``fast_reference`` (see there); its weight transforms, approximate
-    kernels from ``register_kernel``, and GPTQ's calibration over inputs it
-    has consumed can't be.
+    the stored values, which the reference model can hold too; structured
+    compression and GPTQ's calibration over inputs it has consumed can't be.
     """
     if quantization is not None and quantization.method != "symmetric":
         return False
-    if optimization == "exact":
-        return True
-    from cattorch.kernels.registry import default_registry
-
-    config = fast_config or FastConfig()
-    # The built-in approximate kernels are among those ``_FastReference``
-    # reproduces; only ones passed to the export aren't.
-    passed = set() if registry is None else (
-        registry._approximate_targets - default_registry()._approximate_targets
-    )
-    return not config.has_weight_transforms and not passed
-
-
-class _FastReference:
-    """Run PyTorch as fast mode's built-in kernels compute.
-
-    Fast mode replaces GELU with QuickGELU, ``x * sigmoid(1.702 x)``. Its
-    one-pass LayerNorm variance and its softmax without the maximum are the
-    same numbers in exact arithmetic, which a sprite's doubles come close
-    to, so only GELU changes here.
-    """
-
-    def __init__(self, fast_config):
-        self.active = fast_config.activations
-        self.mode = None
-
-    def __enter__(self):
-        if self.active:
-            from torch.utils._python_dispatch import TorchDispatchMode
-
-            class QuickGelu(TorchDispatchMode):
-                def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                    if func is torch.ops.aten.gelu.default:
-                        value = args[0]
-                        return value * torch.sigmoid(1.702 * value)
-                    return func(*args, **(kwargs or {}))
-
-            self.mode = QuickGelu()
-            self.mode.__enter__()
-        return self
-
-    def __exit__(self, *exc):
-        if self.mode is not None:
-            self.mode.__exit__(*exc)
-            self.mode = None
-        return False
-
-
-def fast_reference(optimization, fast_config):
-    """A context in which PyTorch computes as the export's kernels do."""
-    import contextlib
-
-    if optimization != "fast":
-        return contextlib.nullcontext()
-    return _FastReference(fast_config or FastConfig())
+    config = compression or CompressionConfig()
+    return not config.enabled
 
 
 # Tolerances for a sprite compared with a model holding its stored values,
@@ -241,8 +185,8 @@ def _beyond_baseline(found: float, baseline: float, length: int, base_length: in
 
 def check_lengths(
     model, flat_inputs, kwarg_names, spec, result, verify, example_kwargs, *,
-    optimization="exact", storage=None, quantization=None, sig_figs=None,
-    adapters=(), kernels=(), fast_config=None,
+    storage=None, quantization=None, sig_figs=None,
+    adapters=(), kernels=(), compression=None,
 ) -> None:
     """Compare the sprite with PyTorch at lengths other than the traced one.
 
@@ -250,11 +194,10 @@ def check_lengths(
     itself (``torch.arange(n)``, a position table, a reshape over it) is
     exported for one row only. Comparing at other lengths finds that. The
     sprite is compared with a copy of the model holding the values the
-    sprite stores, run as fast mode's kernels compute (see
-    ``reproducible_export``), and must match it at every length. An export
-    the check can't reproduce is compared with the model, taking the error
-    at the shortest length as the baseline (see ``_beyond_baseline``), so
-    weight transforms, approximate kernels and GPTQ don't trip the check.
+    sprite stores (see ``reproducible_export``), and must match it at every
+    length. An export the check can't reproduce is compared with the model,
+    taking the error at the shortest length as the baseline (see
+    ``_beyond_baseline``), so compression and GPTQ don't trip the check.
     """
     from cattorch.kernels.registry import default_registry
 
@@ -262,10 +205,7 @@ def check_lengths(
     lengths = _lengths(minimum, flat_inputs[index].shape[axis], maximum)
     positional = len(flat_inputs) - len(kwarg_names)
     registry = default_registry().for_export(adapters=adapters, kernels=kernels)
-    exact = reproducible_export(
-        optimization=optimization, quantization=quantization, fast_config=fast_config,
-        registry=registry,
-    )
+    exact = reproducible_export(quantization=quantization, compression=compression)
     reference = model
     if exact:
         reference = _stored_values_model(
@@ -278,24 +218,23 @@ def check_lengths(
         values[index] = varied_at_length(values[index], axis, length)
         keywords = dict(example_kwargs or {})
         keywords.update(zip(kwarg_names, values[positional:]))
-        with fast_reference(optimization if exact else "exact", fast_config):
-            tolerance = (
-                _exact_tolerance(reference, tuple(values[:positional]), keywords)
-                if exact else {"atol": math.inf, "rtol": math.inf}
+        tolerance = (
+            _exact_tolerance(reference, tuple(values[:positional]), keywords)
+            if exact else {"atol": math.inf, "rtol": math.inf}
+        )
+        # verify runs the model; a fresh copy each time keeps a forward
+        # that changes module state away from the caller's model and
+        # later runs.
+        try:
+            return verify(
+                copy.deepcopy(reference), tuple(values[:positional]), result,
+                example_kwargs=keywords or None, **tolerance,
             )
-            # verify runs the model; a fresh copy each time keeps a forward
-            # that changes module state away from the caller's model and
-            # later runs.
-            try:
-                return verify(
-                    copy.deepcopy(reference), tuple(values[:positional]), result,
-                    example_kwargs=keywords or None, **tolerance,
-                )
-            except UnsupportedModelError as error:
-                raise UnsupportedModelError(
-                    f"the export is checked at several lengths within the dynamic bounds, "
-                    f"and with {length} items along the dynamic dimension: {error}"
-                ) from error
+        except UnsupportedModelError as error:
+            raise UnsupportedModelError(
+                f"the export is checked at several lengths within the dynamic bounds, "
+                f"and with {length} items along the dynamic dimension: {error}"
+            ) from error
 
     def error(outcome):
         """The largest difference, and whether it is within tolerance."""
@@ -382,16 +321,13 @@ def _state_at_length(state, length: int) -> torch.Tensor:
 
 
 def _entry_reference(
-    model, program, registry, *, optimization, fast_config, quantization, storage, sig_figs,
+    model, program, registry, *, compression, quantization, storage, sig_figs,
     gptq_reference, gptq_report,
 ):
     """``(reference model, whether the check reproduces the export)``."""
     from cattorch.verify import _program_reference, round_as_stored
 
-    exact = reproducible_export(
-        optimization=optimization, quantization=quantization, fast_config=fast_config,
-        registry=registry,
-    )
+    exact = reproducible_export(quantization=quantization, compression=compression)
     if gptq_reference is not None:
         # The export's own copy, holding the weights GPTQ chose, rounded as
         # storage keeps them, as symmetric quantization's reference is.
@@ -400,10 +336,7 @@ def _entry_reference(
             reference, storage or StorageConfig(), quantization=quantization,
             sig_figs=sig_figs, report=gptq_report,
         )
-        return reference, reproducible_export(
-            optimization=optimization, quantization=None, fast_config=fast_config,
-            registry=registry,
-        )
+        return reference, reproducible_export(quantization=None, compression=compression)
     if quantization is not None and quantization.method != "symmetric":
         # Without the export's weights, the float model as storage keeps it.
         quantization = None
@@ -413,8 +346,8 @@ def _entry_reference(
 
 
 def check_entry_lengths(
-    model, program, result, *, adapters=(), optimization="exact", storage=None,
-    quantization=None, sig_figs=None, fast_config=None, kernels=(),
+    model, program, result, *, adapters=(), storage=None,
+    quantization=None, sig_figs=None, compression=None, kernels=(),
     gptq_reference=None, gptq_report=None,
 ) -> None:
     """Compare a program's entry points with PyTorch at lengths other than the traced one.
@@ -439,12 +372,11 @@ def check_entry_lengths(
 
     registry = default_registry().for_export(adapters=adapters, kernels=kernels)
     reference, exact = _entry_reference(
-        model, program, registry, optimization=optimization, fast_config=fast_config,
+        model, program, registry, compression=compression,
         quantization=quantization, storage=storage, sig_figs=sig_figs,
         gptq_reference=gptq_reference, gptq_report=gptq_report,
     )
     double = float64_copy(reference) if exact else None
-    computing = fast_reference(optimization if exact else "exact", fast_config)
     emulator = ScratchEmulator(read_json(result.path))
     states = {state.name: state for state in program.states}
 
@@ -467,7 +399,6 @@ def check_entry_lengths(
         with (
             _expert_family_context(registry.expert_families),
             _reading_stored_uses(replay.model, registry),
-            computing,
         ):
             leaves = replay.run(ProgramCall(entry.name, tuple(inputs)))
         return leaves, dict(replay.states)

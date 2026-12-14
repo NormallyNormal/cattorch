@@ -8,11 +8,14 @@ from cattorch.scratch.dsl import (
     add,
     append,
     change_var,
+    current_unroll_limit,
     div,
     item,
     mathop,
     mod,
     mul,
+    repeat,
+    set_var,
     static_unrolled_repeat,
     sub,
     var,
@@ -32,15 +35,55 @@ def tanh_of(value):
     return sub(div(2, add(1, mathop("e ^", mul(-2, value)))), 1)
 
 
-def quick_gelu_of(value):
-    """Fast mode's GELU: ``x * sigmoid(1.702 x)``."""
-    return mul(value, div(1, add(1, mathop("e ^", mul(-1.702, value)))))
-
-
 def tanh_gelu_inner(value):
     """``sqrt(2 / pi) * (x + 0.044715 x^3)``; tanh GELU is
     ``0.5 x (1 + tanh(inner))``."""
     return mul(0.7978845608028654, add(value, mul(0.044715, mul(mul(value, value), value))))
+
+
+def _batched_sum_statements(
+    count: int,
+    term_at,
+    *,
+    accumulator: str,
+    advances,
+    batch: int,
+):
+    """Sum ``count`` terms into ``accumulator`` in left-to-right order.
+
+    Each batch of ``batch`` terms executes one ``set_var`` and one index
+    update per running index instead of a ``change_var`` per MAC, while
+    preserving exact left-to-right float64 addition order.
+    """
+    if not isinstance(count, int):
+        if batch <= 1:
+            return (repeat(count, (change_var(accumulator, term_at(0)), *advances(1))),)
+        expr = var(accumulator)
+        for offset in range(batch):
+            expr = add(expr, term_at(offset))
+        return (
+            repeat(mathop("floor", div(count, batch)), (set_var(accumulator, expr), *advances(batch))),
+            repeat(mod(count, batch), (change_var(accumulator, term_at(0)), *advances(1))),
+        )
+    chunks, remainder = divmod(count, batch)
+    statements = []
+    if chunks:
+        expr = var(accumulator)
+        for offset in range(batch):
+            expr = add(expr, term_at(offset))
+        chunk_body = (set_var(accumulator, expr), *advances(batch))
+        if chunks == 1:
+            statements.extend(chunk_body if remainder else (set_var(accumulator, expr),))
+        else:
+            statements.append(repeat(chunks, chunk_body))
+    if remainder == 1:
+        statements.append(change_var(accumulator, term_at(0)))
+    elif remainder > 1:
+        expr = var(accumulator)
+        for offset in range(remainder):
+            expr = add(expr, term_at(offset))
+        statements.append(set_var(accumulator, expr))
+    return tuple(statements)
 
 
 def _unrolled_dot_statements(
@@ -50,30 +93,51 @@ def _unrolled_dot_statements(
     right_list: str,
     right_index: str,
     right_step: int,
-    factor: int = 4,
+    factor: int = 8,
 ):
-    """Build a partially unrolled dot product with no dead final increments."""
-    product = change_var(
-        "sum",
-        mul(
-            item(left_list, var("left_index")),
-            item(right_list, var(right_index)),
-        ),
-    )
-    advancing_step = (
-        product,
-        change_var("left_index", 1),
-        change_var(right_index, right_step),
-    )
-    final_step = (product,)
+    """Build a batched/unrolled dot product with no dead final increments."""
+    if inner <= 0:
+        return ()
+    batch = min(factor, current_unroll_limit(), inner)
+    if batch <= 1:
+        product = change_var(
+            "sum",
+            mul(
+                item(left_list, var("left_index")),
+                item(right_list, var(right_index)),
+            ),
+        )
+        advancing_step = (
+            product,
+            change_var("left_index", 1),
+            change_var(right_index, right_step),
+        )
+        return (static_unrolled_repeat(
+            inner,
+            advancing_step,
+            max_factor=1,
+            final_step=(product,),
+            priority=3,
+        ),)
 
-    return (static_unrolled_repeat(
+    def term_at(offset: int):
+        li = var("left_index") if offset == 0 else add(var("left_index"), offset)
+        ri = (
+            var(right_index) if offset == 0
+            else add(var(right_index), offset * right_step)
+        )
+        return mul(item(left_list, li), item(right_list, ri))
+
+    return _batched_sum_statements(
         inner,
-        advancing_step,
-        max_factor=factor,
-        final_step=final_step,
-        priority=3,
-    ),)
+        term_at,
+        accumulator="sum",
+        advances=lambda step: (
+            change_var("left_index", step),
+            change_var(right_index, step * right_step),
+        ),
+        batch=batch,
+    )
 
 
 def _unrolled_offset_dot_statements(
@@ -82,31 +146,91 @@ def _unrolled_offset_dot_statements(
     left_list: str,
     right_list: str,
     right_offset: str,
-    factor: int = 4,
+    factor: int = 8,
 ):
-    """Build a contiguous dot using ``right_offset + left_index`` addressing.
+    """Build a contiguous dot using ``right_offset + left_index`` addressing."""
+    if inner <= 0:
+        return ()
+    batch = min(factor, current_unroll_limit(), inner)
+    if batch <= 1:
+        product = change_var(
+            "sum",
+            mul(
+                item(left_list, var("left_index")),
+                item(right_list, add(var(right_offset), var("left_index"))),
+            ),
+        )
+        return (static_unrolled_repeat(
+            inner,
+            (product, change_var("left_index", 1)),
+            max_factor=1,
+            final_step=(product,),
+            priority=3,
+        ),)
 
-    Scratch executes an addition reporter more cheaply than a second variable
-    mutation in this hot loop.  The offset is established once per row/output,
-    while ``left_index`` is the only index changed for each multiply.
-    """
-    product = change_var(
-        "sum",
-        mul(
-            item(left_list, var("left_index")),
-            item(right_list, add(var(right_offset), var("left_index"))),
-        ),
-    )
-    advancing_step = (product, change_var("left_index", 1))
-    final_step = (product,)
+    def term_at(offset: int):
+        li = var("left_index") if offset == 0 else add(var("left_index"), offset)
+        return mul(
+            item(left_list, li),
+            item(right_list, add(var(right_offset), li)),
+        )
 
-    return (static_unrolled_repeat(
+    return _batched_sum_statements(
         inner,
-        advancing_step,
-        max_factor=factor,
-        final_step=final_step,
-        priority=3,
-    ),)
+        term_at,
+        accumulator="sum",
+        advances=lambda step: (change_var("left_index", step),),
+        batch=batch,
+    )
+
+
+def _chunked_index_statements(
+    count,
+    step_at,
+    *,
+    advances,
+    factor: int = 8,
+    advance_remainder: bool = False,
+):
+    """Run ``count`` steps in chunks of ``batch``, advancing pointers once per chunk."""
+    limit = min(factor, current_unroll_limit())
+    if isinstance(count, int):
+        if count <= 0:
+            return ()
+        batch = min(limit, count)
+        if batch <= 1:
+            if count == 1 and not advance_remainder:
+                return tuple(step_at(0))
+            step = (*step_at(0), *advances(1))
+            return (repeat(count, step),) if count > 1 else step
+        chunks, remainder = divmod(count, batch)
+        statements = []
+        if chunks:
+            need_advance = advance_remainder or chunks > 1 or remainder > 0
+            chunk_body = tuple(stmt for off in range(batch) for stmt in step_at(off))
+            if need_advance:
+                chunk_body = (*chunk_body, *advances(batch))
+            if chunks == 1:
+                statements.extend(chunk_body)
+            else:
+                statements.append(repeat(chunks, chunk_body))
+        if remainder:
+            statements.extend(stmt for off in range(remainder) for stmt in step_at(off))
+            if advance_remainder:
+                statements.extend(advances(remainder))
+        return tuple(statements)
+
+    if limit <= 1:
+        return (repeat(count, (*step_at(0), *advances(1))),)
+    chunk_body = (
+        *(stmt for off in range(limit) for stmt in step_at(off)),
+        *advances(limit),
+    )
+    tail_body = (*step_at(0), *advances(1))
+    return (
+        repeat(mathop("floor", div(count, limit)), chunk_body),
+        repeat(mod(count, limit), tail_body),
+    )
 
 
 def _unrolled_copy_statements(
@@ -117,14 +241,16 @@ def _unrolled_copy_statements(
     *,
     destination: str,
 ):
-    """Append a contiguous span with the browser-proven lightweight unroll."""
-    step = (
-        append(destination, item(source, var(index))),
-        change_var(index, 1),
+    """Append a contiguous span with one pointer update per chunk."""
+    return _chunked_index_statements(
+        count,
+        lambda offset: (
+            append(destination, item(source, add(var(index), offset) if offset else var(index))),
+        ),
+        advances=lambda step: (change_var(index, step),),
+        factor=factor,
+        advance_remainder=True,
     )
-    return (static_unrolled_repeat(
-        count, step, max_factor=factor, priority=1,
-    ),)
 
 
 def _static_unrolled_repeat(count: int, step, factor: int = 4):

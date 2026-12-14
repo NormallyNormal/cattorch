@@ -9,7 +9,6 @@ reads in rows and hands the instruction to ``c.emit``. The lowerings live in
 one for each node. ``_Lowering`` is everything they use of it.
 """
 
-from collections import Counter
 from typing import Protocol
 
 import torch
@@ -34,8 +33,6 @@ class _Lowering(Protocol):
     # values of the node they are named for.
     dynamic_lists: set[str]
     logical_sizes: dict[str, int]
-    # Operations lowered by an approximate kernel, counted for the result.
-    approximate: Counter[str]
 
     def resolve_name(self, arg_name: str) -> str:
         """The Scratch list holding the graph value ``arg_name``."""

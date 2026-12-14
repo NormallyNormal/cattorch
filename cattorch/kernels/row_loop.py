@@ -13,9 +13,10 @@ import contextlib
 import contextvars
 import dataclasses
 
+from cattorch.kernels.common import _chunked_index_statements
 from cattorch.scratch import dsl
 from cattorch.scratch.dsl import (
-    Program, add, append, clear, div, for_each, item, length, mul, repeat, set_var,
+    Program, add, append, clear, div, item, length, mul, repeat, set_var,
     change_var, var,
 )
 
@@ -85,19 +86,32 @@ def row_loop(program: Program, rows: dict[str, int], output: str, output_row: in
     for slot, size in rows.items():
         copies += [
             clear(private[slot]),
-            for_each(position, size, (
-                append(private[slot], item(slot, add(mul(var(row), size), var(position)))),
-            )),
+            set_var(position, add(mul(var(row), size), 1)),
+            *_chunked_index_statements(
+                size,
+                lambda off, src=slot, dst=private[slot]: (
+                    append(dst, item(src, add(var(position), off) if off else var(position))),
+                ),
+                advances=lambda step: (change_var(position, step),),
+                factor=8,
+            ),
         ]
+    out_copy = _chunked_index_statements(
+        output_row,
+        lambda off: (
+            append(output, item(private[output], add(var(position), off) if off else var(position))),
+        ),
+        advances=lambda step: (change_var(position, step),),
+        factor=8,
+    )
     loop = (
         clear(output),
         set_var(row, 0),
         repeat(div(length(first), first_size), (
             *copies,
             *body,
-            for_each(position, output_row, (
-                append(output, item(private[output], var(position))),
-            )),
+            set_var(position, 1),
+            *out_copy,
             change_var(row, 1),
         )),
     )

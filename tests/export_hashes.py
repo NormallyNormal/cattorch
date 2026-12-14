@@ -75,8 +75,8 @@ if __name__ == "__main__":
 
 import cattorch  # noqa: E402 - after the path is set
 from cattorch import (  # noqa: E402
-    BPETokenizer, CharTokenizer, CodegenConfig, EntryPoint, ExportProgram, FastConfig,
-    FastLayerConfig, GenerationProgram, Input, ModuleAdapter, Output, ProgramCall,
+    BPETokenizer, CharTokenizer, CodegenConfig, CompressionConfig, EntryPoint, ExportProgram,
+    GenerationProgram, Input, LayerCompressionConfig, ModuleAdapter, Output, ProgramCall,
     QuantizationConfig, QuantizationOverride, RecurrentGenerationProgram,
     SentencePieceBPETokenizer, State, StateInput, StateUpdate, StorageConfig, add_to_project,
     build_project, transpile, transpile_tokenizer,
@@ -332,12 +332,11 @@ class _Residual(nn.Module):
         return F.softmax(self.head(value), dim=-1)
 
 
-_plain("fast/default", _Residual, lambda: torch.randn(2, 32), optimization="fast")
 _plain(
-    "fast/pruned_low_rank", _Residual, lambda: torch.randn(2, 32), optimization="fast",
-    fast_config=FastConfig(
-        softmax=False, neuron_pruning=0.25, layers=FastLayerConfig(rank_ratio=0.5),
-        overrides={"head": FastLayerConfig(block_pruning=0.2)},
+    "compression/pruned_low_rank", _Residual, lambda: torch.randn(2, 32),
+    compression=CompressionConfig(
+        neuron_pruning=0.25, layers=LayerCompressionConfig(rank_ratio=0.5),
+        overrides={"head": LayerCompressionConfig(block_pruning=0.2)},
     ),
 )
 
@@ -805,7 +804,8 @@ _generation(
     "generation/multi_query", shared_models.NanoMQA, GenerationProgram(max_context=8),
 )
 _generation(
-    "generation/fast_float16", _nano(), GenerationProgram(max_context=8), optimization="fast",
+    "generation/compressed_float16", _nano(), GenerationProgram(max_context=8),
+    compression=CompressionConfig(layers=LayerCompressionConfig(rank_ratio=0.5)),
     storage=StorageConfig(precision="float16"),
 )
 

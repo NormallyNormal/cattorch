@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from cattorch.kernels.common import quick_gelu_of, sigmoid_of, tanh_gelu_inner, tanh_of
+from cattorch.kernels.common import sigmoid_of, tanh_gelu_inner, tanh_of
 from cattorch.kernels.elementwise import _erfc_statements
 from cattorch.scratch.dsl import (
     add, append, change_var, clear, div, gt, if_, if_else, item, lt, mathop, mod, mul, repeat,
@@ -41,8 +41,6 @@ class ExpertProgram:
     sizes: dict[str, int] = field(default_factory=dict)
     #: Variables only some expert programs need.
     extra_variables: list[str] = field(default_factory=list)
-    #: Operations lowered with fast mode's approximations, once per call.
-    approximated: list[str] = field(default_factory=list)
 
 
 def _expert_state_banks(family, captured, bank_lists):
@@ -75,7 +73,7 @@ def _expert_state_banks(family, captured, bank_lists):
     return banks
 
 
-def _unary(target, value, fast_activations):
+def _unary(target, value):
     if target == "aten.relu.default":
         return div(add(value, mathop("abs", value)), 2)
     if target == "aten.sigmoid.default":
@@ -85,17 +83,13 @@ def _unary(target, value, fast_activations):
     if target == "aten.tanh.default":
         return tanh_of(value)
     if target == "aten.gelu.default":
-        if fast_activations:
-            return quick_gelu_of(value)
         return mul(0.5, mul(value, add(1, tanh_of(tanh_gelu_inner(value)))))
     if target == "aten.neg.default":
         return mul(-1, value)
     raise ValueError(f"unsupported generic expert activation {target}")
 
 
-def expert_program(
-    family, bank_lists, *, fast_activations: bool = False, fast_layer_norm: bool = False,
-) -> ExpertProgram:
+def expert_program(family, bank_lists) -> ExpertProgram:
     """Lower ``family``'s expert template, reading its state from ``bank_lists``.
 
     Raises ``ValueError`` for an operation the expert executor can't run.
@@ -113,7 +107,6 @@ def expert_program(
     sizes = {"_expert input": math.prod(shapes[placeholder.name])}
     list_values = {}
     extra_variables = []
-    approximated: list[str] = []
 
     def tensor_name(argument):
         if argument.op == "get_attr":
@@ -414,16 +407,11 @@ def expert_program(
         }:
             source_name = materialized(node.args[0])
             size = math.prod(output_shape)
-            if target == "aten.gelu.default" and fast_activations:
-                approximated.append(target)
             approximate = (
                 node.args[1] if len(node.args) > 1
                 else node.kwargs.get("approximate", "none")
             )
-            if (
-                target == "aten.gelu.default" and approximate != "tanh"
-                and not fast_activations
-            ):
+            if target == "aten.gelu.default" and approximate != "tanh":
                 # 0.5 x (1 + erf(x / sqrt(2))) through erfc, as in the
                 # elementwise kernel: 1 + erf(z) is 2 - erfc(|z|) or erfc(|z|).
                 for name in ("expert gelu value", "expert gelu erfc"):
@@ -453,7 +441,7 @@ def expert_program(
                 set_var("expert index", 1),
                 repeat(size, (
                     append(output_name, _unary(
-                        target, item(source_name, var("expert index")), fast_activations,
+                        target, item(source_name, var("expert index")),
                     )),
                     change_var("expert index", 1),
                 )),
@@ -514,31 +502,7 @@ def expert_program(
                 set_var("expert mean", 0),
                 set_var("expert variance", 0),
             ]
-            if target == "aten.layer_norm.default" and fast_layer_norm:
-                approximated.append(target)
-            if target == "aten.layer_norm.default" and fast_layer_norm:
-                group_body.extend((
-                    set_var("expert index", 1),
-                    repeat(norm_size, (
-                        set_var(
-                            "expert centered",
-                            item(source, var("expert norm index")),
-                        ),
-                        change_var("expert mean", var("expert centered")),
-                        change_var("expert variance", mul(
-                            var("expert centered"), var("expert centered"),
-                        )),
-                        change_var("expert index", 1),
-                        change_var("expert norm index", 1),
-                    )),
-                    change_var("expert norm index", -norm_size),
-                    set_var("expert mean", div(var("expert mean"), norm_size)),
-                    set_var("expert variance", sub(
-                        div(var("expert variance"), norm_size),
-                        mul(var("expert mean"), var("expert mean")),
-                    )),
-                ))
-            elif target == "aten.layer_norm.default":
+            if target == "aten.layer_norm.default":
                 group_body.extend((
                     set_var("expert index", 1),
                     repeat(norm_size, (
@@ -551,34 +515,29 @@ def expert_program(
                     change_var("expert norm index", -norm_size),
                     set_var("expert mean", div(var("expert mean"), norm_size)),
                 ))
-            if not (target == "aten.layer_norm.default" and fast_layer_norm):
-                group_body.extend((
-                    set_var("expert index", 1),
-                    repeat(norm_size, (
-                        set_var(
-                            "expert centered",
-                            item(source, var("expert norm index"))
-                            if target == "aten.rms_norm.default"
-                            else sub(
-                                item(source, var("expert norm index")),
-                                var("expert mean"),
-                            ),
+            group_body.extend((
+                set_var("expert index", 1),
+                repeat(norm_size, (
+                    set_var(
+                        "expert centered",
+                        item(source, var("expert norm index"))
+                        if target == "aten.rms_norm.default"
+                        else sub(
+                            item(source, var("expert norm index")),
+                            var("expert mean"),
                         ),
-                        change_var("expert variance", mul(
-                            var("expert centered"), var("expert centered"),
-                        )),
-                        change_var("expert index", 1),
-                        change_var("expert norm index", 1),
+                    ),
+                    change_var("expert variance", mul(
+                        var("expert centered"), var("expert centered"),
                     )),
-                    change_var("expert norm index", -norm_size),
-                ))
+                    change_var("expert index", 1),
+                    change_var("expert norm index", 1),
+                )),
+                change_var("expert norm index", -norm_size),
+            ))
             group_body.extend((
                 set_var("expert scale", div(1, mathop("sqrt", add(
-                    (
-                        var("expert variance")
-                        if target == "aten.layer_norm.default" and fast_layer_norm
-                        else div(var("expert variance"), norm_size)
-                    ),
+                    div(var("expert variance"), norm_size),
                     epsilon,
                 )))),
                 set_var("expert index", 1),
@@ -621,7 +580,6 @@ def expert_program(
         result = result[0]
     return ExpertProgram(
         tuple(statements), tensor_name(result), declared, list_values, sizes, extra_variables,
-        approximated,
     )
 
 

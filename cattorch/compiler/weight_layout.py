@@ -194,19 +194,14 @@ class _WeightLayout:
         """
 
         graph = self.graph
-        registry, fast, config = graph.registry, graph.fast, graph.fast_config
-        linear = registry.kernel("aten.linear.default", fast=fast, config=config)
-        embedding = registry.kernel("aten.embedding.default", fast=fast, config=config)
+        registry, compression = graph.registry, graph.compression
+        linear = registry.kernel("aten.linear.default")
+        embedding = registry.kernel("aten.embedding.default")
         interleaving = (
             # Weight pruning owns the Linear's layout.
-            not (fast and config.layers.enabled)
+            not compression.layers.enabled
             and getattr(linear, "kernel", None) is LINEAR_KERNEL
-            and embedding
-            is default_registry().kernel(
-                "aten.embedding.default",
-                fast=fast,
-                config=config,
-            )
+            and embedding is default_registry().kernel("aten.embedding.default")
         )
 
         def interleavable(tensor):
@@ -277,7 +272,7 @@ class _WeightLayout:
         weight = self.graph.resolve_weight(node.args[1].name)
         if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
             return input_lists, (), False
-        if self.graph.fast and self.graph.fast_config.layers.enabled:
+        if self.graph.compression.layers.enabled:
             # Structured pruning owns this weight's layout and sparse metadata;
             # low-rank replacement may also rewrite the surrounding graph.
             return input_lists, (), False

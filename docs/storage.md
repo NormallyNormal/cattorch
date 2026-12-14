@@ -22,7 +22,7 @@ inference faster, because inference uses the decoded weights.
 Start with the default float32 storage and run `verify`. Try float16 next. For
 a large model, compare symmetric Q6, symmetric Q4, and GPTQ Q4 on
 representative data. Fewer bits give a smaller sprite and can lower model
-quality. Lossy storage stays lossy with `optimization="exact"`.
+quality. Lossy storage stays lossy regardless of compression.
 
 ## Examples
 
@@ -345,11 +345,11 @@ use.
 ## Significant-figure rounding
 
 `sig_figs=N` rounds stored values to N significant figures before encoding.
-It is lossy and works in either optimization mode.
+It is lossy.
 
 When trying several lossy options (storage precision, quantization, `sig_figs`,
-fast mode), test each one on its own before combining them, so you can tell
-which one causes a drop in accuracy.
+pruning/low-rank compression), test each one on its own before combining them, so
+you can tell which one causes a drop in accuracy.
 
 ## Preserve processor costumes
 

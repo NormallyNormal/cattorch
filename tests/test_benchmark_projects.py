@@ -14,12 +14,16 @@ def _stage_list(emulator, name):
 
 
 def test_a_paired_benchmark_records_each_repeat(tmp_path):
+    from cattorch import CompressionConfig, LayerCompressionConfig
+
     path = build_paired_benchmark(
-        nn.Linear(3, 2).eval(), torch.randn(2, 3), tmp_path / "paired.sb3", warmups=1, repeats=3,
+        nn.Linear(3, 2).eval(), torch.randn(2, 3), tmp_path / "paired.sb3",
+        compression=CompressionConfig(layers=LayerCompressionConfig(block_pruning=0.5)),
+        warmups=1, repeats=3,
     )
     emulator = ProjectEmulator(path)
     emulator.green_flag()
-    for name in ("cattorch exact timings", "cattorch fast timings"):
+    for name in ("cattorch baseline timings", "cattorch compressed timings"):
         timings = _stage_list(emulator, name)
         assert len(timings) == 3 and all(float(value) >= 0 for value in timings)
 
@@ -32,7 +36,7 @@ def test_a_suite_records_each_case_and_variant(tmp_path):
     emulator = ProjectEmulator(path)
     emulator.green_flag()
     results = _stage_list(emulator, "cattorch benchmark results")
-    assert [entry.split(":")[0] for entry in results] == ["first exact", "first fast"]
+    assert [entry.split(":")[0] for entry in results] == ["first forward"]
     assert all(float(entry.split(": ")[1]) >= 0 for entry in results)
 
 

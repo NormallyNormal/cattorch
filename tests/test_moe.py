@@ -7,11 +7,11 @@ import torch
 import torch.nn as nn
 
 from cattorch import (
-    CodegenConfig, FastConfig, FastLayerConfig, QuantizationConfig, transpile,
+    CodegenConfig, CompressionConfig, LayerCompressionConfig, QuantizationConfig, transpile,
     verify,
 )
 from cattorch.storage.quantization import quantize_model
-from cattorch.models.fast import prepare_fast_model
+from cattorch.models.compression import prepare_compressed_model
 from cattorch.kernels.registry import default_registry
 from cattorch.experimental import (
     ExpertFamily, RoutingScores, SparseMoE, StackedSwiGLUMoE, select_routes,
@@ -270,9 +270,9 @@ def test_generic_expert_rejects_path_scoped_topology_transform(tmp_path):
     ).eval()
     try:
         transpile(
-            model, torch.ones(1, 2), tmp_path / "invalid-fast-moe",
-            optimization="fast", fast_config=FastConfig(overrides={
-                "expert_family": FastLayerConfig(rank=1),
+            model, torch.ones(1, 2), tmp_path / "invalid-compressed-moe",
+            compression=CompressionConfig(overrides={
+                "expert_family": LayerCompressionConfig(rank=1),
             }),
         )
     except ValueError as error:
@@ -509,7 +509,7 @@ def test_gptq_observes_selected_expert_banks_and_down_activations():
     assert any(name.startswith("down_weight") for name in names)
 
 
-def test_fast_neuron_pruning_reduces_stacked_swiglu_work():
+def test_neuron_pruning_reduces_stacked_swiglu_work():
     torch.manual_seed(9)
     model = StackedSwiGLUMoE(
         torch.randn(2, 4),
@@ -517,7 +517,7 @@ def test_fast_neuron_pruning_reduces_stacked_swiglu_work():
         torch.randn(2, 8, 4),
         torch.randn(2, 4, 8),
     ).eval()
-    transformed = prepare_fast_model(model, FastConfig(neuron_pruning=0.5))
+    transformed = prepare_compressed_model(model, CompressionConfig(neuron_pruning=0.5))
 
     assert transformed is not model
     assert transformed.gate_weight.shape == (2, 4, 4)

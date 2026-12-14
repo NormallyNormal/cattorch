@@ -1,4 +1,4 @@
-"""Configuration and export-time model transforms for ``optimization='fast'``."""
+"""Export-time structured pruning and low-rank weight factorization."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import math
 import torch
 import torch.nn as nn
 from torch.fx import GraphModule, Tracer
-from cattorch.config.fast import FastConfig, FastLayerConfig
+from cattorch.config.compression import CompressionConfig, LayerCompressionConfig
 from cattorch.errors import UnsupportedModelError, warn
 from cattorch.models.experts import ExpertFamily, StackedSwiGLUMoE, _BankedSparseMoE
 
@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 
 
 def _selected_rank(
-    weight: torch.Tensor, policy: FastLayerConfig, where: str = "the model",
+    weight: torch.Tensor, policy: LayerCompressionConfig, where: str = "the model",
 ) -> int | None:
     matrix = weight.flatten(1)
     full_rank = min(matrix.shape)
@@ -30,8 +30,8 @@ def _selected_rank(
         return None
     if rank >= full_rank:
         warn(
-            f"{where} was exported without its low-rank factorization: rank {rank} is not "
-            f"below the weight's full rank {full_rank}, so it would change nothing"
+            f"{where} was exported without its low-rank factorization at rank {rank}, "
+            f"which is not below the weight's full rank {full_rank} and would change nothing"
         )
         return None
     return rank
@@ -141,7 +141,7 @@ def _replacement_drops(model: nn.Module, path: str) -> str | None:
 
 def _kept_warning(transform: str, path: str, reason: str) -> str:
     name = repr(path) if path else "the model"
-    return f"fast mode left {name} without {transform}: {reason}"
+    return f"compression left {name} without {transform}: {reason}"
 
 
 def _prune_linear_blocks(weight: torch.Tensor, fraction: float) -> torch.Tensor:
@@ -186,9 +186,9 @@ def _prune_matmul_blocks(weight: torch.Tensor, fraction: float) -> torch.Tensor:
     return result
 
 
-def prepare_fast_matmul_weights(
+def prepare_compressed_matmul_weights(
     weight: torch.Tensor,
-    policy: FastLayerConfig,
+    policy: LayerCompressionConfig,
 ) -> tuple[torch.Tensor, ...]:
     """Prepare one or two ``[K, N]`` matrices for a static-RHS matmul."""
     if weight.ndim != 2:
@@ -249,7 +249,7 @@ class _ModelUses:
     """
 
     def __init__(self, model: nn.Module, methods: tuple[str, ...]):
-        class _FastTransformTracer(Tracer):
+        class _TransformTracer(Tracer):
             def is_leaf_module(self, module, qualified_name):
                 if isinstance(module, _BankedSparseMoE):
                     return True
@@ -259,7 +259,7 @@ class _ModelUses:
         self.foreign: set[str] = set()
         owners = {name for name, _ in model.named_modules()}
         for method in dict.fromkeys(methods):
-            tracer = _FastTransformTracer()
+            tracer = _TransformTracer()
             tracer.traced_func_name = method
             graph = GraphModule(model, tracer.trace(model)).graph
             for node in graph.nodes:
@@ -290,7 +290,7 @@ def _model_uses(model: nn.Module, methods: tuple[str, ...]) -> tuple[_ModelUses 
 def _skipped_warning(transform: str, paths: tuple[str, ...]) -> str:
     names = " and ".join(f"{path!r}" for path in paths)
     return (
-        f"fast mode left {names} without {transform}: the model also reads "
+        f"compression left {names} without {transform}: the model also reads "
         f"{'their' if len(paths) > 1 else 'its'} parameters directly, outside "
         f"{'those modules' if len(paths) > 1 else 'the module'}, and those reads "
         "must keep the original values"
@@ -391,7 +391,7 @@ def _prune_sequential_neurons(model: nn.Module, fraction: float, uses: _ModelUse
         setattr(up_parent, up_name, new_up)
         setattr(down_parent, down_name, new_down)
         log.info(
-            "Fast pruned MLP hidden width %d -> %d at %s/%s",
+            "Compressed MLP hidden width %d -> %d at %s/%s",
             up.out_features, keep_count, up_path, down_path,
         )
 
@@ -438,27 +438,26 @@ def _prune_stacked_swiglu_neurons(
             requires_grad=module.down_weight.requires_grad,
         )
         log.info(
-            "Fast pruned stacked SwiGLU hidden width %d -> %d at %s",
+            "Compressed stacked SwiGLU hidden width %d -> %d at %s",
             hidden, keep_count, name or "<root>",
         )
 
 
-def prepare_fast_model(
-    model: nn.Module, config: FastConfig, *, methods: tuple[str, ...] = ("forward",),
+def prepare_compressed_model(
+    model: nn.Module, config: CompressionConfig, *, methods: tuple[str, ...] = ("forward",),
 ) -> nn.Module:
-    """Return an independently transformed model for fast export.
+    """Return an independently transformed model for compressed export.
 
     ``methods`` are the methods the export runs, such as a program's entry
     points: a module whose parameters any of them reads directly is left
     untransformed, with a warning.
     """
-    if not config.has_weight_transforms:
+    if not config.enabled:
         return model
 
     # Generic expert templates are compiled once against fixed bank geometry.
-    # Kernel-level approximations remain valid, but changing hidden widths or
-    # replacing a template Linear with a low-rank Sequential would invalidate
-    # every expert-major stride.
+    # Changing hidden widths or replacing a template Linear with a low-rank
+    # Sequential would invalidate every expert-major stride.
     expert_prefixes = tuple(
         name or "<root>" for name, module in model.named_modules()
         if isinstance(module, ExpertFamily)
@@ -468,8 +467,7 @@ def prepare_fast_model(
         for name in config.overrides for prefix in expert_prefixes
     ):
         raise ValueError(
-            "fast weight overrides can't change topology inside a generic "
-            "ExpertFamily; approximate kernels remain available"
+            "compression overrides can't change topology inside a generic ExpertFamily"
         )
 
     transformed = copy.deepcopy(model)
@@ -477,7 +475,7 @@ def prepare_fast_model(
     if config.neuron_pruning:
         if uses is None:
             raise UnsupportedModelError(
-                "FastConfig(neuron_pruning=...) finds Linear, activation, Linear chains "
+                "CompressionConfig(neuron_pruning=...) finds Linear, activation, Linear chains "
                 "with torch.fx symbolic tracing, which can't trace this model "
                 f"({untraceable}); export it with neuron_pruning=0"
             )
@@ -489,7 +487,7 @@ def prepare_fast_model(
         unknown = sorted(set(config.overrides) - {"<root>"})
         if unknown:
             raise ValueError(
-                f"unknown or ineligible fast module override(s): {', '.join(unknown)}"
+                f"unknown or ineligible compression override(s): {', '.join(unknown)}"
             )
         policy = config.policy_for("<root>")
         rank = _selected_rank(transformed.weight, policy)
@@ -521,7 +519,7 @@ def prepare_fast_model(
     known_names = {name for name, _ in eligible}
     unknown = sorted(set(config.overrides) - known_names)
     if unknown:
-        raise ValueError(f"unknown or ineligible fast module override(s): {', '.join(unknown)}")
+        raise ValueError(f"unknown or ineligible compression override(s): {', '.join(unknown)}")
 
     # Modules replaced by their low-rank factors, which keep their paths;
     # quantization overrides name the model's own parameters through them.
@@ -558,12 +556,12 @@ def prepare_fast_model(
                 parent = transformed.get_submodule(parent_name) if parent_name else transformed
                 setattr(parent, child_name, replacement)
                 factorized.append(name)
-                log.info("Fast factorized %s at rank %d", name, rank)
+                log.info("Compressed %s at rank %d", name, rank)
         target = replacement if replacement is not None else module
         _apply_pruning(target, policy.block_pruning)
         if policy.block_pruning:
             log.info(
-                "Fast pruned %.1f%% of Scratch blocks in %s", policy.block_pruning * 100, name,
+                "Pruned %.1f%% of Scratch blocks in %s", policy.block_pruning * 100, name,
             )
     if factorized:
         transformed._cattorch_replaced_modules = {
@@ -572,7 +570,7 @@ def prepare_fast_model(
         }
     if unchecked:
         warn(
-            "fast mode couldn't check whether the model reads the weights of "
+            "compression couldn't check whether the model reads the weights of "
             f"{', '.join(repr(name) for name in unchecked)} directly, outside those "
             f"modules, because torch.fx can't trace it ({untraceable}); any such "
             "read uses the block-pruned weights too"

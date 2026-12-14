@@ -7,12 +7,12 @@ import math
 import operator
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Callable, Literal
+from typing import Callable
 
 import torch
 
 from cattorch.errors import UnsupportedModelError, UnsupportedOperationError
-from cattorch.config.fast import FastConfig
+from cattorch.config.compression import CompressionConfig
 from cattorch.capture.frontend import (
     FALLBACK_META, CapturedGraph, capture_model,
 )
@@ -283,8 +283,7 @@ class _GraphInfo:
     aliases: dict            # node_name → source_name for no-op ops
     split_meta: dict         # split_node_name → (input_shape, split_size, dim)
     generated_weights: dict  # node_name → tensor
-    fast: bool
-    fast_config: FastConfig
+    compression: CompressionConfig
     generation: _GenerationInfo
     linear_fusions: dict[str, "_LinearEpilogue"]
     paired_swiglu_fusions: dict
@@ -300,9 +299,7 @@ class _GraphInfo:
     registry: OperatorRegistry
     dynamic_axes: dict[str, int]
     dynamic_bounds: dict[str, tuple[str, int, int]]
-    # Operations a fusion approximates in fast mode, such as exact GELU in a
-    # linear epilogue.
-    approximate_fusions: tuple[str, ...] = ()
+    causal_value_transposes: dict = field(default_factory=dict)
     # Nodes whose one-row kernel runs once per row of a runtime extent.
     row_loops: frozenset[str] = frozenset()
     # Operations running a kernel passed to the export; the compiler's own
@@ -630,12 +627,12 @@ def _returns_alias_node(node) -> bool:
 
 
 def _reject_unsupported_variants(
-    nodes, generated_weights, registry, fast, fast_config, dynamic_axes, resolve_weight,
+    nodes, generated_weights, registry, dynamic_axes, resolve_weight,
 ) -> None:
 
     # Reject valid ATen variants whose extra arguments the Scratch kernels do
     # not implement.  Silently discarding these options is much worse than an
-    # explicit unsupported-operation error in exact mode.
+    # explicit unsupported-operation error.
     for node in nodes:
         if node.op != "call_function" or node.name in generated_weights:
             continue
@@ -646,8 +643,7 @@ def _reject_unsupported_variants(
         detail = (
             None if aten_op in {"aten.matmul.default", "aten.mm.default", "aten.bmm.default"}
             else registry.validate(
-                node, fast=fast, config=fast_config, dynamic_axes=dynamic_axes,
-                resolve_weight=resolve_weight,
+                node, dynamic_axes=dynamic_axes, resolve_weight=resolve_weight,
             )
         )
         if detail is not None:
@@ -698,8 +694,7 @@ def _prepare_graph(
     model,
     example_inputs,
     *,
-    optimization: Literal["exact", "fast"] = "exact",
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     generation: _GenerationSpec | None = None,
     _registry: OperatorRegistry | None = None,
     dynamic_inputs: dict[int, tuple[str, int, int]] | None = None,
@@ -713,15 +708,14 @@ def _prepare_graph(
     static values, name inputs, record aliases, validate, match fusions,
     then name generation caches.
     """
-    fast = optimization == "fast"
-    fast_config = fast_config or FastConfig()
+    compression = compression or CompressionConfig()
     registry = _registry or default_registry()
     from cattorch.models.experts import _expert_family_context
     with _expert_family_context(registry.expert_families):
         captured = _captured or capture_model(
             model, example_inputs, example_kwargs=example_kwargs,
         )
-    protected = registry.replaced_targets(fast=fast, config=fast_config)
+    protected = registry.replaced_targets()
     _normalize_graph(captured.graph, protected, _dynamic_placeholders(captured, dynamic_inputs))
     if generation is not None:
         # The wrapper tracks the length, so the step module's position
@@ -735,7 +729,7 @@ def _prepare_graph(
     runtime_axes = _propagate_runtime_axes(
         captured, list(captured.graph.nodes), dynamic_inputs or {},
         model=model, example_inputs=example_inputs, example_kwargs=example_kwargs,
-        registry=registry, fast=fast, fast_config=fast_config,
+        registry=registry,
     )
     nodes = list(captured.graph.nodes)
     node_order = {node.name: index for index, node in enumerate(nodes)}
@@ -757,10 +751,10 @@ def _prepare_graph(
     )
     aliases, split_meta = _aliases_and_splits(nodes, generated_weights, runtime_axes.axes)
     _reject_unsupported_variants(
-        nodes, generated_weights, registry, fast, fast_config, runtime_axes.axes, resolve_weight,
+        nodes, generated_weights, registry, runtime_axes.axes, resolve_weight,
     )
     fusions = _Fusions(protected=protected)
-    _match_linear_epilogues(fusions, nodes, node_order, generated_weights, fast, fast_config)
+    _match_linear_epilogues(fusions, nodes, node_order, generated_weights)
     _match_swiglu(fusions, nodes, node_order)
     _match_embedding_adds(fusions, nodes)
     _match_elementwise_chains(fusions, nodes, runtime_axes.row_loops)
@@ -778,11 +772,9 @@ def _prepare_graph(
         aliases=aliases,
         split_meta=split_meta,
         generated_weights=generated_weights,
-        fast=fast,
-        fast_config=fast_config,
+        compression=compression,
         generation=_generation_caches(nodes, generation, example_inputs),
         linear_fusions=fusions.linear,
-        approximate_fusions=tuple(fusions.approximate),
         protected=protected,
         row_loops=frozenset(runtime_axes.row_loops),
         paired_swiglu_fusions=fusions.paired_swiglu,
@@ -794,6 +786,7 @@ def _prepare_graph(
         causal_score_fusions=fusions.causal_scores,
         causal_softmaxes=fusions.causal_softmaxes,
         causal_value_matmuls=fusions.causal_value_matmuls,
+        causal_value_transposes=fusions.causal_value_transposes,
         fused_nodes=fusions.fused_nodes,
         fusion_records=fusion_records,
         registry=registry,
@@ -841,8 +834,7 @@ def _validate_lowering_operations(graph: _GraphInfo) -> None:
             raise _unsupported_operation(node)
         if node.name not in graph.causal_value_matmuls:
             detail = graph.registry.validate(
-                node, fast=graph.fast, config=graph.fast_config,
-                dynamic_axes=graph.dynamic_axes, resolve_weight=graph.resolve_weight,
+                node, dynamic_axes=graph.dynamic_axes, resolve_weight=graph.resolve_weight,
             )
             if detail is not None:
                 raise _unsupported_operation(node, detail)

@@ -413,7 +413,7 @@ def test_emulator_enforces_vanilla_scratch_list_item_limit(monkeypatch):
     assert emulator.lists["values"] == [1, 2]
 
 
-def test_float16_storage_is_explicitly_lossy_in_exact_mode(tmp_path):
+def test_float16_storage_is_explicitly_lossy(tmp_path):
     torch.manual_seed(41)
     model = TinyLinear().eval()
     value = torch.randn(2, 3)
@@ -422,7 +422,6 @@ def test_float16_storage_is_explicitly_lossy_in_exact_mode(tmp_path):
         model,
         value,
         str(path),
-        optimization="exact",
         storage=StorageConfig(precision="float16"),
     )
     sprite = load_sprite(path.with_suffix(".sprite3"))

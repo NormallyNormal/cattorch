@@ -302,9 +302,8 @@ def test_runtime_extent_can_move_through_transpose(tmp_path):
     assert emulator.lists["cattorch read values"] == rows.transpose(0, 1).flatten().tolist()
 
 
-@pytest.mark.parametrize("optimization", ["exact", "fast"])
 @pytest.mark.parametrize("moved_axis", [False, True])
-def test_append_state_softmax_uses_runtime_rows(tmp_path, optimization, moved_axis):
+def test_append_state_softmax_uses_runtime_rows(tmp_path, moved_axis):
     class Reader(nn.Module):
         def read(self, rows):
             value = rows.transpose(0, 1) if moved_axis else rows
@@ -318,15 +317,13 @@ def test_append_state_softmax_uses_runtime_rows(tmp_path, optimization, moved_ax
             returns=(Output("values"),),
         ),),
     )
-    artifact = transpile(model, program, tmp_path / "softmax", optimization=optimization)
+    artifact = transpile(model, program, tmp_path / "softmax")
     spec = artifact.entrypoints[0].outputs[0]
     runtime = BoundedDimension("rows", 0, 4)
     assert spec.shape == ((2, runtime, 3) if moved_axis else (runtime, 2, 3))
     emulator = load_emulator(artifact)
     for count in (0, 1, 3, 4, 0):
-        rows = torch.arange(count * 6, dtype=torch.float32).reshape(count, 2, 3) / 3
-        if optimization == "exact":
-            rows += 1000  # Stable softmax must handle large logits.
+        rows = torch.arange(count * 6, dtype=torch.float32).reshape(count, 2, 3) / 3 + 1000
         emulator.lists["cattorch state rows"] = rows.flatten().tolist()
         emulator.run_procedure("cattorch read")
         assert emulator.variables["cattorch status"] == "ok"

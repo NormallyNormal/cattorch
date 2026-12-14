@@ -74,16 +74,6 @@ def test_masks_biases_and_sinks_generate_with_a_cache(tmp_path, kind):
 
 
 @torch.no_grad()
-def test_alibi_with_the_fast_kernel(tmp_path):
-    torch.manual_seed(1)
-    model = MaskedLM("alibi").eval()
-    result = transpile(
-        model, GenerationProgram(max_context=12), tmp_path / "fast", optimization="fast",
-    )
-    prefill_and_decode(SpriteEmulator(load_sprite(result.path)), model, [3, 1, 4], [1, 5])
-
-
-@torch.no_grad()
 def test_huggingface_sliding_window_model_generates(tmp_path):
     transformers = pytest.importorskip("transformers")
     torch.manual_seed(2)

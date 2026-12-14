@@ -48,7 +48,6 @@ from typing import Callable
 import torch
 
 from cattorch.errors import warn
-from cattorch.config.fast import FastConfig
 from cattorch.scratch.dsl import Program, Statement
 
 
@@ -165,9 +164,6 @@ class KernelContext:
         self.sources: dict[str, str] = {}
         #: The names of the arguments the call passed, in order.
         self.argument_names: tuple[str, ...] = ()
-        # Operations the library's own kernels lowered approximately, for
-        # ``TranspileResult.approximate_operations``.
-        self.approximated: list[str] = []
 
     @classmethod
     def from_arguments(
@@ -335,7 +331,7 @@ _KERNELS_USED: ContextVar[set[int] | None] = ContextVar("cattorch_kernels_used",
 
 
 @contextmanager
-def warn_unused_kernels(kernels, *, fast: bool):
+def warn_unused_kernels(kernels):
     """Warn, after the export succeeds, about each of ``kernels`` it never ran."""
     used: set[int] = set()
     token = _KERNELS_USED.set(used)
@@ -346,12 +342,9 @@ def warn_unused_kernels(kernels, *, fast: bool):
     for kernel in kernels:
         if id(kernel) in used:
             continue
-        if kernel.approximate and not fast:
-            reason = "an approximate kernel runs only with optimization='fast'"
-        else:
-            reason = f"the model has no {kernel.target_name} call for it to lower"
         warn(
-            f"the kernel passed for {kernel.target_name} was not used: {reason}",
+            f"the kernel passed for {kernel.target_name} was not used: "
+            f"the model has no {kernel.target_name} call for it to lower",
             stacklevel=4,
         )
 
@@ -369,17 +362,12 @@ class Kernel:
     ``name`` titles the generated program; it must not include per-layer data.
     ``validator`` receives the same context and returns ``None`` to accept
     the call or a reason, which is raised as ``UnsupportedOperationError``.
-    An ``approximate`` kernel is used only with ``optimization="fast"``; an
-    exact one replaces the exact kernel. ``fast_flag`` (internal) also ties an
-    approximate kernel to a ``FastConfig`` flag.
     """
 
     target: object
     emit: Callable[[KernelContext], tuple[Statement, ...]]
     name: str | None = None
     validator: Callable[[KernelContext], str | None] | None = None
-    fast_flag: str | None = None
-    approximate: bool = False
     #: Names of the positional arguments, for an internal target with no
     #: PyTorch schema to name them.
     arguments: tuple[str, ...] = ()
@@ -396,16 +384,10 @@ class Kernel:
         object.__setattr__(self, "target", target)
         if not callable(self.emit):
             raise TypeError("kernel emit must be callable")
-        if not isinstance(self.approximate, bool):
-            raise TypeError(f"kernel approximate must be True or False, not {self.approximate!r}")
         if self.validator is not None and not callable(self.validator):
             raise TypeError("kernel validator must be callable or None")
         if not self.target_name:
             raise ValueError("kernel target must be non-empty")
-        if self.fast_flag is not None and not hasattr(FastConfig(), self.fast_flag):
-            raise ValueError(f"unknown FastConfig flag {self.fast_flag!r}")
-        if self.fast_flag is not None:
-            object.__setattr__(self, "approximate", True)
 
     @property
     def target_name(self) -> str:
@@ -510,18 +492,13 @@ def _kernel_instruction(kernel: Kernel, output, *args, options=None):
     return instruction
 
 
-def active_kernel_targets(kernels, *, fast: bool, config: FastConfig) -> frozenset[str]:
+def active_kernel_targets(kernels) -> frozenset[str]:
     """The operations ``kernels``, or kernels attached to declared operations,
-    lower in this mode; tracing keeps them whole."""
+    lower; tracing keeps them whole."""
     from cattorch.kernels.custom_ops import DECLARED
 
     attached = [kernel for operation in DECLARED.values() for kernel in operation.kernels]
-    return frozenset(
-        kernel.target_name for kernel in (*kernels, *attached)
-        if not kernel.approximate or (
-            fast and (kernel.fast_flag is None or bool(getattr(config, kernel.fast_flag)))
-        )
-    )
+    return frozenset(kernel.target_name for kernel in (*kernels, *attached))
 
 
 def validate_kernels(kernels) -> tuple[Kernel, ...]:

@@ -27,8 +27,7 @@ transpile(
     output_path,
     *,
     name=None,
-    optimization="exact",
-    fast_config=None,
+    compression=None,
     storage=None,
     quantization=None,
     calibration=None,
@@ -49,8 +48,7 @@ Export a `torch.nn.Module` as a Scratch `.sprite3` file.
 | `example_inputs` | What the sprite is called with: a tensor or tuple of tensors for `forward`, an `ExportProgram`, a `GenerationProgram`, or a `RecurrentGenerationProgram`. `None` takes it from the model's [markers](markers.md). Anything else, such as a dict (pass keyword arguments with `example_kwargs`), raises `TypeError`. |
 | `output_path` | Destination file. `.sprite3` is appended unless the path already ends in it (in any case), and missing parent directories are created. A path that names no file (empty, ending in a separator, only an extension such as `.sprite3`, or an existing directory) raises `ValueError`. The same rule applies to every function that writes a file, with its own suffix. |
 | `name` | Scratch sprite display name. Defaults to the destination filename stem. |
-| `optimization` | `"exact"` (default) or `"fast"`. See [optimization modes](optimization.md). |
-| `fast_config` | A `FastConfig`; valid only with `optimization="fast"`. |
+| `compression` | A `CompressionConfig` for structured pruning and low-rank factorization. Lossy. |
 | `storage` | A `StorageConfig` for weight compression and float precision. |
 | `quantization` | A `QuantizationConfig` for symmetric or GPTQ integer weights. |
 | `calibration` | GPTQ calibration data, read once, in the form the export is called with: an iterable of tensors or tensor tuples for tensor inputs, of `ProgramCall`s for an `ExportProgram`, and of `[1, length]` token tensors for a generation program. Required with `method="gptq"` and invalid without it. |
@@ -327,18 +325,15 @@ All names are Scratch names.
 Configuration classes are immutable dataclasses. Invalid values raise an
 error when the object is created.
 
-### `FastConfig`
+### `CompressionConfig`
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `activations` | `True` | Use QuickGELU in place of exact and tanh GELU. |
-| `layer_norm` | `True` | Compute LayerNorm variance in one pass. |
-| `softmax` | `True` | Skip max subtraction in softmax. |
 | `neuron_pruning` | `0.0` | Fraction in `[0, 1)` of hidden units to remove from Linear → activation → Linear paths and `StackedSwiGLUMoE` experts. Finding the paths needs a model `torch.fx` can trace symbolically; one it can't raises `UnsupportedModelError`. |
-| `layers` | `FastLayerConfig()` | Weight transforms applied to every eligible layer. |
-| `overrides` | `{}` | Per-module `FastLayerConfig`s, keyed by module name, that replace `layers` for that module. |
+| `layers` | `LayerCompressionConfig()` | Weight transforms applied to every eligible layer. |
+| `overrides` | `{}` | Per-module `LayerCompressionConfig`s, keyed by module name, that replace `layers` for that module. |
 
-### `FastLayerConfig`
+### `LayerCompressionConfig`
 
 | Field | Default | Meaning |
 |---|---:|---|
@@ -349,7 +344,7 @@ error when the object is created.
 A low-rank transform is skipped for a layer, with a warning, when it
 wouldn't reduce the number of multiplications or its rank isn't below the
 weight's full rank (where it would change nothing). See
-[optimization modes](optimization.md#weight-transforms).
+[model optimization and compression](optimization.md#weight-transforms).
 
 ### `GenerationProgram`
 
@@ -488,7 +483,6 @@ Fields shared by every sprite result:
 | `broadcasts` | The messages that run the sprite: `NAME init`, `NAME forward`, `NAME prepare for save`. Each call ends by broadcasting its message followed by ` complete`. |
 | `quantization` | A `QuantizationReport`, or `None`. |
 | `fallback_operations` | Operations that have no kernel of their own and ran as PyTorch's decomposition into simpler operations, as `(operation, calls)` pairs such as `("aten.mish.default", 2)`. These usually run slower than a dedicated kernel would, and `warnings` names them too. Calls that depend only on weights are computed at export and aren't listed. |
-| `approximate_operations` | The operations that used an approximate kernel in fast mode, the same way. |
 
 ### `GenerationResult`
 
@@ -503,13 +497,13 @@ Fields shared by every sprite result:
 | `vocabulary_size` | The number of token IDs the sprite accepts. |
 | `top_k` | The number of largest logits listed, or `None`. |
 | `broadcasts` | `NAME init`, `NAME reset`, `NAME prefill`, `NAME decode` and `NAME prepare for save`. |
-| `quantization`, `fallback_operations`, `approximate_operations` | As for `TranspileResult`. |
+| `quantization`, `fallback_operations` | As for `TranspileResult`. |
 
 ### `ProgramResult`
 
 `ArtifactResult` plus `entrypoints` (an `EntryPointResult` per entry point),
 `states` (a `StateResult` per state), `broadcasts` (the messages that run it: `NAME ENTRY` per entry point, then `NAME init`, `NAME reset` and `NAME prepare for save`), and
-`quantization`, `fallback_operations` and `approximate_operations` as for a
+`quantization` and `fallback_operations` as for a
 `TranspileResult`, summed over the entry points.
 
 ### `EntryPointResult`
@@ -552,16 +546,14 @@ Fields shared by every sprite result:
 | `max_rel_error` | Largest relative difference. |
 | `mean_abs_error` | Mean absolute difference. |
 | `worst_index` | Zero-based flattened index of the largest absolute error, or `None` for an empty result. |
-| `approximate_operations` | The export's `approximate_operations`, when `verify` was given its result. Approximate kernels explain small differences. |
 
 If the sprite returns the wrong number of values, `passed` is `False` and the
 error fields are infinite; no exception is raised.
 
 ### `MultiOutputVerifyResult`
 
-`passed`, true only if every output passes; `outputs`, a tuple with one
-`VerifyResult` per output in export order; and `approximate_operations`, as
-for `VerifyResult`.
+`passed`, true only if every output passes, and `outputs`, a tuple with one
+`VerifyResult` per output in export order.
 
 ### `ProgramVerifyResult` and `ProgramCallVerifyResult`
 
@@ -617,10 +609,10 @@ Each builder writes an `.sb3` project (adding the suffix as `transpile`'s
 its `Path`. Timing happens when you run the project in Scratch; read the
 results with `analyze_benchmark`. Every builder takes `repeats` (the timed
 calls per variant), `warmups` (untimed calls first), and the export options
-of `transpile`: `fast_config`, `storage`, `quantization`, `calibration` (a
+of `transpile`: `compression`, `storage`, `quantization`, `calibration` (a
 list, since every variant is exported), `sig_figs`, `codegen`, `adapters` and
 `kernels`. A project's public names are its results lists
-(`cattorch exact timings`, `cattorch fast timings`,
+(`cattorch baseline timings`, `cattorch compressed timings`,
 `cattorch benchmark results` and `cattorch storage sizes`) and the stage
 variables `cattorch benchmark repeats`, `cattorch benchmark warmups` and
 `cattorch benchmark comparison`; everything else is internal. See
@@ -632,34 +624,35 @@ builder writes each.
 ```text
 build_paired_benchmark(
     model, example_inputs, output_path, *,
-    repeats=7, warmups=2, fast_config=None, storage=None, quantization=None,
+    repeats=7, warmups=2, compression=None, storage=None, quantization=None,
     calibration=None, sig_figs=None, codegen=None, adapters=(), kernels=(),
 ) -> Path
 ```
 
-Time one model in exact and fast mode, alternating, recording each call in
-the `cattorch exact timings` and `cattorch fast timings` lists.
+Time one model with and without `compression`, alternating, recording each call in
+the `cattorch baseline timings` and `cattorch compressed timings` lists.
 
 ### `build_benchmark_suite`
 
 ```text
 build_benchmark_suite(
     cases, output_path, *,
-    repeats=100, warmups=0, fast_config=None, storage=None, quantization=None,
+    repeats=100, warmups=0, compression=None, storage=None, quantization=None,
     calibration=None, sig_figs=None, codegen=None, adapters=(), kernels=(),
 ) -> Path
 ```
 
 Each case is `(name, model, example_inputs)`, or
-`(name, model, example_inputs, fast_config)` to set fast mode options for that
-case, timed in exact and fast mode. Names must be unique.
+`(name, model, example_inputs, compression)` to set a `CompressionConfig` for
+that case, comparing `baseline` and `compressed` when any case uses compression
+or `forward` otherwise. Names must be unique.
 
 ### `build_generation_benchmark_suite`
 
 ```text
 build_generation_benchmark_suite(
     cases, output_path, *,
-    repeats=16, warmups=0, fast_config=None, storage=None, quantization=None,
+    repeats=16, warmups=0, compression=None, storage=None, quantization=None,
     calibration=None, sig_figs=None, codegen=None, adapters=(), kernels=(),
 ) -> Path
 ```
@@ -677,7 +670,7 @@ a cache.
 ```text
 build_storage_benchmark_suite(
     cases, output_path, *,
-    repeats=10, warmups=0, fast_config=None, sig_figs=None, codegen=None,
+    repeats=10, warmups=0, compression=None, sig_figs=None, codegen=None,
     adapters=(), kernels=(),
 ) -> Path
 ```

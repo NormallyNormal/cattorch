@@ -15,7 +15,7 @@ from cattorch import interface
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import warn
 from cattorch.config.export_options import validate_export_options, validate_model_and_inputs
-from cattorch.config.fast import FastConfig
+from cattorch.config.compression import CompressionConfig
 from cattorch.config.storage import StorageConfig
 from cattorch.config.quantization import QuantizationConfig
 from cattorch.programs.program import GenerationProgram, RecurrentGenerationProgram
@@ -41,8 +41,8 @@ from cattorch.projects.benchmark_analysis import (  # noqa: F401  (1.0.0 names o
     StorageBenchmarkVariant, analyze_benchmark,
 )
 from cattorch.projects.benchmark_analysis import (
-    COMPARISON, EXACT_TIMINGS, FAST_TIMINGS, REPEATS, STORAGE_SIZES, STORAGE_VARIANTS,
-    SUITE_RESULTS, WARMUPS,
+    BASELINE_TIMINGS, COMPARISON, COMPRESSED_TIMINGS, REPEATS,
+    STORAGE_SIZES, STORAGE_VARIANTS, SUITE_RESULTS, WARMUPS,
 )
 from cattorch.models.markers import resolved_generation_method
 from cattorch.models.huggingface_recurrent import adapt_recurrent_model
@@ -53,7 +53,7 @@ _SAVED_INPUT = "_cattorch benchmark saved {}"
 _PROMPT = "_cattorch benchmark prompt {}"
 _COPY_INDEX = "_cattorch benchmark copy index"
 # The sprites of a paired benchmark.
-_PAIRED_NAMES = {"exact": "cattorch exact", "fast": "cattorch fast"}
+_PAIRED_NAMES = {"baseline": "cattorch baseline", "compressed": "cattorch compressed"}
 
 
 def _input_values(sprite_name: str, example_inputs: tuple[torch.Tensor, ...]) -> dict:
@@ -153,17 +153,17 @@ def _timed(label: str) -> object:
 
 
 def _paired_statements(warmups: int, repeats: int) -> list:
-    """Alternate the exact and fast sprites, recording each forward's time."""
-    exact = broadcast_and_wait(interface.message(_PAIRED_NAMES["exact"], interface.FORWARD))
-    fast = broadcast_and_wait(interface.message(_PAIRED_NAMES["fast"], interface.FORWARD))
+    """Alternate the baseline and compressed sprites, recording each forward's time."""
+    baseline = broadcast_and_wait(interface.message(_PAIRED_NAMES["baseline"], interface.FORWARD))
+    compressed = broadcast_and_wait(interface.message(_PAIRED_NAMES["compressed"], interface.FORWARD))
     statements = [
-        clear(EXACT_TIMINGS), clear(FAST_TIMINGS),
-        repeat(warmups, (exact, fast)),
+        clear(BASELINE_TIMINGS), clear(COMPRESSED_TIMINGS),
+        repeat(warmups, (baseline, compressed)),
     ]
     for index in range(repeats):
         order = (
-            ((exact, EXACT_TIMINGS), (fast, FAST_TIMINGS)) if index % 2 == 0
-            else ((fast, FAST_TIMINGS), (exact, EXACT_TIMINGS))
+            ((baseline, BASELINE_TIMINGS), (compressed, COMPRESSED_TIMINGS)) if index % 2 == 0
+            else ((compressed, COMPRESSED_TIMINGS), (baseline, BASELINE_TIMINGS))
         )
         for call, timings in order:
             statements += [reset_timer(), call, append(timings, timer())]
@@ -243,7 +243,7 @@ def _normalise_inputs(
 
 
 def _export_options(
-    *, fast_config=None, storage=None, quantization=None, calibration=None, sig_figs=None,
+    *, compression=None, storage=None, quantization=None, calibration=None, sig_figs=None,
     codegen=None, adapters=(), kernels=(),
 ) -> dict:
     """The ``transpile`` options every benchmark builder takes, checked once.
@@ -252,18 +252,16 @@ def _export_options(
     must be a sequence that can be read again, such as a list.
     """
     validate_export_options(
-        storage=storage, quantization=quantization, sig_figs=sig_figs, codegen=codegen,
-        adapters=adapters, calibration=calibration,
+        compression=compression, storage=storage, quantization=quantization, sig_figs=sig_figs,
+        codegen=codegen, adapters=adapters, calibration=calibration,
     )
-    if fast_config is not None and not isinstance(fast_config, FastConfig):
-        raise TypeError("fast_config must be a FastConfig")
     if calibration is not None and iter(calibration) is calibration:
         raise TypeError(
             "a benchmark exports each case more than once, so calibration= must be a "
             "list or another sequence that can be read again, not an iterator"
         )
     return dict(
-        fast_config=fast_config, storage=storage, quantization=quantization,
+        compression=compression, storage=storage, quantization=quantization,
         calibration=calibration, sig_figs=sig_figs, codegen=codegen,
         adapters=tuple(adapters), kernels=tuple(kernels),
     )
@@ -278,8 +276,8 @@ def _check_counts(repeats: int, warmups: int) -> None:
 
 
 def _export_variant(
-    model, example_inputs, base: Path, *, name: str, optimization: str, options: dict,
-    extra_kernels=(),
+    model, example_inputs, base: Path, *, name: str, options: dict,
+    use_compression: bool = True, extra_kernels=(),
 ) -> tuple[dict, dict[str, bytes]]:
     """Export one variant of a case as the sprite ``name`` and load it.
 
@@ -287,10 +285,10 @@ def _export_variant(
     keeps the name.
     """
     options = dict(options)
-    if optimization != "fast":
-        options.pop("fast_config")
+    if not use_compression:
+        options.pop("compression", None)
     options["kernels"] = (*options["kernels"], *extra_kernels)
-    transpile(model, example_inputs, str(base), name=name, optimization=optimization, **options)
+    transpile(model, example_inputs, str(base), name=name, **options)
     return read_archive(base.with_suffix(".sprite3"))
 
 
@@ -315,7 +313,7 @@ def build_benchmark_suite(
     *,
     repeats: int = 100,
     warmups: int = 0,
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     storage: StorageConfig | None = None,
     quantization: QuantizationConfig | None = None,
     calibration=None,
@@ -324,25 +322,26 @@ def build_benchmark_suite(
     adapters=(),
     kernels=(),
 ) -> Path:
-    """Bundle exact-versus-fast benchmarks of several models into one Scratch project.
+    """Bundle benchmarks of several models into one Scratch project.
 
     ``cases`` contains ``(name, model, example_inputs)`` tuples; an optional
-    fourth item is that case's ``FastConfig``, replacing ``fast_config``.
-    Each case is exported twice, with ``optimization="exact"`` and
-    ``"fast"``, and the other options are ``transpile``'s. On the green
-    flag each variant is initialized, run ``warmups`` times, then timed over
+    fourth item is that case's ``CompressionConfig``, replacing ``compression``.
+    When ``compression`` or any per-case ``CompressionConfig`` is given, each
+    case is exported as ``baseline`` (uncompressed) and ``compressed``;
+    otherwise each case is exported once as ``forward``. On the green flag
+    each variant is initialized, run ``warmups`` times, then timed over
     ``repeats`` forwards, and recorded as ``"<name> <variant>: <seconds>"``
     in the ``cattorch benchmark results`` stage list. Timing happens entirely
     in stock Scratch; read the results with ``analyze_benchmark``.
     """
     options = _export_options(
-        fast_config=fast_config, storage=storage, quantization=quantization,
+        compression=compression, storage=storage, quantization=quantization,
         calibration=calibration, sig_figs=sig_figs, codegen=codegen, adapters=adapters,
         kernels=kernels,
     )
     return _build_suite(
-        cases, output_path, (("exact", "exact", ()), ("fast", "fast", ())),
-        repeats=repeats, warmups=warmups, options=options, per_case_fast_config=True,
+        cases, output_path, None,
+        repeats=repeats, warmups=warmups, options=options, per_case_compression=True,
     )
 
 
@@ -353,7 +352,7 @@ def build_kernel_benchmark(
     *,
     repeats: int = 100,
     warmups: int = 0,
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     storage: StorageConfig | None = None,
     quantization: QuantizationConfig | None = None,
     calibration=None,
@@ -368,49 +367,59 @@ def build_kernel_benchmark(
     call the kernel's operation. Each runs once as cattorch would export it
     and once with ``kernel`` added to ``kernels``, and the project reports
     both as ``"<name> builtin"`` and ``"<name> kernel"``, timed as
-    ``build_benchmark_suite`` times them. An approximate kernel, or a
-    ``fast_config``, compares them in fast mode. Read the timings with
+    ``build_benchmark_suite`` times them. Read the timings with
     ``analyze_benchmark``.
     """
     options = _export_options(
-        fast_config=fast_config, storage=storage, quantization=quantization,
+        compression=compression, storage=storage, quantization=quantization,
         calibration=calibration, sig_figs=sig_figs, codegen=codegen, adapters=adapters,
         kernels=kernels,
     )
-    optimization = "fast" if kernel.approximate or fast_config is not None else "exact"
     return _build_suite(
         cases, output_path,
-        (("builtin", optimization, ()), ("kernel", optimization, (kernel,))),
-        repeats=repeats, warmups=warmups, options=options, per_case_fast_config=False,
+        (("builtin", True, ()), ("kernel", True, (kernel,))),
+        repeats=repeats, warmups=warmups, options=options, per_case_compression=False,
     )
 
 
 def _build_suite(
-    cases, output_path, variants, *, repeats, warmups, options, per_case_fast_config,
+    cases, output_path, variants, *, repeats, warmups, options, per_case_compression,
 ) -> Path:
     _check_counts(repeats, warmups)
     cases = list(cases)
     if not cases:
         raise ValueError("at least one benchmark case is required")
-    sizes = {3, 4} if per_case_fast_config else {3}
+    sizes = {3, 4} if per_case_compression else {3}
     normalized_cases = []
+    any_compression = options.get("compression") is not None
     for case in cases:
         if not isinstance(case, tuple) or len(case) not in sizes:
             raise ValueError(
                 "benchmark cases are (name, model, example_inputs)"
-                + (" or (name, model, example_inputs, fast_config)" if per_case_fast_config else "")
+                + (
+                    " or (name, model, example_inputs, compression)"
+                    if per_case_compression else ""
+                )
                 + " tuples"
             )
         name, model, raw_inputs = case[:3]
         case_options = dict(options)
         if len(case) == 4:
-            if case[3] is not None and not isinstance(case[3], FastConfig):
-                raise TypeError("a case's fourth item must be a FastConfig")
-            case_options["fast_config"] = case[3]
+            if case[3] is not None and not isinstance(case[3], CompressionConfig):
+                raise TypeError("a case's fourth item must be a CompressionConfig")
+            case_options["compression"] = case[3]
+            if case[3] is not None:
+                any_compression = True
         normalized_cases.append((
             name, model, _normalise_inputs(model, raw_inputs, f"case {name!r}: "), case_options,
         ))
     _check_names([case[0] for case in normalized_cases])
+    if variants is None:
+        variants = (
+            (("baseline", False, ()), ("compressed", True, ()))
+            if any_compression
+            else (("forward", False, ()),)
+        )
     output_path = output_file(output_path, ".sb3")
 
     project = _Project()
@@ -420,11 +429,11 @@ def _build_suite(
         temp = Path(temp_dir)
         for index, (name, model, example_inputs, case_options) in enumerate(normalized_cases):
             controller_case = {"name": name}
-            for variant, optimization, extra_kernels in variants:
+            for variant, use_compression, extra_kernels in variants:
                 sprite_name = f"{name} {variant}"
                 sprite, sprite_assets = _export_variant(
                     model, example_inputs, temp / f"case_{index}_{variant}", name=sprite_name,
-                    optimization=optimization, options=case_options,
+                    use_compression=use_compression, options=case_options,
                     extra_kernels=extra_kernels,
                 )
                 project.add(sprite, sprite_assets, _input_values(sprite_name, example_inputs))
@@ -434,11 +443,12 @@ def _build_suite(
             controller_cases.append(controller_case)
 
     results_id = project.stage_list(SUITE_RESULTS)
+    comparison = variants[-1][0] if len(variants) > 1 else None
     project.finish(
         _suite_statements(
             controller_cases, repeats, warmups, tuple(variant for variant, _, _ in variants),
         ),
-        _stage_settings(repeats, warmups, variants[-1][0]),
+        _stage_settings(repeats, warmups, comparison),
     )
     return project.write(
         output_path, "Benchmark suite", monitors=[_results_monitor(results_id, SUITE_RESULTS, [])],
@@ -483,7 +493,7 @@ def build_generation_benchmark_suite(
     *,
     repeats: int = 16,
     warmups: int = 0,
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     storage: StorageConfig | None = None,
     quantization: QuantizationConfig | None = None,
     calibration=None,
@@ -502,13 +512,12 @@ def build_generation_benchmark_suite(
     ``max_context`` must hold them all. The ``stateless`` variant exports the
     model's method (for a recurrent program, its ``reference``) on the prompt
     plus one token and times ``repeats`` forwards, the work each new token
-    costs without a cache. The other options are ``transpile``'s, with
-    ``optimization="fast"`` when ``fast_config`` is given. Read the results
-    with ``analyze_benchmark``.
+    costs without a cache. The other options are ``transpile``'s. Read the
+    results with ``analyze_benchmark``.
     """
     _check_counts(repeats, warmups)
     options = _export_options(
-        fast_config=fast_config, storage=storage, quantization=quantization,
+        compression=compression, storage=storage, quantization=quantization,
         calibration=calibration, sig_figs=sig_figs, codegen=codegen, adapters=adapters,
         kernels=kernels,
     )
@@ -537,7 +546,6 @@ def build_generation_benchmark_suite(
     output_path = output_file(output_path, ".sb3")
     project = _Project()
     controller_cases = []
-    optimization = "fast" if fast_config is not None else "exact"
 
     with tempfile.TemporaryDirectory() as temp_dir:
         temp = Path(temp_dir)
@@ -551,12 +559,12 @@ def build_generation_benchmark_suite(
             # export's own message.
             cached, cached_assets = _export_variant(
                 model, program, temp / f"generation_{index}_cached", name=cached_name,
-                optimization=optimization, options=options,
+                options=options,
             )
             stateless, stateless_assets = _export_variant(
                 _generation_baseline(model, program, tokens), (tokens,),
                 temp / f"generation_{index}_stateless", name=stateless_name,
-                optimization=optimization, options=options,
+                options=options,
             )
             project.add(stateless, stateless_assets, _input_values(stateless_name, (tokens,)))
             controller["stateless"] = _calls(
@@ -596,7 +604,7 @@ def build_storage_benchmark_suite(
     *,
     repeats: int = 10,
     warmups: int = 0,
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     sig_figs: int | None = None,
     codegen: CodegenConfig | None = None,
     adapters=(),
@@ -610,15 +618,13 @@ def build_storage_benchmark_suite(
     decodes from saved storage, then ``warmups`` untimed and ``repeats``
     timed forwards, and lists each sprite's size in the
     ``cattorch storage sizes`` stage list. The other options are
-    ``transpile``'s, with ``optimization="fast"`` when ``fast_config`` is
-    given. Read the results with ``analyze_benchmark``.
+    ``transpile``'s. Read the results with ``analyze_benchmark``.
     """
     _check_counts(repeats, warmups)
     options = _export_options(
-        fast_config=fast_config, sig_figs=sig_figs, codegen=codegen, adapters=adapters,
+        compression=compression, sig_figs=sig_figs, codegen=codegen, adapters=adapters,
         kernels=kernels,
     )
-    optimization = "fast" if fast_config is not None else "exact"
     cases = list(cases)
     if not cases:
         raise ValueError("at least one storage benchmark case is required")
@@ -653,7 +659,7 @@ def build_storage_benchmark_suite(
                 base = temp / f"storage_{index}_{variant}"
                 sprite_name = f"{name} {variant}"
                 sprite, sprite_assets = _export_variant(
-                    model, example_inputs, base, name=sprite_name, optimization=optimization,
+                    model, example_inputs, base, name=sprite_name,
                     options={
                         **options, "storage": variant_storage,
                         "quantization": variant_quantization,
@@ -704,7 +710,7 @@ def build_paired_benchmark(
     *,
     repeats: int = 7,
     warmups: int = 2,
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     storage: StorageConfig | None = None,
     quantization: QuantizationConfig | None = None,
     calibration=None,
@@ -713,19 +719,19 @@ def build_paired_benchmark(
     adapters=(),
     kernels=(),
 ) -> Path:
-    """Create an exact-versus-fast project of one model, to run on scratch.mit.edu.
+    """Create a baseline-versus-compressed project of one model, to run on scratch.mit.edu.
 
-    The model is exported with ``optimization="exact"`` and ``"fast"``, and
+    The model is exported once without ``compression`` and once with it, and
     the other options are ``transpile``'s. On the green flag both run
     ``warmups`` times, then alternate for ``repeats`` timed forwards each,
-    recorded one by one in the ``cattorch exact timings`` and
-    ``cattorch fast timings`` stage lists. Read them with
+    recorded one by one in the ``cattorch baseline timings`` and
+    ``cattorch compressed timings`` stage lists. Read them with
     ``analyze_benchmark``, which reports the median and a bootstrap
     interval of the speedup.
     """
     _check_counts(repeats, warmups)
     options = _export_options(
-        fast_config=fast_config, storage=storage, quantization=quantization,
+        compression=compression, storage=storage, quantization=quantization,
         calibration=calibration, sig_figs=sig_figs, codegen=codegen, adapters=adapters,
         kernels=kernels,
     )
@@ -735,14 +741,16 @@ def build_paired_benchmark(
     project = _Project()
     with tempfile.TemporaryDirectory() as temp_dir:
         temp = Path(temp_dir)
-        for variant in ("exact", "fast"):
+        for variant, use_compression in (("baseline", False), ("compressed", True)):
             name = _PAIRED_NAMES[variant]
             sprite, assets = _export_variant(
-                model, example_inputs, temp / variant, name=name, optimization=variant,
-                options=options,
+                model, example_inputs, temp / variant, name=name,
+                use_compression=use_compression, options=options,
             )
             project.add(sprite, assets, _input_values(name, example_inputs))
-    for list_name in (EXACT_TIMINGS, FAST_TIMINGS):
+    for list_name in (BASELINE_TIMINGS, COMPRESSED_TIMINGS):
         project.stage_list(list_name)
-    project.finish(_paired_statements(warmups, repeats), _stage_settings(repeats, warmups, "fast"))
+    project.finish(
+        _paired_statements(warmups, repeats), _stage_settings(repeats, warmups, "compressed"),
+    )
     return project.write(output_path, "Paired benchmark")

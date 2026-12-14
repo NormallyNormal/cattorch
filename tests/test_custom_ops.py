@@ -41,14 +41,14 @@ def blend(x: Tensor, y: Tensor, weights: list[float]) -> Tensor:
 
 
 @op
-def rough_sigmoid(x: Tensor) -> Tensor:
+def scaled_sigmoid(x: Tensor) -> Tensor:
     return torch.sigmoid(x)
 
 
-@rough_sigmoid.kernel(approximate=True)
-def _emit_rough(ctx):
+@scaled_sigmoid.kernel
+def _emit_scaled_sigmoid(ctx):
     value, out = ctx.inputs["x"], ctx.output.list
-    index = ctx.temp_var("rough_index")
+    index = ctx.temp_var("scaled_index")
     return (
         clear(out),
         set_var(index, 1),
@@ -71,8 +71,7 @@ class Uses(nn.Module):
 
     def forward(self, x, y):
         return (
-            squash(self.linear(x), 0.5) + blend(x, y, [2.0, -1.0])
-            + rough_sigmoid(x) + passthrough(y)
+            squash(self.linear(x), 0.5) + blend(x, y, [2.0, -1.0]) + passthrough(y)
         )
 
 
@@ -93,14 +92,6 @@ def test_an_attached_kernel_is_used_and_others_trace_their_eager_function(tmp_pa
     fallbacks = dict(result.fallback_operations)
     assert "cattorch_test.blend.default" in fallbacks
     assert str(squash.operator) not in fallbacks
-    assert result.approximate_operations == ()
-
-
-def test_an_approximate_kernel_applies_in_fast_mode(tmp_path):
-    torch.manual_seed(0)
-    model, inputs = Uses().eval(), (torch.randn(2, 3), torch.randn(2, 3))
-    result = transpile(model, inputs, tmp_path / "fast", optimization="fast")
-    assert result.approximate_operations == ((str(rough_sigmoid.operator), 1),)
 
 
 def test_check_kernel_takes_a_declared_operation():

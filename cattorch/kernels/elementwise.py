@@ -10,6 +10,7 @@ from cattorch.scratch.dsl import (
     append,
     change_var,
     clear,
+    current_unroll_limit,
     div,
     eq,
     gt,
@@ -31,9 +32,9 @@ from cattorch.scratch.dsl import (
 
 from cattorch.kernels.common import (
     _broadcast_index,
+    _chunked_index_statements,
     _static_unrolled_repeat,
     argument_at,
-    quick_gelu_of,
     sigmoid_of,
     tanh_gelu_inner,
     tanh_of,
@@ -212,68 +213,74 @@ class _Elementwise:
             self.size = length(dynamic[0].list)
             if per_value != 1:
                 self.size = mul(self.size, per_value)
+        self._declared_maps: set[str] = set()
 
     def _is_nary(self):
         return self.op in _WHERE or (
             (self.op in _BINARY or self.op in _SELECT) and _is_tensor(self.args[1])
         )
 
-    def operand(self, position, map_name):
-        """Expression for argument ``position`` at the current output index."""
+    def operand(self, position, map_name, *, index=None):
+        """Expression for argument ``position`` at ``index``."""
         argument = self.args[position]
         if not _is_tensor(argument):
             return argument
+        idx = var("index") if index is None else index
         if argument.dynamic_axis is not None and tuple(argument.shape) == tuple(self.output_shape):
             # One item may trace as one value; the list grows with the length.
-            return item(argument.list, var("index"))
-        index, values = _broadcast_index(argument.shape, self.output_shape, map_name)
-        if values is not None:
+            return item(argument.list, idx)
+        mapped, values = _broadcast_index(argument.shape, self.output_shape, map_name, index=idx)
+        if values is not None and map_name not in self._declared_maps:
             self.ctx.static_list(map_name, values)
-        return item(argument.list, index)
+            self._declared_maps.add(map_name)
+        return item(argument.list, mapped)
 
-    def emit(self, *, fast: bool = False):
+    def emit(self):
         ctx, op = self.ctx, self.op
+        out = ctx.output.list
         if op in _BINARY:
             ctx.temp_var("index")
-            expression = self._binary()
-            out = ctx.output.list
-            iteration = (append(out, expression), change_var("index", 1))
+            def step_at(idx):
+                return (append(out, self._binary(idx)),)
         else:
             for name in ("index", "value", "inner"):
                 ctx.temp_var(name)
-            if op in _SELECT:
-                setup, output = self._select()
-            elif op in _WHERE:
-                setup, output = self._where()
-            elif fast and op == "aten.gelu.default":
-                setup, output = (), append(
-                    ctx.output.list, quick_gelu_of(item(self.args[0].list, var("index"))),
-                )
-            else:
-                setup, output = self._unary()
-            out = ctx.output.list
-            iteration = (*setup, output, change_var("index", 1))
+            def step_at(idx):
+                if op in _SELECT:
+                    setup, output = self._select(idx)
+                elif op in _WHERE:
+                    setup, output = self._where(idx)
+                else:
+                    setup, output = self._unary(idx)
+                return (*setup, output)
 
-        if not isinstance(self.size, int):
-            traversal = (set_var("index", 1), repeat(self.size, iteration))
-        elif op in {"aten.gelu.default", "aten.erf.default", "aten.lgamma.default"}:
-            # GELU's large reporter tree regressed when unrolled, but the
-            # palette-hidden official loop still removes one index mutation.
-            traversal = (for_each("index", self.size, iteration[:-1]),)
+        heavy_for_each = (
+            isinstance(self.size, int)
+            and op in {"aten.gelu.default", "aten.erf.default", "aten.lgamma.default"}
+        )
+        if heavy_for_each:
+            # GELU/erf/lgamma's large reporter trees regressed when unrolled,
+            # while the palette-hidden loop removes one index mutation.
+            traversal = (for_each("index", self.size, step_at(var("index"))),)
         else:
             lightweight = op in _BINARY or op in {
                 "aten.neg.default", "aten.relu.default", "aten.leaky_relu.default",
             }
             traversal = (
                 set_var("index", 1),
-                *_static_unrolled_repeat(self.size, iteration, factor=8 if lightweight else 4),
+                *_chunked_index_statements(
+                    self.size,
+                    lambda offset: step_at(add(var("index"), offset) if offset else var("index")),
+                    advances=lambda step: (change_var("index", step),),
+                    factor=8 if lightweight else 4,
+                ),
             )
         return (clear(out), *traversal)
 
-    def _select(self):
+    def _select(self, index=None):
         condition, if_true, if_false = _SELECT[self.op]
-        left = self.operand(0, "_left_broadcast_map")
-        right = self.operand(1, "_right_broadcast_map")
+        left = self.operand(0, "_left_broadcast_map", index=index)
+        right = self.operand(1, "_right_broadcast_map", index=index)
         choices = {"left": left, "right": right}
         out = self.ctx.output.list
         return (), if_else(
@@ -282,29 +289,32 @@ class _Elementwise:
             (append(out, choices.get(if_false, if_false)),),
         )
 
-    def _where(self):
-        condition = self.operand(0, "_condition_broadcast_map")
-        left = self.operand(1, "_left_broadcast_map")
-        right = self.operand(2, "_right_broadcast_map")
+    def _where(self, index=None):
+        condition = self.operand(0, "_condition_broadcast_map", index=index)
+        left = self.operand(1, "_left_broadcast_map", index=index)
+        right = self.operand(2, "_right_broadcast_map", index=index)
         out = self.ctx.output.list
         return (), if_else(eq(condition, 0), (append(out, right),), (append(out, left),))
 
-    def _binary(self):
+    def _binary(self, index=None):
         operation = _BINARY[self.op]
         left, right = self.args[0], self.args[1]
+        idx = var("index") if index is None else index
         if not _is_tensor(right):
-            return operation(item(left.list, var("index")), right)
+            return operation(item(left.list, idx), right)
         if not _is_tensor(left):
             # A constant left operand, as in ``1 - x``.
-            return operation(left, self.operand(1, "_right_broadcast_map"))
+            return operation(left, self.operand(1, "_right_broadcast_map", index=idx))
         return operation(
-            self.operand(0, "_left_broadcast_map"), self.operand(1, "_right_broadcast_map"),
+            self.operand(0, "_left_broadcast_map", index=idx),
+            self.operand(1, "_right_broadcast_map", index=idx),
         )
 
-    def _unary(self):
+    def _unary(self, index=None):
         op = self.op
         out = self.ctx.output.list
-        direct = item(self.args[0].list, var("index"))
+        idx = var("index") if index is None else index
+        direct = item(self.args[0].list, idx)
         cached = var("value")
         setup = ()
         output = None
@@ -344,7 +354,14 @@ class _Elementwise:
             )
             result = mul(mul(0.5, cached), add(1, tanh_of(var("inner"))))
         elif op == "aten.leaky_relu.default":
-            output = choose(gt(direct, 0), direct, mul(direct, argument_at(self.ctx, 1, 0.01)))
+            slope = argument_at(self.ctx, 1, 0.01)
+            if isinstance(slope, (int, float)) and not isinstance(slope, bool) and math.isfinite(slope):
+                result = add(
+                    mul(0.5 * (1.0 + slope), direct),
+                    mul(0.5 * (1.0 - slope), mathop("abs", direct)),
+                )
+            else:
+                output = choose(gt(direct, 0), direct, mul(direct, slope))
         elif op == "aten.elu.default":
             # scale * x, or scale * alpha * (exp(input_scale * x) - 1); SELU
             # and CELU use the scale arguments.
@@ -462,23 +479,15 @@ def _emit_elementwise(ctx: KernelContext):
     return _Elementwise(ctx).emit()
 
 
-def _emit_fast_elementwise(ctx: KernelContext):
-    """Approximate nonlinearities that avoid expensive transcendental work."""
-    return _Elementwise(ctx).emit(fast=True)
-
-
 def elementwise_kernel(target: str) -> Kernel:
-    """The exact elementwise kernel for ``target``."""
+    """The elementwise kernel for ``target``."""
     return Kernel(target, _emit_elementwise, name="elementwise_optimized")
 
 
-FAST_GELU_KERNEL = Kernel("aten.gelu.default", _emit_fast_elementwise, name="elementwise_optimized")
-
-
-def _arithmetic_value(ctx: KernelContext, values, operand):
+def _arithmetic_value(ctx: KernelContext, values, operand, index):
     kind, value = operand
     if kind == "input":
-        return item(ctx.inputs[ctx.argument_names[value]].list, var("index"))
+        return item(ctx.inputs[ctx.argument_names[value]].list, index)
     if kind == "step":
         return values[value]
     return value
@@ -493,19 +502,26 @@ def _emit_arithmetic_expression(ctx: KernelContext):
     ``ctx.options["size"]`` values.
     """
     index = ctx.temp_var("index")
-    values = []
-    for target, operands in ctx.options["steps"]:
-        resolved = [_arithmetic_value(ctx, values, operand) for operand in operands]
-        values.append(
-            mul(-1, resolved[0]) if target == "aten.neg.default"
-            else _BINARY[target](*resolved)
-        )
     out = ctx.output.list
     first = ctx.inputs[ctx.argument_names[0]]
-    step = (append(out, values[-1]), change_var(index, 1))
-    traversal = (
-        (repeat(length(first.list), step),) if first.dynamic_axis is not None
-        else _static_unrolled_repeat(ctx.options["size"], step, factor=8)
+    count = length(first.list) if first.dynamic_axis is not None else ctx.options["size"]
+
+    def expr_at(offset: int):
+        idx = add(var(index), offset) if offset else var(index)
+        values = []
+        for target, operands in ctx.options["steps"]:
+            resolved = [_arithmetic_value(ctx, values, operand, idx) for operand in operands]
+            values.append(
+                mul(-1, resolved[0]) if target == "aten.neg.default"
+                else _BINARY[target](*resolved)
+            )
+        return (append(out, values[-1]),)
+
+    traversal = _chunked_index_statements(
+        count,
+        expr_at,
+        advances=lambda step: (change_var(index, step),),
+        factor=8,
     )
     return (clear(out), set_var(index, 1), *traversal)
 
@@ -521,20 +537,22 @@ def _emit_swiglu(ctx: KernelContext):
     gate_input, value = ctx.inputs["gate"], ctx.inputs["value"]
     index, gate = ctx.temp_var("index"), ctx.temp_var("gate")
     out = ctx.output.list
-    iteration = (
-        set_var(gate, item(gate_input.list, var(index))),
-        append(out, mul(mul(var(gate), sigmoid_of(var(gate))), item(value.list, var(index)))),
-        change_var(index, 1),
+
+    def step_at(offset: int):
+        idx = add(var(index), offset) if offset else var(index)
+        return (
+            set_var(gate, item(gate_input.list, idx)),
+            append(out, mul(mul(var(gate), sigmoid_of(var(gate))), item(value.list, idx))),
+        )
+
+    count = length(gate_input.list) if gate_input.dynamic_axis is not None else gate_input.numel
+    traversal = _chunked_index_statements(
+        count,
+        step_at,
+        advances=lambda step: (change_var(index, step),),
+        factor=4,
     )
-    dynamic = gate_input.dynamic_axis is not None
-    return (
-        clear(out),
-        set_var(index, 1),
-        *(
-            (repeat(length(gate_input.list), iteration),) if dynamic
-            else _static_unrolled_repeat(gate_input.numel, iteration, factor=4)
-        ),
-    )
+    return (clear(out), set_var(index, 1), *traversal)
 
 
 SWIGLU_KERNEL = Kernel(
@@ -581,31 +599,85 @@ def _emit_paired_linear_swiglu(ctx: KernelContext):
     gate = var(gate_sum)
     swiglu = mul(mul(gate, sigmoid_of(gate)), var(value_sum))
     projections = []
-    for (gate_weight, value_weight), count in zip(pairs, shard_rows):
-        step = (
-            set_var(input_value, item(source.list, var(input_index))),
-            change_var(gate_sum, mul(
-                var(input_value), item(gate_weight.list, add(var(gate_offset), var(input_index))),
-            )),
-            change_var(value_sum, mul(
-                var(input_value), item(value_weight.list, add(var(value_offset), var(input_index))),
-            )),
-            change_var(input_index, 1),
+    batch = min(current_unroll_limit(), inner, 8)
+    if batch >= 2:
+        v_names = tuple("input value" if t == 0 else f"v{t}" for t in range(batch))
+        for name in ("gate start", "value start", "gate index", "value index", *v_names[1:]):
+            ctx.temp_var(name)
+        chunks, remainder = divmod(inner, batch)
+        loads = tuple(
+            set_var(v_names[t], item(source.list, add(var(input_index), t) if t else var(input_index)))
+            for t in range(batch)
         )
-        projections.extend((
-            set_var(gate_offset, sub(1, var(row_start))),
-            set_var(value_offset, sub(1, var(row_start))),
-            repeat(count, (
-                set_var(gate_sum, gate_initial),
-                set_var(value_sum, value_initial),
-                set_var(input_index, var(row_start)),
-                *_static_unrolled_repeat(inner, step, factor=4),
-                append(out, swiglu),
-                change_var(gate_offset, inner),
-                change_var(value_offset, inner),
-                change_var(output_index, 1),
-            )),
-        ))
+
+        def paired_body(glist: str, vlist: str, width: int):
+            g_expr = var(gate_sum)
+            v_expr = var(value_sum)
+            for t in range(width):
+                vt = var(v_names[t])
+                gi = add(var("gate index"), t) if t else var("gate index")
+                vi = add(var("value index"), t) if t else var("value index")
+                g_expr = add(g_expr, mul(vt, item(glist, gi)))
+                v_expr = add(v_expr, mul(vt, item(vlist, vi)))
+            return (*loads[:width], set_var(gate_sum, g_expr), set_var(value_sum, v_expr))
+
+        for (gate_weight, value_weight), count in zip(pairs, shard_rows):
+            inner_stmts = []
+            if chunks:
+                c_body = (
+                    *paired_body(gate_weight.list, value_weight.list, batch),
+                    change_var(input_index, batch),
+                    change_var("gate index", batch),
+                    change_var("value index", batch),
+                )
+                if chunks == 1:
+                    inner_stmts.extend(c_body)
+                else:
+                    inner_stmts.append(repeat(chunks, c_body))
+            if remainder:
+                inner_stmts.extend(paired_body(gate_weight.list, value_weight.list, remainder))
+            projections.extend((
+                set_var("gate start", 1),
+                set_var("value start", 1),
+                repeat(count, (
+                    set_var(gate_sum, gate_initial),
+                    set_var(value_sum, value_initial),
+                    set_var(input_index, var(row_start)),
+                    set_var("gate index", var("gate start")),
+                    set_var("value index", var("value start")),
+                    *inner_stmts,
+                    append(out, swiglu),
+                    change_var("gate start", inner),
+                    change_var("value start", inner),
+                    change_var(output_index, 1),
+                )),
+            ))
+    else:
+        for (gate_weight, value_weight), count in zip(pairs, shard_rows):
+            step = (
+                set_var(input_value, item(source.list, var(input_index))),
+                change_var(gate_sum, mul(
+                    var(input_value), item(gate_weight.list, add(var(gate_offset), var(input_index))),
+                )),
+                change_var(value_sum, mul(
+                    var(input_value), item(value_weight.list, add(var(value_offset), var(input_index))),
+                )),
+                change_var(input_index, 1),
+            )
+            projections.extend((
+                set_var(gate_offset, sub(1, var(row_start))),
+                set_var(value_offset, sub(1, var(row_start))),
+                repeat(count, (
+                    set_var(gate_sum, gate_initial),
+                    set_var(value_sum, value_initial),
+                    set_var(input_index, var(row_start)),
+                    *_static_unrolled_repeat(inner, step, factor=4),
+                    append(out, swiglu),
+                    change_var(gate_offset, inner),
+                    change_var(value_offset, inner),
+                    change_var(output_index, 1),
+                )),
+            ))
     return (
         clear(out),
         set_var(row_start, 1),
@@ -623,6 +695,6 @@ PAIRED_LINEAR_SWIGLU_KERNEL = Kernel(
 
 
 __all__ = [
-    "ARITHMETIC_EXPRESSION_KERNEL", "FAST_GELU_KERNEL", "PAIRED_LINEAR_SWIGLU_KERNEL",
+    "ARITHMETIC_EXPRESSION_KERNEL", "PAIRED_LINEAR_SWIGLU_KERNEL",
     "SWIGLU_KERNEL", "elementwise_kernel",
 ]

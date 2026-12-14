@@ -3,7 +3,7 @@
 [Documentation home](index.md)
 
 This guide is for contributors adding or optimizing Scratch kernels. For
-export options, see [optimization modes](optimization.md).
+export options, see [model optimization and compression](optimization.md).
 
 Scratch runs one block at a time, so kernel speedups come from doing fewer list
 operations, less loop bookkeeping, fewer temporary lists, and fewer repeated
@@ -12,10 +12,10 @@ integer arithmetic don't carry over.
 
 ## Production path
 
-Both `exact` and `fast` kernels are written in Python with the
-`cattorch.scratch.dsl` module. The DSL describes Scratch expressions,
-statements, loops, conditions, variables, and lists, and compiles them to
-Scratch JSON. `Program.pseudocode()` prints a readable version for review.
+Kernels are written in Python with the `cattorch.scratch.dsl` module. The DSL
+describes Scratch expressions, statements, loops, conditions, variables, and
+lists, and compiles them to Scratch JSON. `Program.pseudocode()` prints a
+readable version for review.
 
 Don't write Scratch JSON by hand. Write new operations in the DSL or with the
 small block builders, check them in the Python emulator, and benchmark them in
@@ -31,11 +31,11 @@ Where things live:
 | `cattorch.capture.normalize` | The rewrites that give later analysis and the kernels one form of each pattern. |
 | `cattorch.capture.runtime_axes` | Follows a variable-length input's axis through the graph. |
 | `cattorch.capture.fusions` | Recognizes the patterns a fused kernel computes, and checks the fusion plan. |
-| `cattorch.kernels.registry` | Operation validation, exact/fast kernel selection, quantization hooks, and internal module adapters. |
+| `cattorch.kernels.registry` | Operation validation, kernel selection, quantization hooks, and internal module adapters. |
 | `cattorch.transpiler` | `transpile` itself, and the dispatch to each kind of export. |
 | `cattorch.compiler.pipeline` | The two stages of one graph's export: `_compile_sprite` turns graph nodes into instruction programs (`_Compiler`), stores the weights and shards the lists; `_finalize_sprite` adds a standalone sprite's input checks and guards, marks internal names, gives the sprite its global interface and writes the file. |
 | `cattorch.compiler.compiler` | `_Compiler`: walks the prepared graph, picks each node's lowering, names the lists it reads and writes, and chains the emitted blocks into the sprite. |
-| `cattorch.compiler.lowering` | `_Lowering`: what a lowering uses of the compiler. The lowerings are functions, by kind: `lower_fused` (several nodes run by one kernel), `lower_tensor` (`cat`, slices, split pieces, static index maps) and `lower_general` (an operation's registered kernel, and the static matmul and fast-mode cases around it). |
+| `cattorch.compiler.lowering` | `_Lowering`: what a lowering uses of the compiler. The lowerings are functions, by kind: `lower_fused` (several nodes run by one kernel), `lower_tensor` (`cat`, slices, split pieces, static index maps) and `lower_general` (an operation's registered kernel, and the static matmul and compressed cases around it). |
 | `cattorch.compiler.weight_layout` | `_StaticStore`, the lists of stored values a compilation makes, and `_WeightLayout`, which cuts the Linear, paired SwiGLU and static matmul weights into row shards and finds tied tables. |
 | `cattorch.compiler.input_checks` | What `cattorch forward` checks in its input lists, and the index inputs a sprite checks as it runs. |
 | `cattorch.programs.export` | Exports an `ExportProgram`: one compiled graph per entry point, joined into one sprite with its state lists. |
@@ -47,7 +47,7 @@ Where things live:
 | `cattorch.storage.static` | Chooses each static tensor's storage precision, shares identical tensors, and installs the compressed payloads and their decoder. |
 | `cattorch.storage.quantization` | Quantizes a model's weights before export (`quantize_model`): observation, the symmetric and GPTQ grids, and the regions overrides select. `computed_weights` handles weights a model computes from its parameters, and `provenance` reports what storage did with each quantized weight. |
 | `cattorch.storage.codecs` | The numpy side of storage: quantization grids, Base92 and Huffman coding. `decoders` builds the Scratch programs that decode them when a sprite initializes. |
-| `cattorch.config` | The option dataclasses (`codegen`, `fast`, `quantization`, `storage`) and their validation (`export_options`); they import no implementation. |
+| `cattorch.config` | The option dataclasses (`codegen`, `compression`, `quantization`, `storage`) and their validation (`export_options`); they import no implementation. |
 | `cattorch.sprite.generation_blocks` | Adds the reset, prefill and decode blocks, top-k selection and cache bookkeeping around a generation sprite's one-token step. |
 | `cattorch.sprite.layer_sharing` | Replaces a transformer's identical repeated layers with one custom block called once per layer. |
 | `cattorch.sprite.hidden_prefill` | Skips, for a prefill token whose output is hidden, the operations only that output needs. |
@@ -62,9 +62,6 @@ A change to an operation should come with:
 3. A benchmark project whose timer starts after `NAME init`.
 4. Results from real Scratch, with enough iterations to be well above the
    timer's resolution.
-
-Fast kernels also need tests that measure how far the approximation drifts, and
-that the exact kernel is used when the approximation is turned off.
 
 ## Context kernels
 
@@ -83,8 +80,6 @@ inside cattorch:
 - `temp_list` and `static_list` names start with `_` and are never merged
   across instructions; `temp_list` records its capacity so it is sharded past
   200,000 items.
-- `Kernel(fast_flag="activations")` ties an approximate kernel to a
-  `FastConfig` flag.
 - `ctx.options` holds facts the compiler decides after the operation is
   known, such as the row stride and base variable of banked generation caches,
   or the variable that lets the final layer skip its attention during hidden

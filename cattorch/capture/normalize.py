@@ -432,13 +432,13 @@ def _fuse_rotate_half(graph) -> None:
                 graph.erase_node(unused)
 
 
-def _user_kernel(registry, target: str, fast: bool, config) -> bool:
+def _user_kernel(registry, target: str) -> bool:
     """Whether ``target`` lowers through a kernel passed to this export."""
 
-    kernel = registry.kernel(target, fast=fast, config=config)
+    kernel = registry.kernel(target)
     if getattr(kernel, "kernel", None) is None:
         return False
-    return kernel is not default_registry().kernel(target, fast=fast, config=config)
+    return kernel is not default_registry().kernel(target)
 
 
 def _drop_identity_permutes(graph) -> None:

@@ -378,6 +378,11 @@ def static_unrolled_repeat(
     )
 
 
+def current_unroll_limit() -> int:
+    """Return the active symbolic loop unroll cap from ``unroll_factor_limit``."""
+    return _UNROLL_FACTOR_LIMIT.get()
+
+
 @contextmanager
 def unroll_factor_limit(factor: int):
     """Temporarily cap all symbolic DSL loops compiled in this context."""

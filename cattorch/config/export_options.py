@@ -8,7 +8,7 @@ from cattorch.config.codegen import CodegenConfig
 from cattorch.config.quantization import QuantizationConfig
 from cattorch.interface import check_export_name
 from cattorch.models.adapters import ModuleAdapter
-from cattorch.config.fast import FastConfig
+from cattorch.config.compression import CompressionConfig
 from cattorch.programs.program import (
     ExportProgram, GenerationProgram, ProgramCall, RecurrentGenerationProgram,
 )
@@ -19,8 +19,7 @@ from cattorch.util.validation import is_int
 def validate_export_options(
     *,
     name=None,
-    optimization="exact",
-    fast_config=None,
+    compression=None,
     storage=None,
     quantization=None,
     codegen=None,
@@ -31,12 +30,8 @@ def validate_export_options(
 ) -> None:
     if name is not None:
         check_export_name(name)
-    if optimization not in {"exact", "fast"}:
-        raise ValueError(f"optimization must be 'exact' or 'fast', got {optimization!r}")
-    if optimization != "fast" and fast_config is not None:
-        raise ValueError("fast_config can only be used with optimization='fast'")
     for label, value, expected in (
-        ("fast_config", fast_config, FastConfig),
+        ("compression", compression, CompressionConfig),
         ("storage", storage, StorageConfig),
         ("quantization", quantization, QuantizationConfig),
         ("codegen", codegen, CodegenConfig),

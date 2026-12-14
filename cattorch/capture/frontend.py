@@ -402,10 +402,8 @@ def _recorded_fallback(name: str, decomposition):
 
 
 def _decompose_when_rejected(operator, validator, decomposition):
-    from cattorch.config.fast import FastConfig
-
     def conditional(*args, **kwargs):
-        if validator(_CallView(operator, args, kwargs), FastConfig(), False) is None:
+        if validator(_CallView(operator, args, kwargs)) is None:
             return NotImplemented
         return decomposition(*args, **kwargs)
     return conditional

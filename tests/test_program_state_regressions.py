@@ -473,18 +473,18 @@ class GeluRows(nn.Module):
         return self.inner(self.h) + y
 
 
-def test_fast_mode_approximations_growing_with_the_length_pass_the_check(tmp_path):
+def test_gelu_growing_with_the_length_passes_the_check(tmp_path):
     example = (torch.randn(8, 4, generator=torch.Generator().manual_seed(0)),)
-    transpile(GeluSum().eval(), example, tmp_path / "fast", dynamic={0: (1, 1024)}, optimization="fast")
-    transpile(GeluRows().eval(), None, tmp_path / "fast_rows", optimization="fast")
+    transpile(GeluSum().eval(), example, tmp_path / "exact", dynamic={0: (1, 1024)})
+    transpile(GeluRows().eval(), None, tmp_path / "rows")
 
 
-def test_fast_mode_still_catches_a_length_dependence(tmp_path):
+def test_dynamic_check_catches_a_length_dependence(tmp_path):
     example = (torch.randn(8, 4, generator=torch.Generator().manual_seed(0)),)
     with pytest.raises(UnsupportedModelError, match=r"items along the dynamic dimension"):
         transpile(
-            GeluSum(uses_length=True).eval(), example, tmp_path / "fast_length",
-            dynamic={0: (1, 64)}, optimization="fast",
+            GeluSum(uses_length=True).eval(), example, tmp_path / "length",
+            dynamic={0: (1, 64)},
         )
 
 

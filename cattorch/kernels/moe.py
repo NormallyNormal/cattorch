@@ -454,24 +454,18 @@ def _emit_expert_family(ctx: KernelContext, *, routed: bool):
     stored expert-major. The generated program is independent of the number
     of experts: choosing another expert changes only the base index used by
     static-list reporters. Options: ``family``, ``top_k`` and
-    ``normalize_selected`` (router-selected routes), ``fast_activations`` and
-    ``fast_layer_norm``.
+    ``normalize_selected`` (router-selected routes).
     """
     names = ctx.argument_names
     value = ctx.inputs[names[0]]
     family = ctx.options["family"]
-    program = expert_program(
-        family, [ctx.inputs[name].list for name in names[3:]],
-        fast_activations=bool(ctx.options.get("fast_activations")),
-        fast_layer_norm=bool(ctx.options.get("fast_layer_norm")),
-    )
+    program = expert_program(family, [ctx.inputs[name].list for name in names[3:]])
     width = value.shape[-1]
     tokens = math.prod(value.shape[:-1])
     output_width = family.output_width
     top_k = ctx.inputs[names[1]].shape[-1] if routed else int(ctx.options["top_k"])
     for name in (*_EXPERT_VARIABLES, *program.extra_variables):
         ctx.temp_var(name)
-    ctx.approximated.extend(program.approximated)
     out = ctx.output.list
     routes = ctx.temp_list("_moe route ids", top_k)
     weights = ctx.temp_list("_moe route weights", top_k)

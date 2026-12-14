@@ -11,7 +11,6 @@ from torch import nn
 from cattorch import (
     CattorchError,
     CodegenConfig,
-    FastConfig,
     GenerationProgram,
     QuantizationConfig,
     StorageConfig,
@@ -509,11 +508,9 @@ def test_select_preserves_valid_indices(tmp_path, index):
 @pytest.mark.parametrize(
     "options,error",
     [
-        ({"optimization": "typo"}, ValueError),
         ({"sig_figs": 0}, ValueError),
         ({"sig_figs": True}, ValueError),
-        ({"fast_config": FastConfig()}, ValueError),
-        ({"optimization": "fast", "fast_config": {}}, TypeError),
+        ({"compression": {}}, TypeError),
         ({"storage": {}}, TypeError),
         ({"codegen": {}}, TypeError),
         ({"name": ""}, ValueError),
@@ -616,15 +613,14 @@ def test_benchmark_input_values_and_output_read_are_shard_aware():
     assert _target_output(old, {"lists": {}}) == [1.0, 2.0]
 
 
-@pytest.mark.parametrize("optimization", ["exact", "fast"])
 @pytest.mark.parametrize("norm", [
     lambda: nn.LayerNorm(4, bias=False),
     lambda: nn.LayerNorm(4, elementwise_affine=False),
 ])
-def test_layer_norm_without_bias_or_weight(tmp_path, norm, optimization):
+def test_layer_norm_without_bias_or_weight(tmp_path, norm):
     model = norm().eval()
     value = torch.randn(3, 4)
-    result = transpile(model, value, tmp_path / "norm", optimization=optimization)
+    result = transpile(model, value, tmp_path / "norm")
     assert verify(model, value, result, atol=1e-3).passed
 
 

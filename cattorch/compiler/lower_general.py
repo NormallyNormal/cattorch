@@ -8,7 +8,7 @@ around that sit the cases the compiler decides itself, tried in a fixed order:
 2. a matmul by a static matrix that is better read in whole rows, or by a
    stored batch of matrices under integer storage;
 3. the library Linear kernel's weight layout;
-4. fast mode's low-rank or pruned copy of a static matmul weight;
+4. compressed low-rank or pruned copy of a static matmul weight;
 5. the causal attention kernels, the embedding's tied-weight layout, and
    otherwise the registered kernel.
 """
@@ -24,13 +24,13 @@ from cattorch.compiler.lowering import _Lowering, call_arguments
 from cattorch.interface import PROJECT_OUTPUT
 from cattorch.kernels.api import Argument, _kernel_instruction
 from cattorch.kernels.linear import (
-    CAUSAL_SOFTMAX_KERNEL, CAUSAL_VALUE_MATMUL_KERNEL, FAST_CAUSAL_SOFTMAX_KERNEL,
-    LINEAR_KERNEL, LOW_RANK_MATMUL_KERNEL, linear_arguments, linear_instruction, matmul_kernel,
-    pruned_matmul_blocks, pruned_matmul_kernel, weight_shards,
+    CAUSAL_SOFTMAX_KERNEL, CAUSAL_VALUE_MATMUL_KERNEL, LINEAR_KERNEL, LOW_RANK_MATMUL_KERNEL,
+    linear_arguments, linear_instruction, matmul_kernel, pruned_matmul_blocks,
+    pruned_matmul_kernel, weight_shards,
 )
 from cattorch.kernels.moe import EXPERT_FAMILY_MOE_KERNEL, ROUTED_EXPERTS_KERNEL
 from cattorch.kernels.registry import MATMUL_OPS
-from cattorch.models.fast import prepare_fast_matmul_weights
+from cattorch.models.compression import prepare_compressed_matmul_weights
 from cattorch.sprite.hidden_prefill import _LAYER_TAIL
 from cattorch.sprite.layer_sharing import _LAYER_CACHE_BASE
 
@@ -53,16 +53,16 @@ def lower_instruction(c: _Lowering, node, target_list: str) -> None:
     if _lower_static_matmul(c, node, target_list, args, input_lists):
         return
 
-    kernel = graph.registry.kernel(aten_op, fast=graph.fast, config=graph.fast_config)
+    kernel = graph.registry.kernel(aten_op)
     library_linear = getattr(kernel, "kernel", None) is LINEAR_KERNEL
     interleaved = False
     if library_linear:
         input_lists, weight_shard_rows, interleaved = c.weights.linear_weight(node, input_lists)
         args = linear_arguments(args, input_lists, weight_shard_rows)
 
-    fast_weight = _fast_matmul_weight(graph, node)
-    if fast_weight is not None:
-        factors = prepare_fast_matmul_weights(fast_weight, graph.fast_config.layers)
+    compressed_weight = _compressed_matmul_weight(graph, node)
+    if compressed_weight is not None:
+        factors = prepare_compressed_matmul_weights(compressed_weight, graph.compression.layers)
         if len(factors) == 2:
             _lower_low_rank_matmul(c, node, target_list, args[0], factors)
             return
@@ -83,8 +83,6 @@ def _validate(graph: _GraphInfo, node) -> None:
         return
     detail = graph.registry.validate(
         node,
-        fast=graph.fast,
-        config=graph.fast_config,
         dynamic_axes=graph.dynamic_axes,
         resolve_weight=graph.resolve_weight,
     )
@@ -101,11 +99,7 @@ def _lower_experts(c: _Lowering, node, target_list: str) -> None:
     input_lists = [c.resolve_name(value.name) for value in tensor_nodes]
     args = [c.argument(name, value) for name, value in zip(input_lists, tensor_nodes)]
     family = graph.registry.expert_family(int(node.args[4]))
-    options = {
-        "family": family,
-        "fast_activations": graph.fast and graph.fast_config.activations,
-        "fast_layer_norm": graph.fast and graph.fast_config.layer_norm,
-    }
+    options = {"family": family}
     if str(node.target) == "cattorch.routed_experts.default":
         kernel = ROUTED_EXPERTS_KERNEL
     else:
@@ -129,8 +123,6 @@ def _lower_experts(c: _Lowering, node, target_list: str) -> None:
         key = input_lists[3 + position].removeprefix("W_")
         c.statics.effective_ndims[key] = template_state[first_names[location]].ndim
     c.emit(instruction, input_lists, target_list)
-    for approximated in instruction.context.approximated:
-        c.approximate[approximated] += 1
 
 
 def _traced_call(c: _Lowering, node) -> tuple[list, list[str]]:
@@ -223,7 +215,7 @@ def _lower_static_matmul(c: _Lowering, node, target_list: str, args, input_lists
         and aten_op not in graph.protected
         and len(node.args) > 1
         and hasattr(node.args[1], "name")
-        and not (graph.fast and graph.fast_config.layers.enabled)
+        and not graph.compression.layers.enabled
     ):
         return False
     rhs = graph.resolve_weight(node.args[1].name)
@@ -273,16 +265,15 @@ def _lower_static_matmul(c: _Lowering, node, target_list: str, args, input_lists
     return False
 
 
-def _fast_matmul_weight(graph: _GraphInfo, node) -> torch.Tensor | None:
-    """The static right-hand matrix fast mode replaces or prunes, if any."""
+def _compressed_matmul_weight(graph: _GraphInfo, node) -> torch.Tensor | None:
+    """The static right-hand matrix compression replaces or prunes, if any."""
     aten_op = str(node.target)
     if not (
-        graph.fast
-        and aten_op in MATMUL_OPS
+        aten_op in MATMUL_OPS
         and aten_op not in graph.protected
         and len(node.args) > 1
         and hasattr(node.args[1], "name")
-        and graph.fast_config.layers.enabled
+        and graph.compression.layers.enabled
     ):
         return None
     candidate = graph.resolve_weight(node.args[1].name)
@@ -296,7 +287,7 @@ def _lower_low_rank_matmul(c: _Lowering, node, target_list: str, left: Argument,
     factor_lists = []
     factor_args = []
     for index, factor in enumerate(factors):
-        key = f"fast_{node.name}_factor_{index}"
+        key = f"compressed_{node.name}_factor_{index}"
         c.statics.lists[key] = factor
         factor_lists.append(f"W_{key}")
         factor_args.append(Argument(f"W_{key}", factor.shape, static=True))
@@ -321,7 +312,7 @@ def _pruned_matmul(c: _Lowering, node, target_list: str, args, input_lists, weig
     """The instruction for a matmul by ``weight``, the pruned copy of its
     static right side, which replaces it in ``args`` and ``input_lists``."""
     # A copy: other operations may read the original.
-    key = f"fast_{node.name}_pruned"
+    key = f"compressed_{node.name}_pruned"
     c.statics.lists[key] = weight
     input_lists[1] = f"W_{key}"
     args[1] = Argument(f"W_{key}", weight.shape, static=True)
@@ -340,9 +331,6 @@ def _kernel_choice(c: _Lowering, node, target_list: str, kernel, args, interleav
     graph = c.graph
     aten_op = str(node.target)
     if node.name in graph.causal_softmaxes:
-        if graph.fast and graph.fast_config.softmax:
-            c.approximate[aten_op] += 1
-            return _kernel_instruction(FAST_CAUSAL_SOFTMAX_KERNEL, target_list, *args)
         return _kernel_instruction(CAUSAL_SOFTMAX_KERNEL, target_list, *args)
     if aten_op == "aten.embedding.default":
         instruction = _instantiate(graph, kernel, node, target_list, args)
@@ -361,9 +349,6 @@ def _kernel_choice(c: _Lowering, node, target_list: str, kernel, args, interleav
         )
     if kernel is None:
         raise _unsupported_operation(node)
-    rule = graph.registry.operation(aten_op)
-    if graph.fast and rule is not None and kernel is rule.fast_kernel:
-        c.approximate[aten_op] += 1
     if getattr(kernel, "kernel", None) is LINEAR_KERNEL:
         return linear_instruction(target_list, args, interleaved=interleaved)
     return _instantiate(graph, kernel, node, target_list, args)

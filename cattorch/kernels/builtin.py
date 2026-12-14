@@ -16,12 +16,14 @@ from cattorch import interface
 from cattorch.kernels.api import Kernel, KernelContext
 from cattorch.kernels.generic import _reduction_layout
 from cattorch.kernels.common import (
+    _batched_sum_statements,
     _broadcast_index,
     _static_unrolled_repeat,
     _unrolled_offset_dot_statements,
     sigmoid_of,
     tanh_of,
 )
+from cattorch.scratch.dsl import current_unroll_limit
 from cattorch.scratch import (
     add,
     append,
@@ -36,6 +38,7 @@ from cattorch.scratch import (
     length,
     lt,
     mathop,
+    mod,
     mul,
     repeat,
     replace,
@@ -278,14 +281,13 @@ def _validate_cached_attention(ctx: KernelContext) -> str | None:
     return None
 
 
-def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
+def _emit_cached_attention(ctx: KernelContext):
     """One causal attention step over the generation K/V cache lists.
 
     Appends the new key and value rows to their caches, then for each query
     head scores it against every cached key (``cache_tokens`` of them),
     softmaxes and applies the cached values. Grouped-query heads share the key
-    and value head ``head // kv_groups``. The exact kernel subtracts the row
-    maximum; the fast kernel (``softmax`` flag) skips it.
+    and value head ``head // kv_groups``.
 
     A positive ``window`` attends only to the last ``window`` cached tokens.
     ``slopes`` adds ``slope * (key - query)`` per head (ALiBi), and ``sinks``
@@ -313,7 +315,7 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
     for name in (
         "copy_index", "cache_tokens", "query_start", "left_index", "key_offset",
         "key_head", "value_head", "heads_on_key", "feature", "value_index",
-        "score_index", "sum", "denominator", "score", *(() if fast else ("maximum",)),
+        "score_index", "sum", "denominator", "score", "maximum",
         *(("attend_tokens", "first_token") if window else ()),
         *(("head_number",) if slopes is not None or sinks is not None else ()),
         *(("key_distance",) if slopes is not None else ()),
@@ -344,24 +346,17 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
     def from_first(start, stride):
         return add(start, mul(var("first_token"), stride)) if window else start
 
-    if fast:
-        score_step = (
-            set_var("score", mathop("e ^", logit)),
-            append(scores, var("score")),
-            change_var("denominator", var("score")),
-        )
-    else:
-        score_step = (
-            set_var("score", logit),
-            append(scores, var("score")),
-            if_(gt(var("score"), var("maximum")), (set_var("maximum", var("score")),)),
-        )
+    score_step = (
+        set_var("score", logit),
+        append(scores, var("score")),
+        if_(gt(var("score"), var("maximum")), (set_var("maximum", var("score")),)),
+    )
     if slopes is not None:
         score_step += (change_var("key_distance", 1),)
     sink_term = () if sink is None else (
-        change_var("denominator", mathop("e ^", sink if fast else sub(sink, var("maximum")))),
+        change_var("denominator", mathop("e ^", sub(sink, var("maximum")))),
     )
-    normalize = sink_term if fast else (
+    normalize = (
         set_var("denominator", 0),
         set_var("score_index", 1),
         repeat(tokens, (
@@ -372,10 +367,125 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
         )),
         *sink_term,
     )
+    limit = current_unroll_limit()
+    if limit >= 4:
+        tokens4 = mathop("floor", div(tokens, 4))
+        tokens_rem = mod(tokens, 4)
+        single_value_loop = (
+            set_var("sum", 0),
+            set_var("score_index", 1),
+            set_var("value_index", from_first(
+                add(var("value_head"), var("feature")), value_stride,
+            )),
+            repeat(tokens4, (
+                set_var("sum", add(
+                    add(
+                        add(
+                            add(
+                                var("sum"),
+                                mul(item(scores, var("score_index")), item(v_cache.list, var("value_index"))),
+                            ),
+                            mul(item(scores, add(var("score_index"), 1)), item(v_cache.list, add(var("value_index"), value_stride))),
+                        ),
+                        mul(item(scores, add(var("score_index"), 2)), item(v_cache.list, add(var("value_index"), 2 * value_stride))),
+                    ),
+                    mul(item(scores, add(var("score_index"), 3)), item(v_cache.list, add(var("value_index"), 3 * value_stride))),
+                )),
+                change_var("score_index", 4),
+                change_var("value_index", 4 * value_stride),
+            )),
+            repeat(tokens_rem, (
+                change_var("sum", mul(
+                    item(scores, var("score_index")),
+                    item(v_cache.list, var("value_index")),
+                )),
+                change_var("score_index", 1),
+                change_var("value_index", value_stride),
+            )),
+            append(out, div(var("sum"), var("denominator"))),
+            change_var("feature", 1),
+        )
+        groups4, tail_values = divmod(value_width, 4)
+        if groups4:
+            for name in ("sum a", "sum b", "sum c", "sum d", "p0", "p1", "p2", "p3"):
+                ctx.temp_var(name)
+            sum_names = ("sum a", "sum b", "sum c", "sum d")
+
+            def v_expr(svar: str, f_off: int):
+                expr = var(svar)
+                for t in range(4):
+                    off = t * value_stride + f_off
+                    vi = add(var("value_index"), off) if off else var("value_index")
+                    expr = add(expr, mul(var(f"p{t}"), item(v_cache.list, vi)))
+                return set_var(svar, expr)
+
+            grouped_value_body = (
+                *(set_var(name, 0) for name in sum_names),
+                set_var("score_index", 1),
+                set_var("value_index", from_first(
+                    add(var("value_head"), var("feature")), value_stride,
+                )),
+                repeat(tokens4, (
+                    *(
+                        set_var(
+                            f"p{t}",
+                            item(scores, add(var("score_index"), t) if t else var("score_index")),
+                        )
+                        for t in range(4)
+                    ),
+                    *(v_expr(sum_names[c], c) for c in range(4)),
+                    change_var("score_index", 4),
+                    change_var("value_index", 4 * value_stride),
+                )),
+                repeat(tokens_rem, (
+                    set_var("p0", item(scores, var("score_index"))),
+                    *(
+                        change_var(
+                            sum_names[c],
+                            mul(var("p0"), item(v_cache.list, add(var("value_index"), c) if c else var("value_index"))),
+                        )
+                        for c in range(4)
+                    ),
+                    change_var("score_index", 1),
+                    change_var("value_index", value_stride),
+                )),
+                *(append(out, div(var(name), var("denominator"))) for name in sum_names),
+                change_var("feature", 4),
+            )
+            value_loop = []
+            if groups4 == 1:
+                value_loop.extend(grouped_value_body)
+            else:
+                value_loop.append(repeat(groups4, grouped_value_body))
+            if tail_values == 1:
+                value_loop.extend(single_value_loop)
+            elif tail_values > 1:
+                value_loop.append(repeat(tail_values, single_value_loop))
+            value_projection = tuple(value_loop)
+        else:
+            value_projection = (repeat(value_width, single_value_loop),)
+    else:
+        value_projection = (repeat(value_width, (
+            set_var("sum", 0),
+            set_var("score_index", 1),
+            set_var("value_index", from_first(
+                add(var("value_head"), var("feature")), value_stride,
+            )),
+            repeat(tokens, (
+                change_var("sum", mul(
+                    item(scores, var("score_index")),
+                    item(v_cache.list, var("value_index")),
+                )),
+                change_var("score_index", 1),
+                change_var("value_index", value_stride),
+            )),
+            append(out, div(var("sum"), var("denominator"))),
+            change_var("feature", 1),
+        )),)
     head = (
         clear(scores),
         # A sink takes part in the maximum, so the shifted exponents stay small.
-        *(() if fast else (set_var("maximum", -1e300 if sink is None else sink),)),
+        set_var("maximum", -1e300 if sink is None else sink),
         set_var("denominator", 0),
         set_var("key_offset", from_first(
             sub(var("key_head"), var("query_start")), key_stride,
@@ -394,23 +504,7 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
         )),
         *normalize,
         set_var("feature", 0),
-        repeat(value_width, (
-            set_var("sum", 0),
-            set_var("score_index", 1),
-            set_var("value_index", from_first(
-                add(var("value_head"), var("feature")), value_stride,
-            )),
-            repeat(tokens, (
-                change_var("sum", mul(
-                    item(scores, var("score_index")),
-                    item(v_cache.list, var("value_index")),
-                )),
-                change_var("score_index", 1),
-                change_var("value_index", value_stride),
-            )),
-            append(out, div(var("sum"), var("denominator"))),
-            change_var("feature", 1),
-        )),
+        *value_projection,
         change_var("query_start", width),
         *(() if slopes is None and sinks is None else (change_var("head_number", 1),)),
         change_var("heads_on_key", 1),
@@ -741,16 +835,30 @@ def _emit_recurrent_scan(ctx: KernelContext):
     def state_at(offset):
         return add(var("scan_state"), offset)
 
-    product = (
-        set_var("scan_acc", 0 if bias is None else item(bias.list, var("scan_unit"))),
-        set_var("scan_index", 1),
-        static_unrolled_repeat(previous, (
+    scan_batch = min(current_unroll_limit(), 8)
+    if scan_batch >= 2 and previous >= 2:
+        product_dot = _batched_sum_statements(
+            previous,
+            lambda offset: mul(
+                item(weight.list, add(var("scan_weight"), add(var("scan_index"), offset) if offset else var("scan_index"))),
+                item(state, state_at(add(var("scan_index"), offset) if offset else var("scan_index"))),
+            ),
+            accumulator="scan_acc",
+            advances=lambda step: (change_var("scan_index", step),),
+            batch=min(scan_batch, previous),
+        )
+    else:
+        product_dot = (static_unrolled_repeat(previous, (
             change_var("scan_acc", mul(
                 item(weight.list, add(var("scan_weight"), var("scan_index"))),
                 item(state, state_at(var("scan_index"))),
             )),
             change_var("scan_index", 1),
-        ), max_factor=4, priority=3),
+        ), max_factor=4, priority=3),)
+    product = (
+        set_var("scan_acc", 0 if bias is None else item(bias.list, var("scan_unit"))),
+        set_var("scan_index", 1),
+        *product_dot,
         append(recurrent, var("scan_acc")),
         change_var("scan_weight", previous),
         change_var("scan_unit", 1),
@@ -789,6 +897,25 @@ def _emit_recurrent_scan(ctx: KernelContext):
         )
     project = ()
     if raw is not None:
+        if scan_batch >= 2 and hidden >= 2:
+            project_dot = _batched_sum_statements(
+                hidden,
+                lambda offset: mul(
+                    item(projection.list, add(var("scan_weight"), add(var("scan_index"), offset) if offset else var("scan_index"))),
+                    item(raw, add(var("scan_index"), offset) if offset else var("scan_index")),
+                ),
+                accumulator="scan_acc",
+                advances=lambda step: (change_var("scan_index", step),),
+                batch=min(scan_batch, hidden),
+            )
+        else:
+            project_dot = (static_unrolled_repeat(hidden, (
+                change_var("scan_acc", mul(
+                    item(projection.list, add(var("scan_weight"), var("scan_index"))),
+                    item(raw, var("scan_index")),
+                )),
+                change_var("scan_index", 1),
+            ), max_factor=4, priority=3),)
         # The projected hidden state replaces the first ``previous`` entries.
         project = (
             set_var("scan_weight", 0),
@@ -796,13 +923,7 @@ def _emit_recurrent_scan(ctx: KernelContext):
             repeat(previous, (
                 set_var("scan_acc", 0),
                 set_var("scan_index", 1),
-                static_unrolled_repeat(hidden, (
-                    change_var("scan_acc", mul(
-                        item(projection.list, add(var("scan_weight"), var("scan_index"))),
-                        item(raw, var("scan_index")),
-                    )),
-                    change_var("scan_index", 1),
-                ), max_factor=4, priority=3),
+                *project_dot,
                 replace(state, state_at(unit), var("scan_acc")),
                 change_var("scan_weight", hidden),
                 change_var("scan_unit", 1),
@@ -1286,15 +1407,8 @@ BUILTIN_KERNELS = (
     ),
     Kernel(
         "cattorch.cached_attention.default",
-        partial(_emit_cached_attention, fast=False),
+        _emit_cached_attention,
         name="cached_attention",
         validator=_validate_cached_attention,
-    ),
-    Kernel(
-        "cattorch.cached_attention.default",
-        partial(_emit_cached_attention, fast=True),
-        name="cached_attention_fast",
-        validator=_validate_cached_attention,
-        fast_flag="softmax",
     ),
 )

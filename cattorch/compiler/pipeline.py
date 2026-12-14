@@ -7,7 +7,7 @@ import math
 import re
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal
+from typing import Any, Callable, Iterable
 
 import torch
 
@@ -28,8 +28,8 @@ from cattorch.config.quantization import (
 )
 from cattorch.interface import PROJECT_OUTPUT, input_name, is_public_data, output_name
 from cattorch.kernels.registry import OperatorRegistry, default_registry
-from cattorch.models.fast import prepare_fast_model
-from cattorch.config.fast import FastConfig
+from cattorch.models.compression import prepare_compressed_model
+from cattorch.config.compression import CompressionConfig
 from cattorch.results import (
     TensorSpec, TranspileResult, _tensor_spec as boundary_spec, fallback_warning,
 )
@@ -203,7 +203,6 @@ class _CompiledSprite:
     warnings: tuple[str, ...]
     quantization: QuantizationReport | None
     fallback_operations: tuple[tuple[str, int], ...]
-    approximate_operations: tuple[tuple[str, int], ...]
     interface_sizes: dict[str, int] = dataclasses.field(default_factory=dict)
     item_kinds: dict[int, tuple[str | None, tuple[int, int] | None]] = dataclasses.field(
         default_factory=dict,
@@ -216,8 +215,7 @@ def _compile_sprite(
     example_inputs: torch.Tensor | tuple[torch.Tensor, ...],
     sig_figs: int | None = None,
     *,
-    optimization: Literal["exact", "fast"] = "exact",
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     generation: _GenerationSpec | None = None,
     storage: StorageConfig | None = None,
     quantization: QuantizationConfig | None = None,
@@ -254,7 +252,7 @@ def _compile_sprite(
                 "values (such as an LSTM's (hidden, cell) state) through a "
                 "wrapper that takes them as separate tensors"
             )
-    config = fast_config or FastConfig()
+    config = compression or CompressionConfig()
     storage = storage or StorageConfig()
     codegen = codegen or CodegenConfig()
     registry = registry or default_registry().clone()
@@ -271,8 +269,8 @@ def _compile_sprite(
         )
     if not prepared_model:
         model = registry.adapt_model(model)
-        if optimization == "fast":
-            model = prepare_fast_model(model, config)
+        if config.enabled:
+            model = prepare_compressed_model(model, config)
         model = fold_eval_batch_norms(model)
         if quantization is not None:
             quantization_report = quantize_model(
@@ -293,8 +291,7 @@ def _compile_sprite(
     graph = _prepare_graph(
         model,
         example_inputs,
-        optimization=optimization,
-        fast_config=config,
+        compression=config,
         generation=generation,
         _registry=registry,
         dynamic_inputs=dynamic_inputs,
@@ -722,7 +719,6 @@ def _compile_sprite(
         ),
         quantization=quantization_report,
         fallback_operations=graph.fallbacks(),
-        approximate_operations=tuple(sorted(compiler.approximate.items())),
         interface_sizes=(
             {name: layouts[name].logical_size for name in deferred_names if name in layouts}
             if entry_point else {}
@@ -829,5 +825,4 @@ def _finalize_sprite(
         warnings=finalized.warnings + compiled.warnings,
         quantization=compiled.quantization,
         fallback_operations=compiled.fallback_operations,
-        approximate_operations=compiled.approximate_operations,
     )

@@ -13,7 +13,6 @@ from torch import nn
 from cattorch.models.adapters import ModuleAdapter
 from cattorch.config.export_options import validate_export_options, validate_model_and_inputs
 from cattorch.errors import UnsupportedModelError, UnsupportedOperationError
-from cattorch.config.fast import FastConfig
 from cattorch.capture.frontend import capture_model, keep_operations, tensor_output_leaves
 from cattorch.kernels.api import active_kernel_targets, validate_kernels
 from cattorch.models.markers import interface_from_markers
@@ -129,7 +128,6 @@ def analyze(
     *,
     adapters: tuple[ModuleAdapter, ...] = (),
     storage: StorageConfig | None = None,
-    optimization: str = "exact",
     kernels=(),
 ) -> AnalysisReport:
     """Capture every entry point and report compatibility and approximate size.
@@ -152,15 +150,13 @@ def analyze(
         example_inputs if isinstance(example_inputs, ExportProgram)
         else _forward_program(model, example_inputs)
     )
-    validate_export_options(optimization=optimization, storage=storage, adapters=adapters)
+    validate_export_options(storage=storage, adapters=adapters)
     kernels = validate_kernels(kernels)
-    with keep_operations(active_kernel_targets(
-        kernels, fast=optimization == "fast", config=FastConfig(),
-    )):
-        return _analyze(model, program, adapters, storage, optimization, kernels)
+    with keep_operations(active_kernel_targets(kernels)):
+        return _analyze(model, program, adapters, storage, kernels)
 
 
-def _analyze(model, program, adapters, storage, optimization, kernels) -> AnalysisReport:
+def _analyze(model, program, adapters, storage, kernels) -> AnalysisReport:
     registry = default_registry().for_export(adapters=adapters, kernels=kernels)
     owned = registry.adapt_model(
         model, state_names=frozenset(state.name for state in program.states),
@@ -209,7 +205,7 @@ def _analyze(model, program, adapters, storage, optimization, kernels) -> Analys
         fallbacks: tuple[tuple[str, int], ...] = ()
         try:
             graph = _prepare_graph(
-                wrapper, args, optimization=optimization,
+                wrapper, args,
                 _registry=registry, dynamic_inputs=dynamic_inputs, _captured=captured,
             )
             fallbacks = graph.fallbacks()

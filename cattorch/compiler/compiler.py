@@ -2,7 +2,6 @@
 
 import logging
 import math
-from collections import Counter
 
 import torch
 
@@ -39,8 +38,6 @@ class _Compiler:
 
     def __init__(self, graph: _GraphInfo, *, storage: StorageConfig):
         self.graph = graph
-        # Operations lowered by an approximate kernel, for the result.
-        self.approximate: Counter[str] = Counter(graph.approximate_fusions)
         self.scope = ScopeManager()
         self.block_manager = BlockManager()
         self.dynamic_lists: set[str] = set()

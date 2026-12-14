@@ -116,9 +116,7 @@ class TranspileResult(ArtifactResult):
     records whether each parameter used GPTQ, symmetric quantization, or
     float16. ``fallback_operations`` lists operations without a kernel of
     their own, which run as PyTorch's decomposition into simpler operations,
-    with how many calls of each the sprite runs. ``approximate_operations``
-    lists the operations that use an approximate (fast-mode) kernel, the
-    same way.
+    with how many calls of each the sprite runs.
     """
 
     inputs: tuple[TensorSpec, ...]
@@ -126,7 +124,6 @@ class TranspileResult(ArtifactResult):
     broadcasts: tuple[str, ...]
     quantization: QuantizationReport | None = None
     fallback_operations: tuple[tuple[str, int], ...] = ()
-    approximate_operations: tuple[tuple[str, int], ...] = ()
 
     @property
     def output(self) -> TensorSpec:
@@ -149,9 +146,8 @@ class GenerationResult(ArtifactResult):
     number of token IDs it accepts, and ``top_k`` the number of largest
     logits it lists (``None``: none). ``broadcasts`` are ``NAME init``,
     ``NAME reset``, ``NAME prefill``, ``NAME decode`` and
-    ``NAME prepare for save``. ``quantization``,
-    ``fallback_operations`` and ``approximate_operations`` are as for
-    ``TranspileResult``.
+    ``NAME prepare for save``. ``quantization`` and
+    ``fallback_operations`` are as for ``TranspileResult``.
     """
 
     inputs: tuple[TensorSpec, ...]
@@ -162,7 +158,6 @@ class GenerationResult(ArtifactResult):
     broadcasts: tuple[str, ...]
     quantization: QuantizationReport | None = None
     fallback_operations: tuple[tuple[str, int], ...] = ()
-    approximate_operations: tuple[tuple[str, int], ...] = ()
 
 
 def generation_result(
@@ -217,7 +212,6 @@ def generation_result(
         ),
         quantization=result.quantization,
         fallback_operations=result.fallback_operations,
-        approximate_operations=result.approximate_operations,
     )
 
 
@@ -283,7 +277,7 @@ class ProgramResult(ArtifactResult):
     ``broadcasts`` are the messages that run it: one per entry point
     (``NAME ENTRY``), then ``NAME init``, ``NAME reset`` and
     ``NAME prepare for save``.
-    ``quantization``, ``fallback_operations`` and ``approximate_operations``
+    ``quantization`` and ``fallback_operations``
     are as for ``TranspileResult``, summed over the entry points.
     """
 
@@ -292,7 +286,6 @@ class ProgramResult(ArtifactResult):
     broadcasts: tuple[str, ...]
     quantization: QuantizationReport | None = None
     fallback_operations: tuple[tuple[str, int], ...] = ()
-    approximate_operations: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -347,8 +340,6 @@ class VerifyResult:
     sprite wrote. Error fields compare flattened values. ``worst_index`` is
     zero-based and is ``None`` for an empty result. Output-length mismatches
     return a failed result with infinite aggregate errors.
-    ``approximate_operations`` repeats the export's approximate kernels when
-    ``verify`` was given its result, since they explain small differences.
     """
 
     passed: bool
@@ -359,7 +350,6 @@ class VerifyResult:
     max_rel_error: float
     mean_abs_error: float
     worst_index: int | None
-    approximate_operations: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -368,12 +358,10 @@ class MultiOutputVerifyResult:
 
     ``outputs`` holds one ``VerifyResult`` per output list, in the exported
     order. ``passed`` is true only when every comparison passes.
-    ``approximate_operations`` is as for ``VerifyResult``.
     """
 
     passed: bool
     outputs: tuple[VerifyResult, ...]
-    approximate_operations: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)

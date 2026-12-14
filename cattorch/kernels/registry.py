@@ -6,11 +6,10 @@ import copy
 import itertools
 import math
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Literal, cast
+from typing import Callable, Iterable
 
 import torch
 
-from cattorch.config.fast import FastConfig
 from cattorch.models.huggingface import (
     convert_huggingface_experts, is_huggingface_experts, prepare_huggingface_models,
 )
@@ -19,11 +18,11 @@ from cattorch.kernels.api import Kernel, _KernelInstruction
 from cattorch.models.moe_detection import detect_custom_moe
 from cattorch.models.adapters import AdapterContext, ModuleAdapter as PublicModuleAdapter
 from cattorch.kernels.convolution import CONVOLUTION_KERNELS, POOLING_KERNELS
-from cattorch.kernels.elementwise import FAST_GELU_KERNEL, elementwise_kernel
+from cattorch.kernels.elementwise import elementwise_kernel
 from cattorch.kernels.linear import LINEAR_KERNEL, matmul_kernel
 from cattorch.kernels.normalization import (
-    BATCH_NORM_KERNEL, FAST_LAYER_NORM_KERNEL, FAST_SOFTMAX_KERNEL, LAYER_NORM_KERNEL,
-    LOG_SOFTMAX_KERNELS, MEAN_KERNEL, RMS_NORM_KERNEL, SOFTMAX_KERNELS,
+    BATCH_NORM_KERNEL, LAYER_NORM_KERNEL, LOG_SOFTMAX_KERNELS, MEAN_KERNEL,
+    RMS_NORM_KERNEL, SOFTMAX_KERNELS,
 )
 from cattorch.kernels.moe import (
     EXPERT_FAMILY_MOE_KERNEL, ROUTED_EXPERTS_KERNEL, STACKED_SWIGLU_MOE_KERNEL,
@@ -40,7 +39,7 @@ from cattorch.models.model_transforms import mode_dependent_modules
 
 # A kernel's instruction class, or a function that picks one from the arguments.
 KernelFactory = Callable[..., _KernelInstruction]
-Validator = Callable[[torch.fx.Node, FastConfig, bool], str | None]
+Validator = Callable[[torch.fx.Node], str | None]
 Observation = tuple[torch.Tensor, torch.Tensor, str]
 Observer = Callable[[object, tuple, dict, object], Iterable[Observation]]
 PrivateModuleAdapter = Callable[[torch.nn.Module, AdapterContext], torch.nn.Module]
@@ -56,19 +55,10 @@ class OperationRule:
     """
 
     target: str
-    exact_kernel: KernelFactory | None = None
-    fast_kernel: KernelFactory | None = None
-    fast_flag: Literal["activations", "layer_norm", "softmax"] | None = None
+    kernel: KernelFactory | None = None
     validator: Validator | None = None
     observer: Observer | None = None
     lowering_target: object | None = None
-
-    def kernel(self, *, fast: bool, config: FastConfig) -> KernelFactory | None:
-        if fast and self.fast_kernel is not None:
-            enabled = self.fast_flag is None or bool(getattr(config, self.fast_flag))
-            if enabled:
-                return self.fast_kernel
-        return self.exact_kernel
 
 
 def eval_mode_copy_warning(model: torch.nn.Module) -> None:
@@ -92,8 +82,6 @@ class OperatorRegistry:
         self._module_adapters: dict[type[torch.nn.Module], PrivateModuleAdapter] = {}
         self._expert_families: dict[int, object] = {}
         self._next_expert_family = 0
-        # Targets given an approximate kernel through ``register_kernel``.
-        self._approximate_targets: set[str] = set()
 
     def for_export(self, *, adapters=(), kernels=()) -> "OperatorRegistry":
         """A copy with an export's adapters and kernels registered."""
@@ -108,7 +96,6 @@ class OperatorRegistry:
         result = OperatorRegistry()
         result._operations = self._operations.copy()
         result._module_adapters = self._module_adapters.copy()
-        result._approximate_targets = set(self._approximate_targets)
         return result
 
     @property
@@ -138,54 +125,34 @@ class OperatorRegistry:
     def register_kernel(self, kernel: Kernel) -> None:
         """Register a context ``Kernel``, merging into any existing rule.
 
-        An exact kernel replaces the rule's exact lowering; an approximate
-        one replaces its fast lowering and flag. The observer,
-        ``lowering_target``, registry validator and the other variant are
-        kept, unlike ``register_operation`` which replaces the whole rule.
+        Replaces the rule's kernel while keeping its observer,
+        ``lowering_target``, and registry validator, unlike
+        ``register_operation`` which replaces the whole rule.
         """
         rule = self._operations.get(kernel.target_name)
         if rule is None:
             rule = OperationRule(target=kernel.target_name)
-        instruction = kernel.instruction_class()
-        if not kernel.approximate:
-            # An exact kernel also replaces the built-in approximate one, so
-            # fast mode runs it too, unless an approximate kernel was passed.
-            fast_kernel = (
-                rule.fast_kernel if kernel.target_name in self._approximate_targets else None
-            )
-            rule = replace(rule, exact_kernel=instruction, fast_kernel=fast_kernel,
-                           fast_flag=rule.fast_flag if fast_kernel else None)
-        else:
-            self._approximate_targets.add(kernel.target_name)
-            rule = replace(
-                rule, fast_kernel=instruction,
-                fast_flag=cast(Literal["activations", "layer_norm", "softmax"] | None,
-                               kernel.fast_flag),
-            )
+        rule = replace(rule, kernel=kernel.instruction_class())
         self._operations[kernel.target_name] = rule
 
     def operation(self, target: str) -> OperationRule | None:
         return self._operations.get(target)
 
-    def replaced_targets(self, *, fast: bool, config: FastConfig) -> frozenset[str]:
+    def replaced_targets(self) -> frozenset[str]:
         """Operations whose kernel here isn't the library's own, such as a
         kernel passed to an export."""
         default = _DEFAULT_REGISTRY
         return frozenset(
             target for target in self._operations
-            if self.kernel(target, fast=fast, config=config)
-            is not default.kernel(target, fast=fast, config=config)
+            if self.kernel(target) is not default.kernel(target)
         )
 
-    def kernel(
-        self, target: str, *, fast: bool, config: FastConfig,
-    ) -> KernelFactory | None:
+    def kernel(self, target: str) -> KernelFactory | None:
         rule = self.operation(target)
-        return None if rule is None else rule.kernel(fast=fast, config=config)
+        return None if rule is None else rule.kernel
 
     def validate(
-        self, node: torch.fx.Node, *, fast: bool, config: FastConfig,
-        dynamic_axes=None, resolve_weight=None,
+        self, node: torch.fx.Node, *, dynamic_axes=None, resolve_weight=None,
     ) -> str | None:
         """A reason ``node`` can't be lowered, or ``None``.
 
@@ -195,12 +162,10 @@ class OperatorRegistry:
         rule = self.operation(str(node.target))
         if rule is None:
             return None
-        detail = None if rule.validator is None else rule.validator(node, config, fast)
+        detail = None if rule.validator is None else rule.validator(node)
         if detail is not None:
             return detail
-        # A context kernel validates only when it is the one that will run.
-        selected = rule.kernel(fast=fast, config=config)
-        validate_node = getattr(selected, "validate_node", None)
+        validate_node = getattr(rule.kernel, "validate_node", None)
         return None if validate_node is None else validate_node(
             node, dynamic_axes=dynamic_axes, resolve_weight=resolve_weight,
         )
@@ -369,7 +334,7 @@ def _shape(value) -> torch.Size:
     return value.meta["val"].shape if hasattr(value, "meta") and "val" in value.meta else torch.Size([])
 
 
-def _validate_add_sub(node, _config, _fast) -> str | None:
+def _validate_add_sub(node) -> str | None:
     alpha = node.kwargs.get("alpha", 1)
     return None if alpha == 1 else f"The alpha={alpha!r} variant is not supported"
 
@@ -396,20 +361,20 @@ def _mean_kernel(torch_name, output, *args):
     return _REDUCTION_INSTRUCTIONS[str(torch_name)](torch_name, output, *args)
 
 
-def _validate_bitwise_not(node, _config, _fast) -> str | None:
+def _validate_bitwise_not(node) -> str | None:
     value = node.args[0].meta.get("val") if hasattr(node.args[0], "meta") else None
     if value is not None and value.dtype == torch.bool:
         return None
     return "Bitwise not is only supported on bool tensors"
 
 
-def _validate_clamp(node, _config, _fast) -> str | None:
+def _validate_clamp(node) -> str | None:
     if any(hasattr(bound, "name") for bound in node.args[1:]):
         return "Clamp bounds must be numbers, not tensors"
     return None
 
 
-def _validate_convolution(node, _config, _fast) -> str | None:
+def _validate_convolution(node) -> str | None:
     dimensions = 1 if str(node.target) == "aten.conv1d.default" else 2
     # Unbatched inputs have the same layout as a batch of one.
     if len(_shape(node.args[0])) not in {dimensions + 1, dimensions + 2}:
@@ -427,28 +392,28 @@ def _validate_pool_rank(node, dimensions) -> str | None:
     return None
 
 
-def _validate_max_pool(node, _config, _fast) -> str | None:
+def _validate_max_pool(node) -> str | None:
     dimensions = 1 if str(node.target) == "aten.max_pool1d.default" else 2
     return _validate_pool_rank(node, dimensions)
 
 
-def _validate_adaptive_pool(node, _config, _fast) -> str | None:
+def _validate_adaptive_pool(node) -> str | None:
     return _validate_pool_rank(node, 2)
 
 
-def _validate_avg_pool(node, _config, _fast) -> str | None:
+def _validate_avg_pool(node) -> str | None:
     dimensions = 1 if str(node.target) == "aten.avg_pool1d.default" else 2
     return _validate_pool_rank(node, dimensions)
 
 
-def _validate_batch_norm(node, _config, _fast) -> str | None:
+def _validate_batch_norm(node) -> str | None:
     training = bool(node.args[5]) if len(node.args) > 5 else False
     if training or node.args[3] is None or node.args[4] is None:
         return "BatchNorm requires evaluation-mode running statistics"
     return None
 
 
-def _validate_matmul(node, _config, _fast) -> str | None:
+def _validate_matmul(node) -> str | None:
     left_shape = _shape(node.args[0])
     right_shape = _shape(node.args[1])
     if len(right_shape) <= 2:
@@ -1125,24 +1090,10 @@ def _build_default_registry() -> OperatorRegistry:
         "aten.matmul.default": _observe_matmul,
         "aten.bmm.default": _observe_matmul,
     }
-    fast: dict[
-        str,
-        tuple[
-            KernelFactory | None,
-            Literal["activations", "layer_norm", "softmax"] | None,
-        ],
-    ] = {
-        "aten.gelu.default": (FAST_GELU_KERNEL.instruction_class(), "activations"),
-        "aten.layer_norm.default": (FAST_LAYER_NORM_KERNEL.instruction_class(), "layer_norm"),
-        "aten.softmax.int": (FAST_SOFTMAX_KERNEL.instruction_class(), "softmax"),
-    }
     for target, kernel in exact.items():
-        fast_kernel, fast_flag = fast.get(target, (None, None))
         registry.register_operation(OperationRule(
             target=target,
-            exact_kernel=kernel,
-            fast_kernel=fast_kernel,
-            fast_flag=fast_flag,
+            kernel=kernel,
             validator=validators.get(target),
             observer=observers.get(target),
         ))

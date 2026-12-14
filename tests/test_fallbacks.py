@@ -53,7 +53,7 @@ def test_analyze_reports_fallbacks():
     assert any("aten.mish.default" in warning for warning in report.warnings)
 
 
-def test_programs_report_fallbacks_and_approximations_over_their_entry_points(tmp_path):
+def test_programs_report_fallbacks_over_their_entry_points(tmp_path):
     class Two(Mixed):
         def gelu(self, x):
             return F.gelu(F.mish(x))
@@ -66,12 +66,11 @@ def test_programs_report_fallbacks_and_approximations_over_their_entry_points(tm
         ),
     ))
     torch.manual_seed(0)
-    result = transpile(Two().eval(), program, tmp_path / "two", optimization="fast")
+    result = transpile(Two().eval(), program, tmp_path / "two")
     assert result.fallback_operations == (
         ("aten.hardsigmoid.default", 1), ("aten.mish.default", 3),
     )
     assert any("aten.mish.default (3 calls)" in warning for warning in result.warnings)
-    assert result.approximate_operations == (("aten.gelu.default", 1),)
 
 
 def test_addmm_with_a_bias_vector_is_a_linear_layer(tmp_path):

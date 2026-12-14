@@ -28,7 +28,7 @@ import cattorch.experimental
 STABLE = {
     "transpile", "transpile_tokenizer", "verify", "build_project", "add_to_project",
     "CharTokenizer", "BPETokenizer", "SentencePieceBPETokenizer",
-    "FastConfig", "FastLayerConfig", "StorageConfig", "QuantizationConfig",
+    "CompressionConfig", "LayerCompressionConfig", "StorageConfig", "QuantizationConfig",
     "QuantizationOverride", "CodegenConfig",
     "GenerationProgram", "RecurrentGenerationProgram", "BoundedDimension", "rotary_embedding",
     "ExportProgram", "EntryPoint", "Input", "Output", "State", "StateInput", "StateUpdate",

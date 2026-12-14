@@ -17,8 +17,8 @@ from cattorch.models.adapters import ModuleAdapter
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import UnsupportedModelError
 from cattorch.config.export_options import validate_export_options
-from cattorch.models.fast import prepare_fast_model
-from cattorch.config.fast import FastConfig
+from cattorch.models.compression import prepare_compressed_model
+from cattorch.config.compression import CompressionConfig
 from cattorch.capture.runtime_axes import JointLengthError
 from cattorch.models.model_transforms import fold_eval_batch_norms
 from cattorch.compiler.input_checks import _checked_index_inputs, refuse_runtime_index_checks
@@ -611,8 +611,7 @@ def transpile_program(
     sig_figs: int | None = None,
     *,
     name: str | None = None,
-    optimization="exact",
-    fast_config=None,
+    compression=None,
     storage=None,
     quantization=None,
     calibration_calls: tuple[ProgramCall, ...] | None = None,
@@ -705,7 +704,7 @@ def transpile_program(
         return renames.get(default, default)
 
     validate_export_options(
-        name=name, optimization=optimization, fast_config=fast_config,
+        name=name, compression=compression,
         storage=storage, quantization=quantization, codegen=codegen,
         sig_figs=sig_figs, adapters=adapters,
     )
@@ -752,9 +751,9 @@ def transpile_program(
     prepared_model = registry.adapt_model(
         model, state_names=frozenset(states), _copy=not _owned_model or dynamic_entries,
     )
-    config = fast_config or FastConfig()
-    if optimization == "fast":
-        prepared_model = prepare_fast_model(
+    config = compression or CompressionConfig()
+    if config.enabled:
+        prepared_model = prepare_compressed_model(
             prepared_model, config, methods=tuple(entry.method for entry in program.entrypoints),
         )
     prepared_model = fold_eval_batch_norms(
@@ -795,7 +794,6 @@ def transpile_program(
     # Why layer sharing skipped each entry point, when it was asked for.
     unshared_layers: dict[str, str | None] = {}
     fallbacks: Counter[str] = Counter()
-    approximations: Counter[str] = Counter()
     sharded_names: set[str] = set()
     interface_capacities: dict[str, int] = {}
     payload_names: set[str] = set()
@@ -834,8 +832,7 @@ def transpile_program(
                 wrapper,
                 tuple(arguments),
                 sig_figs,
-                optimization=optimization,
-                fast_config=fast_config,
+                compression=compression,
                 storage=resolved_storage,
                 quantization=quantization,
                 codegen=sub_codegen,
@@ -1020,7 +1017,6 @@ def transpile_program(
         if codegen.layer_sharing:
             unshared_layers[entrypoint.name] = sub_result.unshared_layers
         fallbacks.update(dict(sub_result.fallback_operations))
-        approximations.update(dict(sub_result.approximate_operations))
         sharded_names.update(storage_names.get(name, name) for name in sub_result.sharded_lists)
         quantization_report = sub_result.quantization
 
@@ -1363,13 +1359,12 @@ def transpile_program(
         broadcasts=broadcasts,
         quantization=quantization_report,
         fallback_operations=tuple(sorted(fallbacks.items())),
-        approximate_operations=tuple(sorted(approximations.items())),
     )
     if _has_lengths(program):
         check_entry_lengths(
-            model, program, result, adapters=adapters, optimization=optimization,
+            model, program, result, adapters=adapters,
             storage=storage, quantization=quantization, sig_figs=sig_figs,
-            fast_config=fast_config, kernels=kernels,
+            compression=compression, kernels=kernels,
             gptq_reference=gptq_reference,
         )
     return result

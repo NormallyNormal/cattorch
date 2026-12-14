@@ -11,8 +11,8 @@ import torch.nn.functional as F
 from cattorch import (
     CattorchWarning,
     CodegenConfig,
-    FastConfig,
-    FastLayerConfig,
+    CompressionConfig,
+    LayerCompressionConfig,
     GenerationProgram,
     StorageConfig,
     TranspileResult,
@@ -22,12 +22,12 @@ from cattorch import (
     verify,
 )
 from cattorch.capture.graph import _prepare_graph
-from cattorch.models.fast import prepare_fast_matmul_weights, prepare_fast_model
+from cattorch.models.compression import prepare_compressed_matmul_weights, prepare_compressed_model
 from cattorch.projects.benchmark import (
     build_benchmark_suite, build_generation_benchmark_suite, build_paired_benchmark,
 )
 from cattorch.projects.benchmark_analysis import (
-    EXACT_TIMINGS, FAST_TIMINGS, SUITE_RESULTS, analyze_benchmark,
+    BASELINE_TIMINGS, COMPRESSED_TIMINGS, SUITE_RESULTS, analyze_benchmark,
 )
 from cattorch.scratch.dsl import (
     Program,
@@ -305,54 +305,39 @@ def test_dsl_auto_lowers_safe_index_mutation_to_for_each():
     assert "data_changevariableby" not in opcodes
 
 
-@pytest.mark.parametrize("mode", ["exact", "fast"])
-def test_optimization_modes_preserve_results(tmp_path, mode):
+def test_export_preserves_results(tmp_path):
     torch.manual_seed(4)
     model = LinearActivation().eval()
     x = torch.randn(2, 3)
     expected = model(x).flatten().tolist()
-    path = tmp_path / mode
-    transpile(model, x, str(path), optimization=mode)
+    path = tmp_path / "exact"
+    transpile(model, x, str(path))
     actual = _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     torch.testing.assert_close(torch.tensor(actual), torch.tensor(expected), atol=1e-4, rtol=0)
-
-
-def test_invalid_optimization_mode(tmp_path):
-    with pytest.raises(ValueError, match="optimization must be"):
-        transpile(LinearActivation(), torch.randn(1, 3), str(tmp_path / "bad"), optimization="none")
-
-
-def test_fast_config_is_only_valid_in_fast_mode(tmp_path):
-    with pytest.raises(ValueError, match="fast_config can only"):
-        transpile(
-            LinearActivation(), torch.randn(1, 3), str(tmp_path / "bad_config"),
-            optimization="exact", fast_config=FastConfig(),
-        )
 
 
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"pruning": 1.0},
-        {"pruning": True},
+        {"block_pruning": 1.0},
+        {"block_pruning": True},
         {"rank": 2.5},
         {"rank": 0},
         {"rank_ratio": 0},
         {"rank": 2, "rank_ratio": 0.5},
     ],
 )
-def test_fast_layer_config_rejects_invalid_values(kwargs):
+def test_layer_compression_config_rejects_invalid_values(kwargs):
     with pytest.raises((TypeError, ValueError)):
-        FastLayerConfig(**kwargs)
+        LayerCompressionConfig(**kwargs)
 
 
-@pytest.mark.parametrize("mode", ["exact", "fast"])
-def test_multi_head_causal_softmax_broadcasts_mask_and_stays_finite(tmp_path, mode):
+def test_multi_head_causal_softmax_broadcasts_mask_and_stays_finite(tmp_path):
     torch.manual_seed(8)
     model = MultiHeadCausalSoftmax().eval()
     scores = torch.randn(1, 2, 4, 4)
-    path = tmp_path / f"causal_{mode}"
-    transpile(model, scores, str(path), optimization=mode)
+    path = tmp_path / "causal"
+    transpile(model, scores, str(path))
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), scores.flatten().tolist())
     ).reshape_as(scores)
@@ -367,7 +352,7 @@ def test_exact_lifecycle_is_idempotent_and_repeatable(tmp_path):
     first = torch.randn(2, 3)
     second = torch.randn(2, 3)
     path = tmp_path / "lifecycle"
-    transpile(model, first, str(path), optimization="exact")
+    transpile(model, first, str(path))
     sprite = load_sprite(path.with_suffix(".sprite3"))
     opcodes = {block["opcode"] for block in sprite["blocks"].values()}
     assert {"procedures_definition", "procedures_prototype", "procedures_call"} <= opcodes
@@ -390,11 +375,11 @@ def test_exact_linear_uses_direct_weight_layout_and_fuses_epilogue(tmp_path):
     model = LinearActivation().eval()
     x = torch.randn(2, 3)
     base = tmp_path / "exact"
-    transpile(model, x, str(base), optimization="exact")
+    transpile(model, x, str(base))
     sprite = load_sprite(base.with_suffix(".sprite3"))
     exact_variables = {entry[0] for entry in sprite["variables"].values()}
-    assert "_weight_offset" in exact_variables
-    assert "_weight_index" not in exact_variables
+    assert "_weight_index" in exact_variables
+    assert "_weight_offset" not in exact_variables
 
 
 def test_grouped_linear_matches_previous_kernel_with_rows_bias_residual_and_relu(
@@ -410,7 +395,7 @@ def test_grouped_linear_matches_previous_kernel_with_rows_bias_residual_and_relu
         monkeypatch.setattr(optimized_linear, "GROUPED_MIN_MACS", threshold)
         base = tmp_path / name
         transpile(
-            model, (value, residual), str(base), optimization="exact",
+            model, (value, residual), str(base),
             storage=StorageConfig(compression=False),
         )
         sprite = load_sprite(base.with_suffix(".sprite3"))
@@ -429,12 +414,12 @@ def test_grouped_linear_matches_previous_kernel_with_rows_bias_residual_and_relu
     previous_variables = {entry[0] for entry in sprites["previous"]["variables"].values()}
     grouped_variables = {entry[0] for entry in sprites["grouped"]["variables"].values()}
     assert "_sum a" not in previous_variables
-    assert {"_sum a", "_sum b", "_sum c", "_sum d", "_input value"} <= grouped_variables
+    assert {"_sum a", "_sum b", "_sum c", "_sum d", "_sum e", "_sum f", "_sum g", "_sum h", "_v0"} <= grouped_variables
     grouped_mutations = {
         block.get("fields", {}).get("VARIABLE", [None])[0]
         for block in sprites["grouped"]["blocks"].values()
     }
-    assert "_weight" in grouped_mutations
+    assert {"_w0", "_w1"} <= grouped_mutations
     assert not {"_weight a", "_weight b", "_weight c", "_weight d"} & grouped_mutations
 
     weight = model.linear.weight.detach()
@@ -456,7 +441,6 @@ def test_large_grouped_linear_uses_row_aligned_physical_weights(tmp_path):
         model,
         value,
         str(path),
-        optimization="exact",
         storage=StorageConfig(compression=False),
     )
     sprite = load_sprite(path.with_suffix(".sprite3"))
@@ -556,7 +540,7 @@ def test_swiglu_weights_are_row_sharded_at_the_float_storage_cap(
     assert verify(stored, value, result).passed
 
 
-@pytest.mark.parametrize("inner,outputs", [(128, 128), (384, 129)])
+@pytest.mark.parametrize("inner,outputs", [(16, 16), (384, 3)])
 def test_grouped_linear_keeps_fallback_for_small_or_non_multiple_shapes(
     tmp_path, inner, outputs,
 ):
@@ -564,13 +548,13 @@ def test_grouped_linear_keeps_fallback_for_small_or_non_multiple_shapes(
     value = torch.randn(1, inner)
     base = tmp_path / f"fallback_{inner}_{outputs}"
     transpile(
-        model, value, str(base), optimization="exact",
+        model, value, str(base),
         storage=StorageConfig(compression=False),
     )
     sprite = load_sprite(base.with_suffix(".sprite3"))
     variables = {entry[0] for entry in sprite["variables"].values()}
     assert "_sum a" not in variables
-    assert "_weight_offset" in variables
+    assert "_weight_index" in variables
 
 
 def test_linear_epilogue_keeps_two_residuals_apart(tmp_path):
@@ -594,12 +578,12 @@ def test_exact_fuses_same_shape_arithmetic_chain(tmp_path):
     torch.manual_seed(27)
     model = ArithmeticChain().eval()
     inputs = tuple(torch.randn(2, 3) for _ in range(3))
-    graph = _prepare_graph(model, inputs, optimization="exact")
+    graph = _prepare_graph(model, inputs)
     assert len(graph.elementwise_fusions) == 1
     assert len(next(iter(graph.elementwise_fusions.values()))) == 3
 
     base = tmp_path / "arithmetic_exact"
-    transpile(model, inputs, str(base), optimization="exact")
+    transpile(model, inputs, str(base))
     sprite = load_sprite(base.with_suffix(".sprite3"))
 
     emulator = SpriteEmulator(sprite)
@@ -617,22 +601,23 @@ def test_exact_fuses_same_shape_arithmetic_chain(tmp_path):
 def test_paired_benchmark_project_and_analyzer(tmp_path):
     project_path = build_paired_benchmark(
         LinearActivation().eval(), torch.randn(2, 3), tmp_path / "paired.sb3",
+        compression=CompressionConfig(layers=LayerCompressionConfig(block_pruning=0.5)),
         warmups=1, repeats=3,
     )
     project, assets = read_archive(project_path, PROJECT_JSON)
     assert [target["name"] for target in project["targets"]] == [
-        "Stage", "cattorch exact", "cattorch fast",
+        "Stage", "cattorch baseline", "cattorch compressed",
     ]
     stage = project["targets"][0]
     for entry in stage["lists"].values():
-        if entry[0] == EXACT_TIMINGS:
+        if entry[0] == BASELINE_TIMINGS:
             entry[1] = [2.0, 2.2, 1.8]
-        elif entry[0] == FAST_TIMINGS:
+        elif entry[0] == COMPRESSED_TIMINGS:
             entry[1] = [1.0, 1.1, 0.9]
     write_archive(project_path, project, assets, PROJECT_JSON)
 
     report = analyze_benchmark(project_path)
-    assert (report.kind, report.baseline, report.candidate) == ("paired", "exact", "fast")
+    assert (report.kind, report.baseline, report.candidate) == ("paired", "baseline", "compressed")
     assert (report.repeats, report.warmups) == (3, 1)
     (case,) = report.cases
     assert case.baseline_timings == (2.0, 2.2, 1.8)
@@ -641,15 +626,15 @@ def test_paired_benchmark_project_and_analyzer(tmp_path):
     assert case.output_max_abs_error is None  # Project was built, not run.
 
     for entry in stage["lists"].values():
-        if entry[0] == EXACT_TIMINGS:
+        if entry[0] == BASELINE_TIMINGS:
             entry[1] = [0.033, 0.033]
-        elif entry[0] == FAST_TIMINGS:
+        elif entry[0] == COMPRESSED_TIMINGS:
             entry[1] = [0, 0]
     # A sprite's output is the global, on the stage, named after it.
-    exact_output = next(
-        entry for entry in stage["lists"].values() if entry[0] == "cattorch exact output"
+    baseline_output = next(
+        entry for entry in stage["lists"].values() if entry[0] == "cattorch baseline output"
     )
-    exact_output[1] = [1.0]
+    baseline_output[1] = [1.0]
     write_archive(project_path, project, assets, PROJECT_JSON)
 
     (below_resolution,) = analyze_benchmark(project_path).cases
@@ -672,7 +657,7 @@ def test_benchmark_suite_runs_init_before_timed_repeats_and_analyzes(tmp_path):
     project, assets = read_archive(suite_path, PROJECT_JSON)
 
     assert [target["name"] for target in project["targets"]] == [
-        "Stage", "first exact", "first fast", "second exact", "second fast",
+        "Stage", "first forward", "second forward",
     ]
     stage = project["targets"][0]
     result_list = next(
@@ -710,45 +695,42 @@ def test_benchmark_suite_runs_init_before_timed_repeats_and_analyzes(tmp_path):
     ]
     assert all(block["inputs"]["TIMES"][1][1] == 3 for block in timed_repeats)
 
-    result_list[1] = [
-        "first exact: 3.0", "first fast: 2.0",
-        "second exact: 8.0", "second fast: 4.0",
-    ]
+    result_list[1] = ["first forward: 3.0", "second forward: 8.0"]
     write_archive(suite_path, project, assets, PROJECT_JSON)
 
     report = analyze_benchmark(suite_path)
     assert report.kind == "suite"
+    assert (report.baseline, report.candidate) == ("forward", None)
     assert report.repeats == 3
-    assert [item.speedup for item in report.cases] == [1.5, 2.0]
+    assert [item.speedup for item in report.cases] == [None, None]
     # Seconds per call: the timed total over the repeats.
     assert [item.baseline_seconds for item in report.cases] == [1.0, pytest.approx(8 / 3)]
 
 
-def test_fast_benchmark_suite_compares_exact_and_fast(tmp_path):
-    case_config = FastConfig(
-        activations=False,
-        layers=FastLayerConfig(block_pruning=0.5),
+def test_compression_benchmark_suite_compares_baseline_and_compressed(tmp_path):
+    case_config = CompressionConfig(
+        layers=LayerCompressionConfig(block_pruning=0.5),
     )
     suite_path = build_benchmark_suite(
         [("linear", nn.Linear(16, 12).eval(), torch.randn(2, 16), case_config)],
-        tmp_path / "fast_suite.sb3",
+        tmp_path / "compressed_suite.sb3",
         repeats=10,
     )
     project, assets = read_archive(suite_path, PROJECT_JSON)
     assert [target["name"] for target in project["targets"]] == [
-        "Stage", "linear exact", "linear fast",
+        "Stage", "linear baseline", "linear compressed",
     ]
-    fast_target = project["targets"][2]
+    compressed_target = project["targets"][2]
     assert "_linear_block_offsets" in {
-        entry[0] for entry in fast_target["lists"].values()
+        entry[0] for entry in compressed_target["lists"].values()
     }
     stage = project["targets"][0]
     results = next(entry for entry in stage["lists"].values() if entry[0] == SUITE_RESULTS)
-    results[1] = ["linear exact: 2.0", "linear fast: 1.0"]
+    results[1] = ["linear baseline: 2.0", "linear compressed: 1.0"]
     write_archive(suite_path, project, assets, PROJECT_JSON)
 
     report = analyze_benchmark(suite_path)
-    assert (report.baseline, report.candidate) == ("exact", "fast")
+    assert (report.baseline, report.candidate) == ("baseline", "compressed")
     (case,) = report.cases
     assert (case.baseline_seconds, case.candidate_seconds) == (0.2, 0.1)
     assert case.speedup == 2.0
@@ -775,88 +757,28 @@ def test_exact_adaptive_pool_handles_nonuniform_receptive_fields(tmp_path):
     x = torch.randn(1, 2, 5, 7)
     expected = model(x)
     path = tmp_path / "adaptive_nonuniform"
-    transpile(model, x, str(path), optimization="exact")
+    transpile(model, x, str(path))
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     ).reshape_as(expected)
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
 
 
-@pytest.mark.parametrize(
-    ("model", "expected"),
-    [
-        (nn.GELU(approximate="tanh").eval(), lambda x: x * torch.sigmoid(1.702 * x)),
-    ],
-    ids=("quick_gelu",),
-)
-def test_fast_activations_use_documented_approximations(tmp_path, model, expected):
-    x = torch.linspace(-5, 5, 41)
-    path = tmp_path / type(model).__name__
-    transpile(model, x, str(path), optimization="fast")
-    actual = torch.tensor(
-        _run(load_sprite(path.with_suffix(".sprite3")), x.tolist())
-    )
-    torch.testing.assert_close(actual, expected(x), atol=1e-5, rtol=0)
-
-
-def test_fast_fused_linear_uses_quick_gelu_and_can_be_disabled(tmp_path):
-    torch.manual_seed(21)
-    model = LinearGelu().eval()
-    x = torch.randn(2, 3)
-    linear = model.linear(x)
-
-    fast_path = tmp_path / "fused_quick_gelu"
-    transpile(model, x, str(fast_path), optimization="fast")
-    fast = torch.tensor(
-        _run(load_sprite(fast_path.with_suffix(".sprite3")), x.flatten().tolist())
-    ).reshape(2, 4)
-    torch.testing.assert_close(
-        fast, linear * torch.sigmoid(1.702 * linear), atol=1e-4, rtol=0,
-    )
-
-    disabled_path = tmp_path / "fused_exact_gelu"
-    transpile(
-        model, x, str(disabled_path), optimization="fast",
-        fast_config=FastConfig(activations=False),
-    )
-    disabled = torch.tensor(
-        _run(load_sprite(disabled_path.with_suffix(".sprite3")), x.flatten().tolist())
-    ).reshape(2, 4)
-    torch.testing.assert_close(disabled, model(x), atol=1e-4, rtol=0)
-
-
-@pytest.mark.parametrize("mode", ["exact", "fast"])
-def test_swiglu_fusion_is_exact_in_both_modes(tmp_path, mode):
+def test_swiglu_fusion_is_exact(tmp_path):
     torch.manual_seed(22)
     model = SwiGLU().eval()
     x = torch.randn(3, 8)
-    path = tmp_path / f"swiglu_{mode}"
-    transpile(model, x, str(path), optimization=mode)
+    path = tmp_path / "swiglu"
+    transpile(model, x, str(path))
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     ).reshape_as(model(x))
     torch.testing.assert_close(actual, model(x), atol=1e-4, rtol=0)
-    graph = _prepare_graph(model, (x,), optimization=mode)
+    graph = _prepare_graph(model, (x,))
     assert len(graph.paired_swiglu_fusions) == 1
     sprite = load_sprite(path.with_suffix(".sprite3"))
     variables = {entry[0] for entry in sprite["variables"].values()}
     assert {"_gate sum", "_value sum", "_input value"} <= variables
-
-
-def test_fast_layernorm_matches_one_pass_formula(tmp_path):
-    torch.manual_seed(23)
-    model = nn.LayerNorm(8).eval()
-    x = torch.randn(4, 8)
-    mean = x.double().mean(dim=-1, keepdim=True)
-    variance = x.double().square().mean(dim=-1, keepdim=True) - mean.square()
-    expected = (x.double() - mean) / torch.sqrt(torch.clamp_min(variance, 0) + model.eps)
-    path = tmp_path / "fast_layernorm"
-    transpile(model, x, str(path), optimization="fast")
-    actual = torch.tensor(
-        _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist()),
-        dtype=torch.double,
-    ).reshape_as(expected)
-    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
 
 
 class NamedLinear(nn.Module):
@@ -925,23 +847,23 @@ def test_oversized_static_matmul_uses_row_aligned_output_groups(tmp_path):
 @pytest.mark.parametrize(
     "policy",
     [
-        FastLayerConfig(rank=4),
-        FastLayerConfig(block_pruning=0.5),
-        FastLayerConfig(rank=4, block_pruning=0.5),
+        LayerCompressionConfig(rank=4),
+        LayerCompressionConfig(block_pruning=0.5),
+        LayerCompressionConfig(rank=4, block_pruning=0.5),
     ],
     ids=("low_rank", "pruned", "low_rank_pruned"),
 )
-def test_fast_weight_transforms_match_the_transformed_pytorch_model(tmp_path, policy):
+def test_compressed_weight_transforms_match_the_transformed_pytorch_model(tmp_path, policy):
     torch.manual_seed(29)
     model = NamedLinear().eval()
     original_weight = model.projection.weight.detach().clone()
     x = torch.randn(3, 16)
-    config = FastConfig(layers=policy, activations=False, layer_norm=False, softmax=False)
-    transformed = prepare_fast_model(model, config)
+    config = CompressionConfig(layers=policy)
+    transformed = prepare_compressed_model(model, config)
     expected = transformed(x)
 
-    path = tmp_path / "fast_weights"
-    transpile(model, x, str(path), optimization="fast", fast_config=config)
+    path = tmp_path / "compressed_weights"
+    transpile(model, x, str(path), compression=config)
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     ).reshape_as(expected)
@@ -949,33 +871,33 @@ def test_fast_weight_transforms_match_the_transformed_pytorch_model(tmp_path, po
     torch.testing.assert_close(model.projection.weight, original_weight)
 
 
-def test_fast_module_override_replaces_global_weight_policy():
+def test_compression_module_override_replaces_global_weight_policy():
     model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
-    config = FastConfig(
-        layers=FastLayerConfig(block_pruning=0.5),
-        overrides={"1": FastLayerConfig()},
+    config = CompressionConfig(
+        layers=LayerCompressionConfig(block_pruning=0.5),
+        overrides={"1": LayerCompressionConfig()},
     )
-    transformed = prepare_fast_model(model, config)
+    transformed = prepare_compressed_model(model, config)
     assert torch.count_nonzero(transformed[0].weight) < transformed[0].weight.numel()
     assert torch.count_nonzero(transformed[1].weight) == transformed[1].weight.numel()
 
 
-def test_fast_unknown_module_override_is_rejected():
+def test_compression_unknown_module_override_is_rejected():
     with pytest.raises(ValueError, match="missing"):
-        prepare_fast_model(
+        prepare_compressed_model(
             nn.Linear(8, 8),
-            FastConfig(overrides={"missing": FastLayerConfig(block_pruning=0.5)}),
+            CompressionConfig(overrides={"missing": LayerCompressionConfig(block_pruning=0.5)}),
         )
 
 
-def test_fast_pruned_linear_preserves_non_block_remainder(tmp_path):
+def test_pruned_linear_preserves_non_block_remainder(tmp_path):
     torch.manual_seed(31)
     model = nn.Linear(10, 8).eval()
     x = torch.randn(3, 10)
-    config = FastConfig(layers=FastLayerConfig(block_pruning=0.5))
-    expected = prepare_fast_model(model, config)(x)
+    config = CompressionConfig(layers=LayerCompressionConfig(block_pruning=0.5))
+    expected = prepare_compressed_model(model, config)(x)
     path = tmp_path / "pruned_remainder"
-    transpile(model, x, str(path), optimization="fast", fast_config=config)
+    transpile(model, x, str(path), compression=config)
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     ).reshape_as(expected)
@@ -985,29 +907,24 @@ def test_fast_pruned_linear_preserves_non_block_remainder(tmp_path):
 @pytest.mark.parametrize(
     "policy",
     [
-        FastLayerConfig(block_pruning=0.5),
-        FastLayerConfig(rank=4),
-        FastLayerConfig(rank=4, block_pruning=0.5),
+        LayerCompressionConfig(block_pruning=0.5),
+        LayerCompressionConfig(rank=4),
+        LayerCompressionConfig(rank=4, block_pruning=0.5),
     ],
     ids=("pruned", "low_rank", "low_rank_pruned"),
 )
-def test_fast_static_matmul_matches_export_time_weight_transform(tmp_path, policy):
+def test_static_matmul_matches_export_time_weight_transform(tmp_path, policy):
     torch.manual_seed(33)
     model = StaticMatmul().eval()
     original = model.weight.detach().clone()
     x = torch.randn(3, 16)
-    factors = prepare_fast_matmul_weights(model.weight, policy)
+    factors = prepare_compressed_matmul_weights(model.weight, policy)
     expected = x
     for factor in factors:
         expected = expected @ factor
-    config = FastConfig(
-        activations=False,
-        layer_norm=False,
-        softmax=False,
-        layers=policy,
-    )
+    config = CompressionConfig(layers=policy)
     path = tmp_path / "static_matmul"
-    transpile(model, x, str(path), optimization="fast", fast_config=config)
+    transpile(model, x, str(path), compression=config)
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     ).reshape_as(expected)
@@ -1015,32 +932,32 @@ def test_fast_static_matmul_matches_export_time_weight_transform(tmp_path, polic
     torch.testing.assert_close(model.weight, original)
 
 
-def test_fast_static_matmul_pruning_preserves_remainder(tmp_path):
+def test_static_matmul_pruning_preserves_remainder(tmp_path):
     torch.manual_seed(35)
     model = StaticMatmul(inner=10, columns=8).eval()
     x = torch.randn(3, 10)
-    policy = FastLayerConfig(block_pruning=0.5)
-    expected = x @ prepare_fast_matmul_weights(model.weight, policy)[0]
-    config = FastConfig(layers=policy)
+    policy = LayerCompressionConfig(block_pruning=0.5)
+    expected = x @ prepare_compressed_matmul_weights(model.weight, policy)[0]
+    config = CompressionConfig(layers=policy)
     path = tmp_path / "static_matmul_remainder"
-    transpile(model, x, str(path), optimization="fast", fast_config=config)
+    transpile(model, x, str(path), compression=config)
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     ).reshape_as(expected)
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
 
 
-def test_fast_transposed_static_matmul_is_transformed(tmp_path):
+def test_transposed_static_matmul_is_transformed(tmp_path):
     torch.manual_seed(36)
     model = TransposedStaticMatmul().eval()
     x = torch.randn(3, 16)
-    policy = FastLayerConfig(rank=4)
-    factors = prepare_fast_matmul_weights(model.weight.T, policy)
+    policy = LayerCompressionConfig(rank=4)
+    factors = prepare_compressed_matmul_weights(model.weight.T, policy)
     expected = x @ factors[0] @ factors[1]
     path = tmp_path / "transposed_static_matmul"
     transpile(
-        model, x, str(path), optimization="fast",
-        fast_config=FastConfig(layers=policy),
+        model, x, str(path),
+        compression=CompressionConfig(layers=policy),
     )
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
@@ -1048,15 +965,15 @@ def test_fast_transposed_static_matmul_is_transformed(tmp_path):
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
 
 
-def test_fast_dynamic_matmul_remains_exact_with_weight_policy(tmp_path):
+def test_dynamic_matmul_remains_exact_with_weight_policy(tmp_path):
     torch.manual_seed(38)
     model = DynamicMatmul().eval()
     left = torch.randn(2, 3, 8)
     right = torch.randn(2, 8, 5)
     path = tmp_path / "dynamic_matmul"
     transpile(
-        model, (left, right), str(path), optimization="fast",
-        fast_config=FastConfig(layers=FastLayerConfig(rank_ratio=0.25)),
+        model, (left, right), str(path),
+        compression=CompressionConfig(layers=LayerCompressionConfig(rank_ratio=0.25)),
     )
     sprite = load_sprite(path.with_suffix(".sprite3"))
     # Multiple inputs occupy distinct Scratch lists; use the emulator directly.
@@ -1067,27 +984,27 @@ def test_fast_dynamic_matmul_remains_exact_with_weight_policy(tmp_path):
     actual = torch.tensor(emulator.lists["output"]).reshape(2, 3, 5)
     torch.testing.assert_close(actual, model(left, right), atol=1e-4, rtol=0)
     assert not any(
-        entry[0].startswith("_W_fast_") for entry in sprite["lists"].values()
+        entry[0].startswith("_W_compressed_") for entry in sprite["lists"].values()
     )
 
 
 @pytest.mark.parametrize(
     ("model", "x", "policy"),
     [
-        (nn.Conv1d(4, 8, 3, padding=1), torch.randn(1, 4, 7), FastLayerConfig(block_pruning=0.5)),
-        (nn.Conv2d(4, 8, 3, padding=1), torch.randn(1, 4, 4, 5), FastLayerConfig(block_pruning=0.5)),
-        (nn.Conv1d(8, 12, 3, padding=1), torch.randn(1, 8, 7), FastLayerConfig(rank=3)),
-        (nn.Conv2d(8, 12, 3, padding=1), torch.randn(1, 8, 4, 5), FastLayerConfig(rank=3)),
+        (nn.Conv1d(4, 8, 3, padding=1), torch.randn(1, 4, 7), LayerCompressionConfig(block_pruning=0.5)),
+        (nn.Conv2d(4, 8, 3, padding=1), torch.randn(1, 4, 4, 5), LayerCompressionConfig(block_pruning=0.5)),
+        (nn.Conv1d(8, 12, 3, padding=1), torch.randn(1, 8, 7), LayerCompressionConfig(rank=3)),
+        (nn.Conv2d(8, 12, 3, padding=1), torch.randn(1, 8, 4, 5), LayerCompressionConfig(rank=3)),
     ],
     ids=("conv1d_pruned", "conv2d_pruned", "conv1d_low_rank", "conv2d_low_rank"),
 )
-def test_fast_convolution_transforms_match_transformed_model(tmp_path, model, x, policy):
+def test_convolution_transforms_match_transformed_model(tmp_path, model, x, policy):
     torch.manual_seed(37)
     model.eval()
-    config = FastConfig(layers=policy)
-    expected = prepare_fast_model(model, config)(x)
-    path = tmp_path / "fast_conv"
-    transpile(model, x, str(path), optimization="fast", fast_config=config)
+    config = CompressionConfig(layers=policy)
+    expected = prepare_compressed_model(model, config)(x)
+    path = tmp_path / "compressed_conv"
+    transpile(model, x, str(path), compression=config)
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     ).reshape_as(expected)
@@ -1098,7 +1015,7 @@ def test_exact_causal_attention_is_recognized_as_one_structural_path():
     torch.manual_seed(40)
     model = CachedAttention(width=8, heads=2, context=16).eval()
     x = torch.randn(1, 16, 8)
-    graph = _prepare_graph(model, (x,), optimization="exact")
+    graph = _prepare_graph(model, (x,))
     assert len(graph.causal_score_fusions) == 1
     assert len(graph.causal_softmaxes) == 1
     assert len(graph.causal_value_matmuls) == 1
@@ -1108,7 +1025,7 @@ def test_exact_causal_attention_is_recognized_as_one_structural_path():
 def test_embedding_add_fuses_token_and_position_lookups():
     model = CachedLM(context=4, layers=1).eval()
     tokens = torch.randint(0, 13, (1, 4))
-    graph = _prepare_graph(model, (tokens,), optimization="exact")
+    graph = _prepare_graph(model, (tokens,))
     assert len(graph.embedding_add_fusions) == 1
 
 
@@ -1430,21 +1347,19 @@ def test_eval_conv_batchnorm_is_folded_without_mutating_model(tmp_path):
     assert isinstance(model[1], nn.BatchNorm1d)
 
 
-def test_fast_whole_neuron_pruning_changes_hidden_shape_and_exports(tmp_path):
+def test_whole_neuron_pruning_changes_hidden_shape_and_exports(tmp_path):
     torch.manual_seed(43)
     model = nn.Sequential(
         nn.Linear(6, 12), nn.GELU(approximate="tanh"), nn.Linear(12, 4),
     ).eval()
-    config = FastConfig(
-        activations=False, layer_norm=False, softmax=False, neuron_pruning=0.5,
-    )
-    transformed = prepare_fast_model(model, config)
+    config = CompressionConfig(neuron_pruning=0.5)
+    transformed = prepare_compressed_model(model, config)
     assert transformed[0].out_features == 6
     assert transformed[2].in_features == 6
     assert model[0].out_features == 12
     x = torch.randn(2, 6)
     path = tmp_path / "neuron_pruned"
-    transpile(model, x, str(path), optimization="fast", fast_config=config)
+    transpile(model, x, str(path), compression=config)
     actual = torch.tensor(
         _run(load_sprite(path.with_suffix(".sprite3")), x.flatten().tolist())
     ).reshape_as(transformed(x))
@@ -1657,9 +1572,9 @@ def test_neuron_pruning_requires_real_linear_activation_linear_dataflow():
             return self.activation(self.up(value)), self.down(unrelated_hidden)
 
     model = BranchedMLP().eval()
-    transformed = prepare_fast_model(
+    transformed = prepare_compressed_model(
         model,
-        FastConfig(neuron_pruning=0.5),
+        CompressionConfig(neuron_pruning=0.5),
     )
     assert transformed.up.out_features == 8
     assert transformed.down.in_features == 8
@@ -1773,9 +1688,9 @@ def test_neuron_pruning_leaves_mlps_whose_parameters_are_read_elsewhere(tmp_path
     torch.manual_seed(0)
     model = _MLPReadElsewhere(read).eval()
     value = torch.randn(2, 4)
-    config = FastConfig(activations=False, layer_norm=False, softmax=False, neuron_pruning=0.5)
+    config = CompressionConfig(neuron_pruning=0.5)
     with pytest.warns(CattorchWarning, match="left 'up' and 'down' without neuron pruning"):
-        result = transpile(model, value, tmp_path / read, optimization="fast", fast_config=config)
+        result = transpile(model, value, tmp_path / read, compression=config)
     assert any("without neuron pruning" in message for message in result.warnings)
     expected = model(value)
     expected = expected if isinstance(expected, tuple) else (expected,)
@@ -1786,9 +1701,9 @@ def test_neuron_pruning_leaves_mlps_whose_parameters_are_read_elsewhere(tmp_path
 def test_weight_transforms_leave_modules_whose_parameters_are_read_elsewhere(tmp_path):
     torch.manual_seed(0)
     model = _MLPReadElsewhere("lin").eval()
-    config = FastConfig(layers=FastLayerConfig(rank=1, block_pruning=0.5))
+    config = CompressionConfig(layers=LayerCompressionConfig(rank=1, block_pruning=0.5))
     with pytest.warns(CattorchWarning, match="left 'lin' without its low-rank"):
-        transformed = prepare_fast_model(model, config)
+        transformed = prepare_compressed_model(model, config)
     assert isinstance(transformed.lin, nn.Linear)
     assert torch.equal(transformed.lin.weight, model.lin.weight)
     assert isinstance(transformed.up, nn.Sequential)
@@ -1817,16 +1732,16 @@ def test_factorization_keeps_a_layer_whose_class_has_its_own_forward(tmp_path, k
     else:
         model = nn.Sequential(_ClampConv(8, 8, 3), nn.Conv1d(8, 8, 1)).eval()
         value = torch.randn(1, 8, 6)
-    config = FastConfig(layers=FastLayerConfig(rank=2))
+    config = CompressionConfig(layers=LayerCompressionConfig(rank=2))
     with pytest.warns(CattorchWarning, match="left '0' without its low-rank factorization: its class"):
-        transformed = prepare_fast_model(model, config)
+        transformed = prepare_compressed_model(model, config)
     assert type(transformed[0]) is type(model[0])
     assert torch.equal(transformed[0].weight, model[0].weight)
     assert isinstance(transformed[1], nn.Sequential)
     with pytest.warns(CattorchWarning, match="has its own forward"):
-        result = transpile(model, value, tmp_path / kind, optimization="fast", fast_config=config)
-    # Only the plain second layer is approximated.
-    reference = prepare_fast_model(model, config)
+        result = transpile(model, value, tmp_path / kind, compression=config)
+    # Only the plain second layer is compressed.
+    reference = prepare_compressed_model(model, config)
     assert verify(reference, value, result).passed
 
 
@@ -1834,9 +1749,9 @@ def test_factorization_keeps_a_layer_with_forward_hooks():
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 16)).eval()
     model[0].register_forward_hook(lambda module, args, output: output * 2)
-    config = FastConfig(layers=FastLayerConfig(rank=2))
+    config = CompressionConfig(layers=LayerCompressionConfig(rank=2))
     with pytest.warns(CattorchWarning, match="left '0' without its low-rank factorization: it has forward hooks"):
-        transformed = prepare_fast_model(model, config)
+        transformed = prepare_compressed_model(model, config)
     assert type(transformed[0]) is nn.Linear and transformed[0]._forward_hooks
     assert isinstance(transformed[2], nn.Sequential)
 
@@ -1845,7 +1760,7 @@ def test_neuron_pruning_keeps_layers_with_forward_hooks():
     model = nn.Sequential(nn.Linear(4, 16), nn.ReLU(), nn.Linear(16, 4)).eval()
     model[2].register_forward_pre_hook(lambda module, args: (args[0] * 2,))
     with pytest.warns(CattorchWarning, match="left '2' without neuron pruning: it has forward hooks"):
-        transformed = prepare_fast_model(model, FastConfig(neuron_pruning=0.5))
+        transformed = prepare_compressed_model(model, CompressionConfig(neuron_pruning=0.5))
     assert transformed[0].out_features == 16
 
 
@@ -1873,9 +1788,9 @@ def test_factorization_keeps_layers_a_torch_module_reads_itself(tmp_path, layer)
 
     model = Wrap().eval()
     value = torch.randn(1, 3, 16)
-    config = FastConfig(layers=FastLayerConfig(rank=2))
+    config = CompressionConfig(layers=LayerCompressionConfig(rank=2))
     with pytest.warns(CattorchWarning) as caught:
-        result = transpile(model, value, tmp_path / layer, optimization="fast", fast_config=config)
+        result = transpile(model, value, tmp_path / layer, compression=config)
     messages = [str(item.message) for item in caught]
     for name in names:
         assert any(
@@ -1900,8 +1815,82 @@ def test_weight_transforms_check_every_program_method():
             return value @ self.up.weight.T
 
     model = TwoMethods().eval()
-    config = FastConfig(neuron_pruning=0.5)
-    assert prepare_fast_model(model, config).up.out_features == 8
+    config = CompressionConfig(neuron_pruning=0.5)
+    assert prepare_compressed_model(model, config).up.out_features == 8
     with pytest.warns(CattorchWarning, match="without neuron pruning"):
-        transformed = prepare_fast_model(model, config, methods=("forward", "weights"))
+        transformed = prepare_compressed_model(model, config, methods=("forward", "weights"))
     assert transformed.up.out_features == 16
+
+
+@pytest.mark.parametrize("inner,outputs", [(32, 29), (384, 129), (16, 35)])
+def test_unaligned_grouped_linear_matches_pytorch(tmp_path, inner, outputs):
+    torch.manual_seed(11)
+    model = nn.Linear(inner, outputs).eval()
+    value = torch.randn(3, inner)
+    base = tmp_path / f"unaligned_{inner}_{outputs}"
+    result = transpile(
+        model, value, str(base),
+        storage=StorageConfig(compression=False),
+    )
+    assert verify(model, value, result, atol=1e-4).passed
+    sprite = load_sprite(base.with_suffix(".sprite3"))
+    variables = {entry[0] for entry in sprite["variables"].values()}
+    assert "_sum a" in variables
+
+
+def test_causal_value_transpose_eliminates_head_concat_copy(tmp_path):
+    class CausalHeadBlock(nn.Module):
+        def __init__(self, embed=32, heads=2, seq=16):
+            super().__init__()
+            self.heads = heads
+            self.head_dim = embed // heads
+            self.qkv = nn.Linear(embed, 3 * embed)
+            self.proj = nn.Linear(embed, embed)
+            self.register_buffer("mask", torch.triu(torch.ones(seq, seq, dtype=torch.bool), 1))
+
+        def forward(self, x):
+            bsz, seq, embed = x.shape
+            q, k, v = self.qkv(x).chunk(3, dim=-1)
+            q = q.view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
+            k = k.view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
+            v = v.view(bsz, seq, self.heads, self.head_dim).transpose(1, 2)
+            scores = (q @ k.transpose(-2, -1)) / (self.head_dim ** 0.5)
+            attn = torch.softmax(scores.masked_fill(self.mask, float("-inf")), dim=-1)
+            context = (attn @ v).transpose(1, 2).contiguous().view(bsz, seq, embed)
+            return self.proj(context)
+
+    torch.manual_seed(12)
+    model = CausalHeadBlock().eval()
+    value = torch.randn(1, 16, 32)
+    base = tmp_path / "causal_transpose"
+    result = transpile(
+        model, value, str(base),
+        storage=StorageConfig(compression=False),
+    )
+    assert verify(model, value, result, atol=1e-4).passed
+    sprite = load_sprite(base.with_suffix(".sprite3"))
+    variables = {entry[0] for entry in sprite["variables"].values()}
+    assert "_transpose_input_order" not in variables
+
+
+@pytest.mark.parametrize(
+    "left_shape,right_shape,transposed",
+    [
+        ((8, 32), (32, 64), False),
+        ((2, 12, 16), (2, 16, 32), False),
+        ((6, 20), (29, 20), True),
+    ],
+)
+def test_grouped_matmul_matches_pytorch(tmp_path, left_shape, right_shape, transposed):
+    class MatMulPair(nn.Module):
+        def forward(self, a, b):
+            return a @ (b.transpose(-2, -1) if transposed else b)
+
+    torch.manual_seed(13)
+    a = torch.randn(*left_shape)
+    b = torch.randn(*right_shape)
+    result = transpile(
+        MatMulPair().eval(), (a, b), str(tmp_path / "mm"),
+        storage=StorageConfig(compression=False),
+    )
+    assert verify(MatMulPair().eval(), (a, b), result, atol=1e-4).passed

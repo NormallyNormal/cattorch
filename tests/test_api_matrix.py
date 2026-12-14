@@ -14,10 +14,10 @@ import torch
 from torch import nn
 
 from cattorch import (
-    CattorchWarning, CodegenConfig, EntryPoint, ExportProgram, FastConfig, GenerationProgram,
-    GenerationResult, Input, ModuleAdapter, Output, ProgramCall, ProgramResult,
-    QuantizationConfig, RecurrentGenerationProgram, State, StorageConfig, TranspileResult,
-    entrypoint, transpile, verify,
+    CattorchWarning, CodegenConfig, CompressionConfig, EntryPoint, ExportProgram,
+    GenerationProgram, GenerationResult, Input, LayerCompressionConfig, ModuleAdapter, Output,
+    ProgramCall, ProgramResult, QuantizationConfig, RecurrentGenerationProgram, State,
+    StorageConfig, TranspileResult, entrypoint, transpile, verify,
 )
 
 from shared_models import NanoGPT
@@ -116,12 +116,7 @@ def calibration(kind):
 # the kinds it raises for, with the error and message).
 OPTIONS = {
     "name": ({"name": "Sprite"}, {}),
-    "optimization": ({"optimization": "fast"}, {}),
-    "fast_config": ({"optimization": "fast", "fast_config": FastConfig(softmax=False)}, {}),
-    "fast_config_without_fast": ({"fast_config": FastConfig()}, {
-        kind: (ValueError, "fast_config can only be used with optimization='fast'")
-        for kind in ("tensors", "program", "markers", "generation", "recurrent")
-    }),
+    "compression": ({"compression": CompressionConfig(layers=LayerCompressionConfig(rank=2))}, {}),
     "storage": ({"storage": StorageConfig(precision="float16")}, {}),
     "quantization": ({"quantization": SYMMETRIC}, {}),
     "quantization_overrides": (lambda kind: {"quantization": overrides(kind, 4)}, {}),
@@ -235,8 +230,8 @@ def test_a_neuron_pruned_model_torch_fx_cant_trace_is_rejected(tmp_path):
     model, program = kinds()["generation"]
     with pytest.raises(Exception, match="neuron_pruning"):
         transpile(
-            model, program, tmp_path / "pruned", optimization="fast",
-            fast_config=FastConfig(neuron_pruning=0.5),
+            model, program, tmp_path / "pruned",
+            compression=CompressionConfig(neuron_pruning=0.5),
         )
 
 

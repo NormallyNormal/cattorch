@@ -53,7 +53,6 @@ class _Fusions:
     """
 
     fused_nodes: set[str] = field(default_factory=set)
-    approximate: list[str] = field(default_factory=list)
     linear: dict = field(default_factory=dict)
     paired_swiglu: dict = field(default_factory=dict)
     silu_mul: dict = field(default_factory=dict)
@@ -62,6 +61,7 @@ class _Fusions:
     causal_scores: dict = field(default_factory=dict)
     causal_softmaxes: dict = field(default_factory=dict)
     causal_value_matmuls: set[str] = field(default_factory=set)
+    causal_value_transposes: dict[str, torch.fx.Node] = field(default_factory=dict)
     qkv_linear: dict = field(default_factory=dict)
     qkv_offsets: dict = field(default_factory=dict)
     #: Operations running a kernel passed to the export, which no fusion
@@ -149,6 +149,12 @@ def _fusion_records(fusions, by_name) -> tuple[_FusionRecord, ...]:
             "QKV projection", linear, linear,
             (linear, projection.query_item, projection.key_item, projection.value_item),
             tuple(linear.all_input_nodes), direct_readers=False,
+        ))
+    for name, transposed in fusions.causal_value_transposes.items():
+        matmul = by_name[name]
+        records.append(_FusionRecord(
+            "causal value transpose", matmul, transposed,
+            (matmul, transposed), tuple(matmul.all_input_nodes),
         ))
     return tuple(records)
 
@@ -270,9 +276,9 @@ def _check_emission_plan(graph, coded, order, shared=frozenset()) -> None:
             fail("the model's output", name)
 
 
-def _match_linear_epilogues(fusions, nodes, node_order, generated_weights, fast, fast_config):
+def _match_linear_epilogues(fusions, nodes, node_order, generated_weights):
     """A linear followed by scalar arithmetic, a residual add or an activation."""
-    linear_fusions, approximate_fusions = fusions.linear, fusions.approximate
+    linear_fusions = fusions.linear
     fused_nodes = fusions.fused_nodes
 
     scalar_ops = {
@@ -331,10 +337,7 @@ def _match_linear_epilogues(fusions, nodes, node_order, generated_weights, fast,
                     break
                 # The fused linear epilogue only implements tanh GELU;
                 # exact GELU runs as its own elementwise kernel.
-                exact_gelu = (
-                    target == "aten.gelu.default" and _gelu_approximation(user) != "tanh"
-                )
-                if exact_gelu and not (fast and fast_config.activations):
+                if target == "aten.gelu.default" and _gelu_approximation(user) != "tanh":
                     break
                 # Leave the SiLU to the SiLU-times-tensor fusion below when
                 # that fusion takes it.
@@ -344,8 +347,6 @@ def _match_linear_epilogues(fusions, nodes, node_order, generated_weights, fast,
                 ):
                     break
                 epilogue.append((activation_ops[target], None))
-                if exact_gelu:
-                    approximate_fusions.append(target)
                 chain.append(user)
                 current = user
                 break  # Activations terminate the simple expression epilogue.
@@ -686,6 +687,21 @@ def _match_causal_attention(fusions, nodes, aliases, resolve_weight):
                 and left_shape[-1] == right_shape[-2]
             ):
                 causal_value_matmuls.add(node.name)
+                if len(node.users) == 1 and left_shape[-3] == right_shape[-3]:
+                    user = next(iter(node.users))
+                    rank = len(left_shape)
+                    if (
+                        user.op == "call_function"
+                        and str(user.target) == "aten.transpose.int"
+                        and len(user.args) >= 3
+                        and user.args[0] is node
+                        and sorted(d % rank for d in user.args[1:3]) == [rank - 3, rank - 2]
+                        and user.name not in fused_nodes
+                        and user.name not in aliases
+                        and fusions.allows(node, user)
+                    ):
+                        fusions.causal_value_transposes[node.name] = user
+                        fused_nodes.add(user.name)
 
 
 def _only_used_by(node, consumers, aliases, by_name) -> bool:

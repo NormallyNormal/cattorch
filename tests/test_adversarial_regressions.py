@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from cattorch import FastConfig, FastLayerConfig, transpile, verify
+from cattorch import CompressionConfig, LayerCompressionConfig, transpile, verify
 from cattorch.experimental import ExpertFamily, SparseMoE
 
 
@@ -70,13 +70,13 @@ def test_tied_table_read_by_a_third_operation(tmp_path):
     _check(Tied(index=True), torch.tensor([[7, 3]]), tmp_path / "tied")
 
 
-def test_tied_table_with_fast_weights_that_change_nothing(tmp_path):
+def test_tied_table_with_compression_that_changes_nothing(tmp_path):
     torch.manual_seed(0)
-    fast = FastConfig(layers=FastLayerConfig(rank=100_000))
-    _check(Tied(), torch.tensor([[7, 3]]), tmp_path / "tied", optimization="fast", fast_config=fast)
+    compression = CompressionConfig(layers=LayerCompressionConfig(rank=100_000))
+    _check(Tied(), torch.tensor([[7, 3]]), tmp_path / "tied", compression=compression)
 
 
-def test_fast_pruning_of_a_matmul_leaves_other_readers_alone(tmp_path):
+def test_pruning_of_a_matmul_leaves_other_readers_alone(tmp_path):
     class Shared(nn.Module):
         def __init__(self):
             super().__init__()
@@ -88,8 +88,8 @@ def test_fast_pruning_of_a_matmul_leaves_other_readers_alone(tmp_path):
     torch.manual_seed(0)
     model = Shared().eval()
     inputs = (torch.tensor([1, 5]), torch.randn(2, 32))
-    fast = FastConfig(layers=FastLayerConfig(block_pruning=0.5))
-    result = transpile(model, inputs, tmp_path / "shared", optimization="fast", fast_config=fast)
+    compression = CompressionConfig(layers=LayerCompressionConfig(block_pruning=0.5))
+    result = transpile(model, inputs, tmp_path / "shared", compression=compression)
     report = verify(model, inputs, result)
     assert report.outputs[1].max_abs_error == 0
 
@@ -260,14 +260,6 @@ def test_a_fusion_never_skips_a_passed_kernel(tmp_path, case):
     assert not verify(model, inputs, result).passed
 
 
-@pytest.mark.parametrize("target", ["aten.gelu.default", "aten.layer_norm.default"])
-def test_an_exact_kernel_replaces_the_approximate_one_in_fast_mode(tmp_path, target):
-    model = nn.Sequential(nn.LayerNorm(4), nn.GELU()).eval()
-    calls = []
-    transpile(model, _X, tmp_path / "fast", optimization="fast", kernels=[_sevens(target, calls)])
-    assert calls
-
-
 def _plain_linear(ctx):
     """``x @ weight.T``, reading the weight in PyTorch's row order."""
     from cattorch.scratch import add, change_var, item, mul, set_var, var
@@ -307,9 +299,7 @@ def test_a_correct_kernel_on_a_tied_table(tmp_path, target):
 
     if target == "embedding":
         # The built-in kernel, passed as the user's own.
-        builtin = default_registry().kernel(
-            "aten.embedding.default", fast=False, config=FastConfig(),
-        ).kernel
+        builtin = default_registry().kernel("aten.embedding.default").kernel
         kernel = Kernel(torch.ops.aten.embedding.default, builtin.emit)
     else:
         kernel = Kernel(torch.ops.aten.linear.default, _plain_linear)
@@ -452,9 +442,10 @@ def test_fast_low_rank_matmul_with_a_variable_length_input(tmp_path):
 
     torch.manual_seed(0)
     model, value = Product().eval(), torch.randn(3, 32)
-    fast = FastConfig(layers=FastLayerConfig(rank=4))
-    result = transpile(model, value, tmp_path / "low_rank", optimization="fast",
-                       fast_config=fast, dynamic={0: (1, 8)})
+    compression = CompressionConfig(layers=LayerCompressionConfig(rank=4))
+    result = transpile(
+        model, value, tmp_path / "low_rank", compression=compression, dynamic={0: (1, 8)},
+    )
     report = verify(model, value, result, atol=1e-3)
     assert report.passed, report
 
@@ -493,14 +484,6 @@ def test_low_rank_experts(tmp_path, expert):
     torch.manual_seed(0)
     family = ExpertFamily.from_modules([GeluExpert() for _ in range(3)], example_input=torch.ones(1, 4))
     _check(SparseMoE(Fixed(expert), family, top_k=1), torch.randn(3, 4), tmp_path / "moe")
-
-
-def test_fast_mode_reports_approximations_inside_experts(tmp_path):
-    torch.manual_seed(0)
-    family = ExpertFamily.from_modules([GeluExpert() for _ in range(3)], example_input=torch.ones(1, 4))
-    model = SparseMoE(Fixed(1), family, top_k=1).eval()
-    result = transpile(model, torch.randn(3, 4), tmp_path / "moe", optimization="fast")
-    assert ("aten.gelu.default", 1) in result.approximate_operations
 
 
 def test_nan_to_num_replaces_nan_and_infinities(tmp_path):

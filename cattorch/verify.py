@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import dataclasses
 import math
 import os
 import re
@@ -915,13 +914,11 @@ def _verify_tensors(
         )
         for value, name in zip(leaves, output_names)
     )
-    approximate = sprite.approximate_operations if isinstance(sprite, TranspileResult) else ()
     if len(comparisons) == 1:
-        return dataclasses.replace(comparisons[0], approximate_operations=approximate)
+        return comparisons[0]
     return MultiOutputVerifyResult(
         passed=all(result.passed for result in comparisons),
         outputs=comparisons,
-        approximate_operations=approximate,
     )
 
 

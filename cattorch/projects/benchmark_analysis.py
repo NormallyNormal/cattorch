@@ -19,6 +19,8 @@ from cattorch.scratch.symbols import read_logical_list
 LEGACY_TIMINGS = "cattorch legacy timings"
 EXACT_TIMINGS = "cattorch exact timings"
 FAST_TIMINGS = "cattorch fast timings"
+BASELINE_TIMINGS = "cattorch baseline timings"
+COMPRESSED_TIMINGS = "cattorch compressed timings"
 SUITE_RESULTS = "cattorch benchmark results"
 STORAGE_SIZES = "cattorch storage sizes"
 REPEATS = "cattorch benchmark repeats"
@@ -93,9 +95,10 @@ class BenchmarkAnalysis:
     (``build_benchmark_suite``, ``build_kernel_benchmark`` and
     ``build_generation_benchmark_suite``) or ``"storage"``
     (``build_storage_benchmark_suite``). ``baseline`` and ``candidate`` name
-    the variants compared, such as ``"exact"`` and ``"fast"`` (``None`` for
-    storage), and ``cases`` holds one ``BenchmarkCase`` per case, while
-    ``storage`` holds the storage benchmark's cases. ``repeats`` and
+    the variants compared, such as ``"baseline"`` and ``"compressed"``
+    (``None`` when not comparing two variants), and ``cases`` holds one
+    ``BenchmarkCase`` per case, while ``storage`` holds the storage
+    benchmark's cases. ``repeats`` and
     ``warmups`` are the builder's (``None`` when the project doesn't record
     them), ``raw_results`` the results list as Scratch saved it, and
     ``project_bytes`` and ``project_sha256`` identify the file analyzed.
@@ -185,7 +188,8 @@ def _compare_outputs(
 
 
 _SUITE_PAIRS = (
-    ("exact", "fast"), ("builtin", "kernel"), ("stateless", "cached"), ("legacy", "exact"),
+    ("baseline", "compressed"), ("exact", "fast"), ("builtin", "kernel"),
+    ("stateless", "cached"), ("legacy", "exact"),
 )
 
 
@@ -193,7 +197,7 @@ def _analyze_suite(path, project: dict, stage: dict, entries: list) -> Benchmark
     variables = {entry[0]: entry[1] for entry in stage.get("variables", {}).values()}
     repeats = _setting(variables, REPEATS, "cattorch benchmark iterations")
     parsed: dict[str, dict[str, float]] = {}
-    known = {variant for pair in _SUITE_PAIRS for variant in pair}
+    known = {"forward", *(variant for pair in _SUITE_PAIRS for variant in pair)}
     raw_results = tuple(str(item) for item in entries)
     for item in raw_results:
         try:
@@ -209,6 +213,39 @@ def _analyze_suite(path, project: dict, stage: dict, entries: list) -> Benchmark
         parsed[name][variant] = elapsed
 
     found = set().union(*(set(values) for values in parsed.values()))
+    targets = {target["name"]: target for target in project["targets"] if not target["isStage"]}
+    per_call = repeats or 1
+    if found == {"forward"}:
+        cases = []
+        for name, values in parsed.items():
+            elapsed = values["forward"] / per_call
+            target = targets.get(f"{name} forward", {})
+            output = _target_output(target, stage)
+            blocks = len(target.get("blocks", {}))
+            cases.append(BenchmarkCase(
+                name=name,
+                baseline_seconds=elapsed,
+                candidate_seconds=elapsed,
+                speedup=None,
+                baseline_blocks=blocks,
+                candidate_blocks=blocks,
+                baseline_output_values=len(output),
+                candidate_output_values=len(output),
+                output_length_match=None,
+                output_max_abs_error=None,
+            ))
+        return BenchmarkAnalysis(
+            kind="suite",
+            baseline="forward",
+            candidate=None,
+            repeats=repeats,
+            warmups=_setting(variables, WARMUPS, "cattorch benchmark warmups"),
+            cases=tuple(cases),
+            storage=(),
+            raw_results=raw_results,
+            **_project_identity(path),
+        )
+
     baseline_variant, candidate_variant = next(
         (pair for pair in _SUITE_PAIRS if set(pair) <= found), _SUITE_PAIRS[0],
     )
@@ -218,8 +255,6 @@ def _analyze_suite(path, project: dict, stage: dict, entries: list) -> Benchmark
     ]
     if incomplete:
         raise ValueError(f"benchmark suite contains incomplete cases: {', '.join(incomplete)}")
-    targets = {target["name"]: target for target in project["targets"] if not target["isStage"]}
-    per_call = repeats or 1
     cases = []
     for name, values in parsed.items():
         baseline = values[baseline_variant] / per_call
@@ -299,10 +334,15 @@ def _analyze_storage(path, project: dict, stage: dict, by_name: dict) -> Benchma
 
 
 def _analyze_paired(path, project: dict, stage: dict, by_name: dict) -> BenchmarkAnalysis:
+    baseline_list = [float(item) for item in by_name.get(BASELINE_TIMINGS, [])]
+    compressed_list = [float(item) for item in by_name.get(COMPRESSED_TIMINGS, [])]
     exact = [float(item) for item in by_name.get(EXACT_TIMINGS, [])]
     fast = [float(item) for item in by_name.get(FAST_TIMINGS, [])]
     legacy = [float(item) for item in by_name.get(LEGACY_TIMINGS, [])]
-    if fast:
+    if baseline_list or compressed_list:
+        baseline_name, candidate_name = "baseline", "compressed"
+        baseline, candidate = baseline_list, compressed_list
+    elif fast:
         baseline_name, candidate_name = "exact", "fast"
         baseline, candidate = exact, fast
     else:
@@ -371,7 +411,8 @@ def analyze_benchmark(path: str | Path) -> BenchmarkAnalysis:
     )
     by_name = {entry[0]: entry[1] for entry in stage.get("lists", {}).values()}
     if not by_name.keys() & {
-        STORAGE_SIZES, SUITE_RESULTS, EXACT_TIMINGS, FAST_TIMINGS, LEGACY_TIMINGS,
+        STORAGE_SIZES, SUITE_RESULTS, BASELINE_TIMINGS, COMPRESSED_TIMINGS,
+        EXACT_TIMINGS, FAST_TIMINGS, LEGACY_TIMINGS,
     }:
         raise ValueError(f"path {str(path)!r} is not a cattorch benchmark project")
     if STORAGE_SIZES in by_name:

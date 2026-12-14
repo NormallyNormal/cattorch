@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 
 from cattorch import (
-    FastConfig, StorageConfig, UnsupportedModelError, UnsupportedOperationError, transpile, verify,
+    StorageConfig, UnsupportedModelError, UnsupportedOperationError, transpile, verify,
 )
 from cattorch.kernels.api import Kernel, KernelContext, TensorInfo
 from cattorch.kernels.registry import default_registry
@@ -167,11 +167,6 @@ def test_context_allocation_order_and_private_names():
         context.temp_list("scratch", 1)
 
 
-def test_kernel_rejects_unknown_fast_flag():
-    with pytest.raises(ValueError, match="unknown FastConfig flag"):
-        Kernel(TARGET, _elementwise_body, fast_flag="not_a_flag")
-
-
 def test_user_kernel_for_new_custom_op_matches_eager(tmp_path):
     seen = {}
 
@@ -209,9 +204,8 @@ def test_replacing_a_builtin_kernel_is_scoped_and_keeps_the_observer():
     assert original.observer is not None
     replaced = _registry(Kernel("aten.linear.default", lambda ctx: ()))
     rule = replaced.operation("aten.linear.default")
-    assert rule.exact_kernel is not original.exact_kernel
+    assert rule.kernel is not original.kernel
     assert rule.observer is original.observer
-    assert rule.fast_kernel is original.fast_kernel
     assert default_registry().operation("aten.linear.default") is original
 
 
@@ -248,50 +242,6 @@ def test_replacing_relu_changes_only_the_cloned_registry(tmp_path):
         _registry=default_registry().clone(),
     )
     assert verify(model, value, builtin).passed
-
-
-def test_fast_flag_kernel_is_used_only_in_fast_mode(tmp_path):
-    used = []
-
-    def exact(ctx):
-        used.append("exact")
-        return _elementwise_body(ctx)
-
-    def fast(ctx):
-        used.append("fast")
-        return _elementwise_body(ctx)
-
-    registry = _registry(
-        Kernel(TARGET, exact),
-        Kernel(TARGET, fast, fast_flag="activations"),
-    )
-    rule = registry.operation(TARGET)
-    assert rule.fast_flag == "activations"
-    assert rule.exact_kernel is not None and rule.fast_kernel is not None
-
-    _export(tmp_path, ScaleShift(), registry, name="exact")
-    assert used == ["exact"]
-
-    used.clear()
-    _export(tmp_path, ScaleShift(), registry, name="fast", optimization="fast")
-    assert used == ["fast"]
-
-    used.clear()
-    _export(
-        tmp_path, ScaleShift(), registry, name="flag-off", optimization="fast",
-        fast_config=FastConfig(activations=False),
-    )
-    assert used == ["exact"]
-
-
-def test_fast_only_kernel_is_unsupported_in_exact_mode(tmp_path):
-    registry = _registry(Kernel(TARGET, _elementwise_body, fast_flag="activations"))
-    with pytest.raises(UnsupportedOperationError, match="scale_shift"):
-        _export(tmp_path, ScaleShift(), registry, name="exact")
-    model, value, result = _export(
-        tmp_path, ScaleShift(), registry, name="fast", optimization="fast",
-    )
-    assert verify(model, value, result, atol=1e-5, rtol=0).passed
 
 
 def test_validator_rejection_surfaces_in_unsupported_operation_error(tmp_path):
@@ -353,7 +303,7 @@ def test_large_temp_list_is_sharded(tmp_path):
 
 def test_register_kernel_creates_a_rule_and_does_not_leak_into_the_default():
     registry = _registry(Kernel(TARGET, _elementwise_body))
-    assert registry.operation(TARGET).exact_kernel is not None
+    assert registry.operation(TARGET).kernel is not None
     assert default_registry().operation(TARGET) is None
 
 
@@ -363,7 +313,7 @@ def test_builtin_rotary_and_topk_use_context_kernels():
         "cattorch.topk_values.default",
         "cattorch.topk_indices.default",
     ):
-        kernel = default_registry().operation(target).exact_kernel
+        kernel = default_registry().operation(target).kernel
         assert hasattr(kernel, "kernel") and isinstance(kernel.kernel, Kernel)
 
 

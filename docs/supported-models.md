@@ -282,16 +282,14 @@ such as `torch.arange(tokens.shape[1])` for positions or a `cumsum`, fails
 that check, as does a write to a fixed item, such as `x[0] = 1`. The error
 says at which length the export's numbers differ from the model's. With lossy storage (`quantization=`, float16 storage, `sig_figs`),
 the sprite is checked against a copy of the model holding the values it
-stores, so the check is as strict as for an exact export; with
-`optimization="fast"`, that copy computes GELU as fast mode's QuickGELU
-does (its other approximations are the same numbers in exact arithmetic).
+stores, so the check is as strict as for an uncompressed export.
 The tolerance grows with the values compared, and with the float32 rounding
 of PyTorch's own result, measured against the same model run in float64.
-Effects the check can't reproduce, fast mode's weight transforms, an
-approximate kernel passed to the export, and GPTQ in `transpile`, are
-allowed ten times the difference at the shortest length, in proportion to
-the length. Language models should use a [`GenerationProgram`](generation.md)
-instead, which handles prompts of any length up to `max_context`.
+Effects the check can't reproduce, `compression=` weight transforms and
+GPTQ in `transpile`, are allowed ten times the difference at the shortest
+length, in proportion to the length. Language models should use a
+[`GenerationProgram`](generation.md) instead, which handles prompts of any
+length up to `max_context`.
 
 Entry points take the same bounds, in the same form, with
 `Input(..., dynamic={1: (1, 32)})`, or

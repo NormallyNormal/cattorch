@@ -467,7 +467,7 @@ _SHAPE_ONLY = _NOOP_OPS | {"aten.to.dtype", "aten.dropout.default"}
 
 def _follow_runtime_axis(
     node, target, parent, dynamic_parents, axis, unit, offset, input_shape, output_shape, *,
-    dynamic_axes, dynamic_units, row_loops, registry, fast, fast_config, runtime,
+    dynamic_axes, dynamic_units, row_loops, registry, runtime,
     literals=None,
 ) -> tuple[int, int] | None:
     """Where an operation puts its input's runtime axis: ``(axis, unit)``.
@@ -553,7 +553,7 @@ def _follow_runtime_axis(
         if axis in removed:
             raise UnsupportedModelError("can't squeeze the runtime extent")
         axis -= sum(value < axis for value in removed)
-    elif _user_kernel(registry, target, fast, fast_config):
+    elif _user_kernel(registry, target):
         # A user's kernel may handle only the traced item: it runs once per
         # item, if the operation treats items independently.
         unsplittable = (
@@ -695,7 +695,7 @@ class _RuntimeAxes:
 
 def _propagate_runtime_axes(
     captured, nodes, dynamic_inputs, *, model, example_inputs, example_kwargs,
-    registry, fast, fast_config,
+    registry,
 ) -> _RuntimeAxes:
     """Follow each variable-length input through the graph.
 
@@ -734,7 +734,7 @@ def _propagate_runtime_axes(
     # literal that changes is attributed to the input whose length it
     # depends on.
     sources: dict[str, _LengthSource] = {}
-    protected = registry.replaced_targets(fast=fast, config=fast_config) if dynamic_inputs else ()
+    protected = registry.replaced_targets() if dynamic_inputs else ()
 
     def trace(index, items):
         with _expert_family_context(registry.expert_families):
@@ -796,7 +796,7 @@ def _propagate_runtime_axes(
         input_shape = tuple(_get_shape(parent))
         output_shape = tuple(_get_shape(node))
         offset = dynamic_offsets.get(parent.name, 0)
-        if unit == 1 and not _user_kernel(registry, target, fast, fast_config) and _mix_runtime_axis(
+        if unit == 1 and not _user_kernel(registry, target) and _mix_runtime_axis(
             node, target, parent, axis, offset, input_shape, output_shape,
             graph=graph, runtime=runtime, dynamic_axes=dynamic_axes,
             dynamic_units=dynamic_units, dynamic_offsets=dynamic_offsets,
@@ -806,8 +806,7 @@ def _propagate_runtime_axes(
         followed = _follow_runtime_axis(
             node, target, parent, dynamic_parents, axis, unit, offset, input_shape,
             output_shape, dynamic_axes=dynamic_axes, dynamic_units=dynamic_units,
-            row_loops=row_loops, registry=registry, fast=fast, fast_config=fast_config,
-            runtime=runtime, literals=literals,
+            row_loops=row_loops, registry=registry, runtime=runtime, literals=literals,
         )
         if followed is None:
             continue

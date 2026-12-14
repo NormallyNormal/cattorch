@@ -10,6 +10,7 @@ from cattorch.scratch.dsl import (
     append,
     change_var,
     clear,
+    current_unroll_limit,
     div,
     eq,
     gt,
@@ -20,13 +21,14 @@ from cattorch.scratch.dsl import (
     mathop,
     mul,
     repeat,
+    replace,
     set_var,
     sub,
     var,
 )
 
 
-from cattorch.kernels.common import _static_unrolled_repeat, argument_at
+from cattorch.kernels.common import _batched_sum_statements, _static_unrolled_repeat, argument_at
 
 def pool_windows(length, size, stride, padding, dilation, ceil_mode):
     """PyTorch's pooling windows along one dimension.
@@ -177,16 +179,174 @@ def _emit_convolution(ctx: KernelContext):
     mapped_product = mul(
         mapped_input, item(weight, add(var("weight_base"), item(weight_offsets, var("map_index")))),
     )
-    sequential_step = (
-        change_var("sum", mul(mapped_input, item(weight, var("weight_index")))),
-        change_var("map_index", 1),
-        change_var("weight_index", 1),
-    )
-    chunks, remainder = divmod(layout.kernel_plane, 4)
-    sequential_taps = ()
-    if chunks:
-        sequential_taps += (repeat(chunks, sequential_step * 4),)
-    sequential_taps += sequential_step * remainder
+    limit = current_unroll_limit()
+    kp = layout.kernel_plane
+    all_full = bool(layout.map_counts) and all(count == kp for count in layout.map_counts)
+    if (
+        layout.sparse is None
+        and limit >= 4
+        and layout.outputs_per_group % 4 == 0
+        and 1 <= kp <= 9
+    ):
+        group_size = 8 if (limit >= 8 and layout.outputs_per_group % 8 == 0) else 4
+        sum_names = tuple(f"sum {chr(ord('a') + i)}" for i in range(group_size))
+        tap_names = tuple(f"tap {t}" for t in range(kp))
+        for name in (
+            *sum_names, *tap_names, "weight_start", "out_base", "out_index", "group_out_base",
+        ):
+            ctx.temp_var(name)
+        oc_stride = layout.group_channels * kp
+        os_ = layout.output_spatial
+        in_loads = tuple(
+            set_var(
+                tap_names[t],
+                item(source, add(var("input_base"), item(input_offsets, add(var("map_index"), t) if t else var("map_index")))),
+            )
+            for t in range(kp)
+        )
+
+        def acc_row(svar: str, col_off: int):
+            expr = var(svar)
+            base_off = col_off * oc_stride
+            for t in range(kp):
+                off = base_off + t
+                w_pos = add(var("weight_index"), off) if off else var("weight_index")
+                expr = add(expr, mul(var(tap_names[t]), item(weight, w_pos)))
+            return set_var(svar, expr)
+
+        full_body = (
+            set_var("weight_index", var("output_weight_start")),
+            repeat(layout.group_channels, (
+                set_var("map_index", var("map_start")),
+                *in_loads,
+                *(acc_row(sum_names[c], c) for c in range(group_size)),
+                change_var("input_base", layout.input_plane),
+                change_var("weight_index", kp),
+            )),
+        )
+        clipped_body = (
+            set_var("weight_base", var("output_weight_start")),
+            repeat(layout.group_channels, (
+                set_var("map_index", var("map_start")),
+                repeat(var("valid_count"), (
+                    set_var(tap_names[0], mapped_input),
+                    set_var("weight_index", add(var("weight_base"), item(weight_offsets, var("map_index")))),
+                    *(
+                        change_var(
+                            sum_names[c],
+                            mul(
+                                var(tap_names[0]),
+                                item(weight, add(var("weight_index"), c * oc_stride) if c else var("weight_index")),
+                            ),
+                        )
+                        for c in range(group_size)
+                    ),
+                    change_var("map_index", 1),
+                )),
+                change_var("input_base", layout.input_plane),
+                change_var("weight_base", kp),
+            )),
+        )
+        group_input = var("batch_input_start") if layout.groups == 1 else var("group_start")
+        spatial_body = (
+            set_var("map_start", item(map_starts, var("spatial"))),
+            *((set_var("valid_count", item(map_counts, var("spatial"))),) if not all_full else ()),
+            *(
+                set_var(
+                    sum_names[c],
+                    item(bias.list, add(var("bias_index"), c) if c else var("bias_index")) if bias else 0,
+                )
+                for c in range(group_size)
+            ),
+            set_var("input_base", group_input),
+            *(full_body if all_full else (if_else(eq(var("valid_count"), kp), full_body, clipped_body),)),
+            set_var("out_index", add(var("out_base"), sub(var("spatial"), 1))),
+            *(
+                replace(
+                    out,
+                    add(var("out_index"), c * os_) if c else var("out_index"),
+                    var(sum_names[c]),
+                )
+                for c in range(group_size)
+            ),
+            change_var("spatial", 1),
+        )
+        block_count = layout.outputs_per_group // group_size
+        block_advance = (
+            (
+                change_var("bias_index", group_size),
+                change_var("output_weight_start", group_size * oc_stride),
+                change_var("out_base", group_size * os_),
+            )
+            if (block_count > 1 or layout.groups > 1)
+            else ()
+        )
+        block_loop = (
+            set_var("spatial", 1),
+            repeat(os_, spatial_body),
+            *block_advance,
+        )
+        if layout.groups == 1:
+            channel_blocks = repeat(block_count, block_loop) if block_count > 1 else block_loop
+            batch_body = (
+                set_var("bias_index", 1),
+                set_var("output_weight_start", 1),
+                set_var("out_base", var("group_out_base")),
+                *(channel_blocks if isinstance(channel_blocks, tuple) else (channel_blocks,)),
+                change_var("batch_input_start", layout.input_channels * layout.input_plane),
+                change_var("group_out_base", layout.output_channels * os_),
+            )
+        else:
+            group_body = (
+                set_var("out_base", var("group_out_base")),
+                *( (repeat(block_count, block_loop),) if block_count > 1 else block_loop ),
+                change_var("group_start", layout.group_channels * layout.input_plane),
+                change_var("group_out_base", layout.outputs_per_group * os_),
+            )
+            batch_body = (
+                set_var("bias_index", 1),
+                set_var("output_weight_start", 1),
+                set_var("group_start", var("batch_input_start")),
+                repeat(layout.groups, group_body),
+                change_var("batch_input_start", layout.input_channels * layout.input_plane),
+            )
+        return (
+            clear(out),
+            repeat(mul(layout.batches, layout.output_channels * os_), (append(out, 0),)),
+            set_var("batch_input_start", 1),
+            set_var("group_out_base", 1),
+            repeat(layout.batches, batch_body),
+        )
+
+    if limit >= 4 and kp >= 2:
+        taps_batch = min(limit, kp, 8)
+        taps_chunks, taps_rem = divmod(kp, taps_batch)
+        sequential_taps = _batched_sum_statements(
+            kp,
+            lambda offset: mul(
+                item(source, add(var("input_base"), item(input_offsets, add(var("map_index"), offset) if offset else var("map_index")))),
+                item(weight, add(var("weight_index"), offset) if offset else var("weight_index")),
+            ),
+            accumulator="sum",
+            advances=lambda step: (change_var("map_index", step), change_var("weight_index", step)),
+            batch=taps_batch,
+        )
+        if layout.sparse is None and layout.group_channels > 1:
+            if taps_chunks == 1 and taps_rem == 0:
+                sequential_taps = (*sequential_taps, change_var("weight_index", kp))
+            elif taps_rem:
+                sequential_taps = (*sequential_taps, change_var("weight_index", taps_rem))
+    else:
+        sequential_step = (
+            change_var("sum", mul(mapped_input, item(weight, var("weight_index")))),
+            change_var("map_index", 1),
+            change_var("weight_index", 1),
+        )
+        chunks, remainder = divmod(kp, 4)
+        sequential_taps = ()
+        if chunks:
+            sequential_taps += (repeat(chunks, sequential_step * 4),)
+        sequential_taps += sequential_step * remainder
     clipped_taps = repeat(var("valid_count"), (
         change_var("sum", mapped_product),
         change_var("map_index", 1),

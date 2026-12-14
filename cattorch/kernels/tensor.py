@@ -27,6 +27,7 @@ from cattorch.scratch.dsl import (
 )
 from cattorch.kernels.common import (
     _broadcast_index,
+    _chunked_index_statements,
     _static_unrolled_repeat,
     _unrolled_copy_statements,
 )
@@ -58,15 +59,20 @@ def _emit_embedding(ctx: KernelContext):
     width = weight.shape[1]
     token, weight_index = ctx.temp_var("token"), ctx.temp_var("weight_index")
     out = ctx.output.list
+    step = 4 if interleaved else 1
+    row_copy = _chunked_index_statements(
+        width,
+        lambda offset: (
+            append(out, item(weight.list, add(var(weight_index), offset * step) if offset else var(weight_index))),
+        ),
+        advances=lambda n: (change_var(weight_index, n * step),),
+    )
     return (
         clear(out),
         set_var(token, 1),
         repeat(_token_count(tokens), (
             set_var(weight_index, _weight_start(item(tokens.list, var(token)), width, interleaved)),
-            *_static_unrolled_repeat(width, (
-                append(out, item(weight.list, var(weight_index))),
-                change_var(weight_index, 4 if interleaved else 1),
-            )),
+            *row_copy,
             change_var(token, 1),
         )),
     )
@@ -87,6 +93,18 @@ def _emit_embedding_add(ctx: KernelContext):
     token = ctx.temp_var("token")
     first, second = ctx.temp_var("first_weight"), ctx.temp_var("second_weight")
     out = ctx.output.list
+    step0 = 4 if interleaved[0] else 1
+    step1 = 4 if interleaved[1] else 1
+    row_add = _chunked_index_statements(
+        width,
+        lambda offset: (
+            append(out, add(
+                item(first_table.list, add(var(first), offset * step0) if offset else var(first)),
+                item(second_table.list, add(var(second), offset * step1) if offset else var(second)),
+            )),
+        ),
+        advances=lambda n: (change_var(first, n * step0), change_var(second, n * step1)),
+    )
     return (
         clear(out),
         set_var(token, 1),
@@ -95,13 +113,7 @@ def _emit_embedding_add(ctx: KernelContext):
             set_var(second, _weight_start(
                 item(second_tokens.list, var(token)), width, interleaved[1],
             )),
-            *_static_unrolled_repeat(width, (
-                append(out, add(
-                    item(first_table.list, var(first)), item(second_table.list, var(second)),
-                )),
-                change_var(first, 4 if interleaved[0] else 1),
-                change_var(second, 4 if interleaved[1] else 1),
-            )),
+            *row_add,
             change_var(token, 1),
         )),
     )

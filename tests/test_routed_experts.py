@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from cattorch import FastConfig, FastLayerConfig, QuantizationConfig, transpile, verify
+from cattorch import CompressionConfig, LayerCompressionConfig, QuantizationConfig, transpile, verify
 from cattorch.experimental import ExpertFamily, SparseMoE, routed_experts
 from cattorch.kernels.registry import default_registry
 from cattorch.storage.quantization import quantize_model
@@ -210,11 +210,11 @@ def test_gptq_calibrates_routed_expert_banks():
     assert sum(item.calibration_rows for item in expert_matrices) == 32
 
 
-def test_fast_topology_override_inside_routed_family_is_rejected(tmp_path):
+def test_compression_topology_override_inside_routed_family_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="generic ExpertFamily"):
         transpile(
             TopKBlock().eval(), torch.ones(1, 4), tmp_path / "invalid",
-            optimization="fast", fast_config=FastConfig(overrides={
-                "experts": FastLayerConfig(rank=1),
+            compression=CompressionConfig(overrides={
+                "experts": LayerCompressionConfig(rank=1),
             }),
         )

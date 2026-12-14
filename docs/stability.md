@@ -49,8 +49,8 @@ names, and supported operations. A name that is replaced keeps working, with a
 - **Sprite internals:** blocks, lists, and variables that aren't part of the
   Scratch interface (their names start with `_`), and the exact sprite size,
   block count, and speed.
-- **Numbers within tolerance:** results of `optimization="fast"`, float16, or
-  quantization, which can change as approximations improve. Exact exports keep
+- **Numbers within tolerance:** results of `compression`, float16, or
+  quantization, which can change as transforms improve. Exact exports keep
   matching PyTorch.
 - **Wording:** the text of warnings and error messages. Exception and
   warning classes don't change: invalid arguments raise `TypeError` or

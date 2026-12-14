@@ -5,7 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import pytest
 
-from cattorch import FastConfig, UnsupportedOperationError, transpile, verify
+from cattorch import UnsupportedOperationError, transpile, verify
 from cattorch.capture.graph import _prepare_graph
 
 
@@ -19,26 +19,17 @@ class FunctionModel(nn.Module):
         return self.function(*inputs)
 
 
-def _assert_exact(tmp_path, name, function, inputs, *, optimization="exact"):
+def _assert_exact(tmp_path, name, function, inputs):
     model = FunctionModel(function)
-    result = transpile(
-        model, inputs, tmp_path / name, optimization=optimization,
-    )
+    result = transpile(model, inputs, tmp_path / name)
     comparison = verify(model, inputs, result, atol=2e-4, rtol=1e-5)
     assert comparison.passed, comparison
 
 
-@pytest.mark.parametrize("optimization", ["exact", "fast"])
-def test_slices_normalize_negative_and_empty_bounds(tmp_path, optimization):
+def test_slices_normalize_negative_and_empty_bounds(tmp_path):
     value = torch.randn(2, 5, 3)
-    _assert_exact(
-        tmp_path, f"negative_{optimization}", lambda x: x[:, -3:, :],
-        (value,), optimization=optimization,
-    )
-    _assert_exact(
-        tmp_path, f"empty_{optimization}", lambda x: x[:, 4:1, :],
-        (value,), optimization=optimization,
-    )
+    _assert_exact(tmp_path, "negative", lambda x: x[:, -3:, :], (value,))
+    _assert_exact(tmp_path, "empty", lambda x: x[:, 4:1, :], (value,))
 
 
 def test_stepped_slice_uses_flat_trailing_geometry(tmp_path):
@@ -206,14 +197,8 @@ def test_mean_over_separated_dimensions(tmp_path):
     assert verify(model, value, result).passed
 
 
-def test_default_gelu_is_exact_unless_fast_activations(tmp_path):
+def test_default_gelu_is_exact(tmp_path):
     model = nn.GELU().eval()
     value = torch.randn(2, 3)
     exact = transpile(model, value, tmp_path / "exact_gelu")
     assert verify(model, value, exact, atol=1e-6).passed
-    disabled = transpile(
-        model, value, tmp_path / "disabled_fast_gelu",
-        optimization="fast", fast_config=FastConfig(activations=False),
-    )
-    assert verify(model, value, disabled, atol=1e-6).passed
-    transpile(model, value, tmp_path / "fast_gelu", optimization="fast")

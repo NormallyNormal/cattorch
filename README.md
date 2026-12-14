@@ -57,8 +57,8 @@ covers input layout, connecting other sprites, and saving after a run.
 
 - MLPs, CNNs, and decoder-style transformers built from
   [supported operations](https://github.com/NormallyNormal/cattorch/blob/main/docs/supported-models.md).
-- Exact inference by default, with optional approximate kernels and smaller
-  weight storage.
+- Exact inference matching PyTorch by default, with optional pruning/low-rank
+  compression and smaller weight storage.
 - Cached text generation, recurrent generation (GRU and LSTM language models,
   Mamba, Mamba-2, RWKV), and character, BPE, or SentencePiece tokenizer sprites.
 - Multi-method models with persistent state, and sparse mixture-of-experts

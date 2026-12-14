@@ -467,7 +467,7 @@ def test_benchmark_project_names(tmp_path):
 
     names = documented("Benchmark projects")["data"]
     assert names == {
-        benchmark.EXACT_TIMINGS, benchmark.FAST_TIMINGS, benchmark.SUITE_RESULTS,
+        benchmark.BASELINE_TIMINGS, benchmark.COMPRESSED_TIMINGS, benchmark.SUITE_RESULTS,
         benchmark.STORAGE_SIZES, benchmark.REPEATS, benchmark.WARMUPS, benchmark.COMPARISON,
     }
     model, example = nn.Linear(3, 2).eval(), torch.randn(1, 3)
@@ -480,8 +480,11 @@ def test_benchmark_project_names(tmp_path):
     }
     settings = {benchmark.REPEATS, benchmark.WARMUPS}
     expected = {
-        "paired": {benchmark.EXACT_TIMINGS, benchmark.FAST_TIMINGS, *settings, benchmark.COMPARISON},
-        "suite": {benchmark.SUITE_RESULTS, *settings, benchmark.COMPARISON},
+        "paired": {
+            benchmark.BASELINE_TIMINGS, benchmark.COMPRESSED_TIMINGS,
+            *settings, benchmark.COMPARISON,
+        },
+        "suite": {benchmark.SUITE_RESULTS, *settings},
         "storage": {benchmark.SUITE_RESULTS, benchmark.STORAGE_SIZES, *settings},
     }
     for kind, path in projects.items():

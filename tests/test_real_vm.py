@@ -393,8 +393,9 @@ def test_a_restarted_call_never_reads_an_earlier_status(tmp_path):
             self.layers = nn.ModuleList(nn.Linear(64, 64) for _ in range(6))
 
         def forward(self, x):
-            for layer in self.layers:
-                x = torch.tanh(layer(x))
+            for _ in range(4):
+                for layer in self.layers:
+                    x = torch.tanh(layer(x))
             return x
 
     model = Deep().eval()
@@ -745,7 +746,7 @@ def test_a_benchmark_suite_runs(tmp_path):
     )
     stage = run_vm(SimpleNamespace(path=path), tmp_path)["stage"]
     results = stage["cattorch benchmark results"]
-    assert [entry.split(":")[0] for entry in results] == ["first exact", "first fast"]
+    assert [entry.split(":")[0] for entry in results] == ["first forward"]
 
 
 def test_a_reset_while_a_prefill_is_paused_stops_the_prefill(tmp_path):
@@ -833,7 +834,7 @@ def test_a_reset_while_a_program_call_is_paused_stops_the_call(tmp_path):
             self.weight = nn.Parameter(torch.randn(64, 64) / 8)
 
         def step(self, x, counter):
-            for _ in range(6):
+            for _ in range(24):
                 x = torch.tanh(x @ self.weight)
             counter = counter + x.mean(0)[:4]
             return counter, counter
