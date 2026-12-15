@@ -854,3 +854,63 @@ def test_prepare_for_save_leaves_the_data_of_a_fresh_export(tmp_path, options):
     for identifier, (name, value) in sprite["variables"].items():
         # Counters and other numbers change; nothing grows past one.
         assert len(str(emulator._vars[identifier])) <= max(len(str(value)), 24), name
+
+
+@pytest.mark.parametrize(
+    "precision,values",
+    [
+        ("uint8", [0, 1, 7, 128, 255]),
+        ("uint16", [0, 256, 2049, 4096, 65_535]),
+        ("uint24", [0, 65_536, 200_000, 16_777_215]),
+    ],
+)
+def test_uint_decoder_round_trips_exact_unsigned_integers(precision, values):
+    from cattorch.storage.codecs import _uint_bytes
+    from cattorch.storage.decoders import build_decoder_programs
+
+    specs = [EncodedList("indices", "payload", "", precision, payload_bytes=_uint_bytes(values, precision))]
+    program = build_shared_unpack_program(specs)
+    decoders = build_decoder_programs(specs)
+    sprite = program.compile()
+    sprite["currentCostume"] = 0
+    sprite["costumes"] = [{"name": character} for character in BASE92_ALPHABET]
+    from cattorch.sprite.procedures import add_warp_procedure
+
+    for index, (name, sub) in enumerate(decoders.items()):
+        add_warp_procedure(sprite, name, sub, x=960, y=480 + index * 120)
+    emulator = SpriteEmulator(sprite)
+    emulator.run()
+    assert emulator.lists["indices"] == values
+
+
+def test_quantized_and_float16_index_tables_skip_float32_decoder(tmp_path):
+    class IndexedBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = torch.nn.Embedding(4096, 16)
+            self.proj = torch.nn.Linear(16, 16, bias=False)
+            self.register_buffer("positions", torch.arange(4096))
+
+        def forward(self, x, idx):
+            return self.proj(x) + self.emb(self.positions[idx])
+
+    torch.manual_seed(96)
+    model = IndexedBlock().eval()
+    x = torch.randn(2, 16)
+    idx = torch.tensor([0, 3000])
+    for label, kwargs, atol in (
+        ("f16", {"storage": StorageConfig(precision="float16")}, 1e-2),
+        ("q8", {"quantization": QuantizationConfig(bits=8, group_size=16, scale_precision="float16", min_quantized_values=64)}, 0.05),
+        ("q4", {"quantization": QuantizationConfig(bits=4, group_size=16, scale_precision="float16", min_quantized_values=64)}, 0.4),
+    ):
+        result = transpile(model, (x, idx), tmp_path / label, **kwargs)
+        sprite = load_sprite(result.path)
+        procs = {
+            block["mutation"]["proccode"].lstrip("_")
+            for block in sprite["blocks"].values()
+            if block.get("opcode") == "procedures_prototype"
+        }
+        assert not any("decode float32" in proc for proc in procs), label
+        assert any("decode uint" in proc for proc in procs), label
+        assert not any("f32 powers" in entry[0] for entry in sprite["lists"].values()), label
+        assert verify(model, (x, idx), result, atol=atol).passed

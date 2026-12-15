@@ -408,6 +408,45 @@ def _shared_huffman_int4_decoder() -> Program:
     )
 
 
+_UINT_WIDTHS = {"uint8": 1, "uint16": 2, "uint24": 3}
+
+
+def _shared_uint_decoder() -> Program:
+    """Decode big-endian 1-, 2-, or 3-byte unsigned integers without power tables."""
+    return Program(
+        "shared_uint_decoder",
+        variables=(
+            "decode cursor", "decode byte start", "decode byte length",
+            "decode byte width", "decode value",
+        ),
+        lists=(_DECODED_BYTES, _DECODED_VALUES),
+        body=(
+            clear(_DECODED_VALUES),
+            set_var("decode cursor", var("decode byte start")),
+            repeat(
+                mathop("floor", div(var("decode byte length"), var("decode byte width"))),
+                (
+                    set_var("decode value", 0),
+                    repeat(
+                        var("decode byte width"),
+                        (
+                            set_var(
+                                "decode value",
+                                add(
+                                    mul(var("decode value"), 256),
+                                    item(_DECODED_BYTES, var("decode cursor")),
+                                ),
+                            ),
+                            change_var("decode cursor", 1),
+                        ),
+                    ),
+                    append(_DECODED_VALUES, var("decode value")),
+                ),
+            ),
+        ),
+    )
+
+
 def build_decoder_programs(specs: list[EncodedList]) -> dict[str, Program]:
     """Return the shared startup procedures required by ``specs``."""
     precisions = {spec.precision for spec in specs}
@@ -418,6 +457,8 @@ def build_decoder_programs(specs: list[EncodedList]) -> dict[str, Program]:
     for precision in sorted((precisions | scale_precisions) & {"float32", "float16"}):
         float_precision = cast(Literal["float32", "float16"], precision)
         programs[f"cattorch decode {precision}"] = _shared_float_decoder(float_precision)
+    if precisions & set(_UINT_WIDTHS):
+        programs["cattorch decode uint"] = _shared_uint_decoder()
     for precision in sorted(precisions & {"int8", "int6", "int4"}):
         integer_precision = cast(Literal["int8", "int6", "int4"], precision)
         programs[f"cattorch decode {precision}"] = _shared_quant_decoder(integer_precision)
@@ -489,7 +530,9 @@ def _spec_bank_chunks(spec: EncodedList, integer_precisions: set[str]) -> list[_
             )
         return [_BankChunk(spec, spec.payload_bytes, clear_first=True)]
 
-    byte_width = 4 if spec.precision == "float32" else 2
+    byte_width = _UINT_WIDTHS.get(
+        spec.precision, 4 if spec.precision == "float32" else 2,
+    )
     if weight_bytes > SCRATCH_LIST_LIMIT * byte_width:
         raise ValueError(
             f"encoded list {spec.name!r} needs {weight_bytes} temporary "
@@ -529,7 +572,8 @@ def _build_banked_unpack_program(specs: list[EncodedList]) -> Program:
     integer_precisions = {"int8", "int6", "int4"}
     body: list[Statement] = []
     payload_values: dict[str, str] = {}
-    for precision in ("float32", "float16", "int8", "int6", "int4"):
+    uses_uint = False
+    for precision in ("float32", "float16", "uint8", "uint16", "uint24", "int8", "int6", "int4"):
         selected = [spec for spec in specs if spec.precision == precision]
         if not selected:
             continue
@@ -683,6 +727,12 @@ def _build_banked_unpack_program(specs: list[EncodedList]) -> Program:
                             else f"cattorch decode {precision}"
                         ),
                     ))
+                elif precision in _UINT_WIDTHS:
+                    uses_uint = True
+                    body.extend((
+                        set_var("decode byte width", _UINT_WIDTHS[precision]),
+                        call("cattorch decode uint"),
+                    ))
                 else:
                     body.append(call(f"cattorch decode {precision}"))
                 body.extend(copy_list(
@@ -703,7 +753,9 @@ def _build_banked_unpack_program(specs: list[EncodedList]) -> Program:
         variables=(
             _ACTIVE_PAYLOAD, "decode copy index", "decode total values",
             "decode group size", "decode byte start", "decode byte length",
-            "decode scale start", *payload_values,
+            "decode scale start",
+            *(("decode byte width",) if uses_uint else ()),
+            *payload_values,
         ),
         variable_values=payload_values,
         lists=(

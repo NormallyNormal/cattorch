@@ -129,6 +129,25 @@ def decode_payloads(sprite):
                     dtype=">f4" if precision == "float32" else ">f2",
                 ).astype(np.float64))
                 identity = (hash(payload), start, length)
+            elif call == "cattorch decode uint":
+                width = int(state["decode byte width"])
+                precision = f"uint{8 * width}"
+                start = int(state["decode byte start"]) - 1
+                length = int(state["decode byte length"])
+                span = raw[start:start + length // width * width]
+                if width == 1:
+                    decoded = list(np.frombuffer(span, dtype=np.uint8).astype(np.float64))
+                elif width == 2:
+                    decoded = list(np.frombuffer(span, dtype=">u2").astype(np.float64))
+                else:
+                    arr = np.frombuffer(span, dtype=np.uint8).reshape(-1, 3)
+                    vals = (
+                        (arr[:, 0].astype(np.uint32) << 16)
+                        | (arr[:, 1].astype(np.uint32) << 8)
+                        | arr[:, 2].astype(np.uint32)
+                    )
+                    decoded = list(vals.astype(np.float64))
+                identity = (hash(payload), start, length)
             elif call.split()[2] in ("int8", "int6", "int4"):
                 precision = call.split()[2]
                 start = int(state["decode byte start"]) - 1

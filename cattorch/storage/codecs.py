@@ -32,6 +32,17 @@ def encode_values(values, precision: Literal["float32", "float16"]) -> str:
     return _encode_bytes(_float_bytes(values, precision))
 
 
+def _uint_bytes(values, precision: Literal["uint8", "uint16", "uint24"]) -> bytes:
+    """Big-endian unsigned integers packed into 1, 2, or 3 bytes."""
+    width = {"uint8": 1, "uint16": 2, "uint24": 3}[precision]
+    array = np.asarray(values, dtype=np.int64).reshape(-1)
+    if width == 1:
+        return array.astype(np.uint8).tobytes()
+    if width == 2:
+        return array.astype(">u2").tobytes()
+    return array.astype(">u4").view(np.uint8).reshape(-1, 4)[:, 1:4].tobytes()
+
+
 def _float_bytes(values, precision: Literal["float32", "float16"]) -> bytes:
     """Big-endian IEEE values, rounded to nearest even.
 
@@ -418,7 +429,9 @@ class EncodedList:
     name: str
     payload_name: str
     payload: str
-    precision: Literal["float32", "float16", "int8", "int6", "int4"]
+    precision: Literal[
+        "float32", "float16", "uint8", "uint16", "uint24", "int8", "int6", "int4",
+    ]
     value_count: int | None = None
     group_size: int | None = None
     scale_list_name: str | None = None

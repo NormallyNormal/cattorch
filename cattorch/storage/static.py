@@ -31,6 +31,7 @@ from cattorch.config.quantization import (
 )
 from cattorch.storage.codecs import (
     EncodedList, group_scales, rounded_values, _float_bytes, _quantize_arrays, _quantized_bytes,
+    _uint_bytes,
 )
 from cattorch.storage.decoders import build_decoder_programs, build_shared_unpack_program
 from cattorch.config.storage import StorageConfig
@@ -231,7 +232,32 @@ def _apply_tied_static_aliases(
     return copies
 
 
-_StoragePrecision = Literal["float32", "float16", "int8", "int6", "int4"]
+_StoragePrecision = Literal[
+    "float32", "float16", "uint8", "uint16", "uint24", "int8", "int6", "int4",
+]
+_UINT_BYTES: dict[str, int] = {"uint8": 1, "uint16": 2, "uint24": 3}
+_UINT_DECODER_BYTE_BREAK_EVEN = 700
+
+
+def _nonfloating_storage_precision(tensor: torch.Tensor) -> _StoragePrecision:
+    """Compact exact storage precision for a non-floating static tensor."""
+    if tensor.numel() == 0:
+        return "float16"
+    original = tensor.detach().cpu()
+    if original.dtype == torch.bool:
+        return "uint8"
+    minimum = int(original.min().item())
+    maximum = int(original.max().item())
+    if minimum >= 0:
+        if maximum <= 255:
+            return "uint8"
+        if maximum <= 65_535:
+            return "uint16"
+        if maximum <= 16_777_215:
+            return "uint24"
+    if torch.equal(original, original.to(torch.float16).to(original.dtype)):
+        return "float16"
+    return "float32"
 
 
 def _static_storage_precision(
@@ -261,8 +287,10 @@ def _static_storage_decision(
     """``_static_storage_precision``, and why integer storage keeps a
     floating tensor in float: ``STORED_AS_VECTOR``, ``STORED_BELOW_MINIMUM``
     or ``STORED_OFF_GRID``, when no integer encoding reproduces it."""
-    if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+    if not isinstance(tensor, torch.Tensor):
         return "float32", None
+    if not tensor.is_floating_point():
+        return _nonfloating_storage_precision(tensor), None
     if storage.precision not in {"int8", "int6", "int4"}:
         return storage.precision, None
     ndim = tensor.ndim if effective_ndim is None else effective_ndim
@@ -296,7 +324,13 @@ def _static_storage_cost(
         tensor, storage, effective_ndim, interleave_segments, source_numel,
     )
     if precision not in _INTEGER_BITS:
-        return {"float32": 32.0, "float16": 16.0}[precision]
+        return {
+            "float32": 32.0,
+            "float16": 16.0,
+            "uint8": 8.0,
+            "uint16": 16.0,
+            "uint24": 24.0,
+        }[precision]
     group_size = _static_storage_group_size(tensor, storage, interleave_segments)
     scale_bits = 32 if storage.scale_precision == "float32" else 16
     return _INTEGER_BITS[precision] + scale_bits / group_size
@@ -516,7 +550,7 @@ def _static_storage_shard_limits(
         group_size = _static_storage_group_size(
             tensor, storage, (interleaved_layouts or {}).get(key, ()),
         )
-        if precision in {"float32", "float16"}:
+        if precision in {"float32", "float16", "uint8", "uint16", "uint24"}:
             limit = SCRATCH_LIST_LIMIT
         else:
             scale_bytes = 4 if storage.scale_precision == "float32" else 2
@@ -774,7 +808,7 @@ def _apply_static_storage(
                     )
                     rounded = rounded_values(
                         logical_contents,
-                        precision,
+                        cast(Literal["float32", "float16", "int8", "int6", "int4"], precision),
                         group_size,
                         storage.scale_precision,
                     )
@@ -784,6 +818,34 @@ def _apply_static_storage(
                     )
         _materialize_static_values(sprite)
         return static_names
+
+    # If the sprite already emits float32 decoding for weights or scales, only
+    # add the unsigned-integer decoder when smaller byte encodings pay for it.
+    floating_used = {
+        precision
+        for key, (precision, _) in decisions.items()
+        if isinstance(static_tensors.get(key), torch.Tensor)
+        and static_tensors[key] is not None
+        and cast(torch.Tensor, static_tensors[key]).is_floating_point()
+    } | {
+        storage.scale_precision
+        for precision, _ in decisions.values()
+        if precision in ("int8", "int6", "int4")
+    }
+    if "float32" in floating_used:
+        uint_saved = 0
+        for key, (precision, _) in decisions.items():
+            if precision not in _UINT_BYTES:
+                continue
+            layout = layouts.get(f"W_{key}")
+            if layout is None:
+                continue
+            items = sum(len(sprite["lists"][shard.identifier][1]) for shard in layout.shards)
+            uint_saved += (4 - _UINT_BYTES[precision]) * items
+        if uint_saved < _UINT_DECODER_BYTE_BREAK_EVEN:
+            for key, (precision, group_size) in list(decisions.items()):
+                if precision in _UINT_BYTES:
+                    decisions[key] = ("float32", group_size)
 
     specs: list[EncodedList] = []
     runtime_interleaves = []
@@ -830,6 +892,15 @@ def _apply_static_storage(
                 ))
                 if segments:
                     runtime_interleaves.append((shard.name, segments))
+            elif precision in _UINT_BYTES:
+                uint_precision = cast(Literal["uint8", "uint16", "uint24"], precision)
+                specs.append(EncodedList(
+                    shard.name,
+                    payload_name,
+                    "",
+                    uint_precision,
+                    payload_bytes=_uint_bytes(contents, uint_precision),
+                ))
             else:
                 raw_payload = _float_bytes(
                     contents, cast(Literal["float32", "float16"], precision),
