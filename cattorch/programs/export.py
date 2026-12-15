@@ -524,29 +524,20 @@ def _build_entry_wrapper(
     for index, (binding, spec) in enumerate(zip(entrypoint.returns, temporary_specs)):
         temporary = _temporary_return(entrypoint.name, index)
         if isinstance(binding, Output):
-            shown = display(_input_list(entrypoint.name, binding.name))
             if spec.numel is None:
+                shown = display(_input_list(entrypoint.name, binding.name))
                 trailing = math.prod(extent for extent in spec.shape if isinstance(extent, int))
                 checks = interface.length_checks(
                     shown, width=trailing, min_items=0, max_items=spec.max_numel,
                     lists=(temporary,),
                 )
                 computation.append(if_(ok, checks))
-            else:
-                checks = interface.length_checks(shown, numel=spec.numel, lists=(temporary,))
-                computation.append(
-                    if_(eq(var(gate), 1), checks) if index in hidden else if_(ok, checks),
-                )
             continue
         state = states[binding.name]
         destination = _state_list(state.name)
         shown = display(destination)
         lists.add(destination)
-        if state.mode == "replace":
-            computation.append(if_(ok, interface.length_checks(
-                shown, numel=state.initial.numel(), lists=(temporary,),
-            )))
-        else:
+        if state.mode == "append":
             item_size = math.prod(state.initial.shape[1:])
             maximum = state.capacity * item_size
             computation.append(if_(ok, (

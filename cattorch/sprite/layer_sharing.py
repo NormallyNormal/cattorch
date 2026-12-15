@@ -47,8 +47,9 @@ SHARED_LAYER_PROCEDURE = "cattorch shared transformer layer"
 # Why a graph's layers weren't shared, when it has nothing to share. A
 # program warns about this only when none of its entry points has layers.
 _SHARED_MODULES = (
-    "(layer sharing shares submodules named `blocks.0`, `blocks.1`, ..., "
-    "such as the items of an `nn.ModuleList` attribute called `blocks`)"
+    "(layer sharing shares submodules named `blocks.0`, `blocks.1`, ..., or "
+    "`layers.N` / `layer.N` / `h.N`, such as the items of a repeated layer "
+    "`nn.ModuleList`)"
 )
 NO_REPEATED_LAYERS = f"it has no repeated layers to share {_SHARED_MODULES}"
 NO_REPEATED_LAYERS_IN_PROGRAM = (

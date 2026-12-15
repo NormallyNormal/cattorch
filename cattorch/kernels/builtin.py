@@ -34,6 +34,7 @@ from cattorch.scratch import (
     for_each,
     gt,
     if_,
+    if_else,
     item,
     length,
     lt,
@@ -41,6 +42,7 @@ from cattorch.scratch import (
     mod,
     mul,
     repeat,
+    repeat_until,
     replace,
     set_var,
     static_unrolled_repeat,
@@ -160,11 +162,11 @@ def _emit_rotary_half(ctx: KernelContext):
 def _emit_topk(ctx: KernelContext, *, values: bool):
     """Select the ``k`` largest or smallest entries along one dimension.
 
-    Each group is scanned ``k`` times, marking chosen positions in a scratch
-    list, so the cost is ``k`` passes over the dimension. That suits the small
-    ``k`` of MoE routers and sampling. Ties keep the lower position. The
-    ``cattorch.topk_values`` target writes values and ``cattorch.topk_indices``
-    writes zero-based positions.
+    Each group runs in one pass: ``k == 1`` tracks the best item in scalar
+    variables, and ``k > 1`` maintains a sorted length-``k`` buffer whose
+    threshold filters out non-candidates in a single comparison. Ties keep the
+    lower position. The ``cattorch.topk_values`` target writes values and
+    ``cattorch.topk_indices`` writes zero-based positions.
     """
     source = ctx.inputs["value"]
     shape = source.shape
@@ -173,11 +175,14 @@ def _emit_topk(ctx: KernelContext, *, values: bool):
     compare = gt if ctx.scalars["largest"] else lt
     extent = shape[dim]
     stride = math.prod(shape[dim + 1:])
-    groups = math.prod(shape) // extent
+    groups = math.prod(shape) // extent if extent else 0
+    out = ctx.output.list
+    if k <= 0 or extent <= 0 or groups <= 0:
+        return (clear(out),)
     _, _, bases, _ = _reduction_layout(shape, (dim,))
-    for name in ("group", "base", "index", "position", "best", "acc"):
-        ctx.temp_var(name)
-    bases_list = ctx.static_list("topk_bases", [base + 1 for base in bases])
+    bases_list = ctx.static_list("topk_bases", [base + 1 for base in bases]) if groups > 1 else None
+    if groups > 1:
+        ctx.temp_var("group")
     order_list = scratch = None
     order = []
     if stride != 1:
@@ -190,12 +195,14 @@ def _emit_topk(ctx: KernelContext, *, values: bool):
                     order.append(group * k + rank + 1)
         order_list = ctx.static_list("topk_order", order)
         scratch = ctx.temp_list("topk_scratch", len(order))
-    out = ctx.output.list
 
+    base_expr = item(bases_list, var("group")) if bases_list is not None else bases[0] + 1
     candidate = item(source.list, var("index"))
     if k == 1:
+        for name in ("base", "index", "position", "best", "acc"):
+            ctx.temp_var(name)
         body = (
-            set_var("base", item(bases_list, var("group"))),
+            set_var("base", base_expr),
             set_var("best", 1),
             set_var("acc", item(source.list, var("base"))),
             set_var("index", add(var("base"), stride) if stride != 1 else add(var("base"), 1)),
@@ -208,39 +215,106 @@ def _emit_topk(ctx: KernelContext, *, values: bool):
                 change_var("position", 1),
             )),
             append(out, var("acc") if values else sub(var("best"), 1)),
-            change_var("group", 1),
+            *((change_var("group", 1),) if groups > 1 else ()),
         )
     else:
-        taken = ctx.temp_list("topk_taken", extent)
-        scan = (
-            set_var("best", 0),
-            set_var("index", var("base")),
-            set_var("position", 1),
-            repeat(extent, (
-                if_(eq(item(taken, var("position")), 0), (
-                    if_(
-                        # The first untaken position always becomes the best.
-                        eq(var("best"), 0),
-                        (set_var("best", var("position")), set_var("acc", candidate)),
+        initial = min(k, extent)
+        rest = extent - initial
+        direct_out = groups == 1 and stride == 1
+        vals = out if direct_out and values else ctx.temp_list("topk_vals", initial)
+        ids = (
+            None if values
+            else (out if direct_out else ctx.temp_list("topk_ids", initial))
+        )
+        for name in ("index", "position", "cand", "pos", "probe", "done"):
+            ctx.temp_var(name)
+        if initial > 1:
+            ctx.temp_var("filled")
+        if rest > 0:
+            ctx.temp_var("threshold")
+
+        def insert_sorted(start_pos):
+            shift_body = [
+                replace(vals, add(var("pos"), 1), var("probe")),
+                *((replace(ids, add(var("pos"), 1), item(ids, var("pos"))),) if not values else ()),
+                change_var("pos", -1),
+            ]
+            return (
+                set_var("pos", start_pos),
+                set_var("done", 0),
+                repeat_until(eq(var("done"), 1), (
+                    if_else(
+                        gt(var("pos"), 0),
+                        (
+                            set_var("probe", item(vals, var("pos"))),
+                            if_else(
+                                compare(var("cand"), var("probe")),
+                                tuple(shift_body),
+                                (set_var("done", 1),),
+                            ),
+                        ),
+                        (set_var("done", 1),),
                     ),
-                    if_(compare(candidate, var("acc")), (
-                        set_var("best", var("position")), set_var("acc", candidate),
-                    )),
                 )),
+                replace(vals, add(var("pos"), 1), var("cand")),
+                *((replace(ids, add(var("pos"), 1), sub(var("position"), 1)),) if not values else ()),
+            )
+
+        body_steps: list = []
+        if vals != out:
+            body_steps.append(clear(vals))
+        if ids is not None and ids != out:
+            body_steps.append(clear(ids))
+        body_steps.extend((
+            set_var("index", base_expr),
+            set_var("position", 1),
+            append(vals, candidate),
+            *((append(ids, 0),) if not values else ()),
+        ))
+        if initial > 1:
+            body_steps.extend((
                 change_var("index", stride),
-                change_var("position", 1),
-            )),
-            replace(taken, var("best"), 1),
-            append(out, var("acc") if values else sub(var("best"), 1)),
-        )
-        body = (
-            clear(taken),
-            repeat(extent, (append(taken, 0),)),
-            set_var("base", item(bases_list, var("group"))),
-            repeat(k, scan),
-            change_var("group", 1),
-        )
-    program_body = [clear(out), set_var("group", 1), repeat(groups, body)]
+                set_var("position", 2),
+                set_var("filled", 1),
+                repeat(initial - 1, (
+                    append(vals, 0),
+                    *((append(ids, 0),) if not values else ()),
+                    set_var("cand", candidate),
+                    *insert_sorted(var("filled")),
+                    change_var("filled", 1),
+                    change_var("index", stride),
+                    change_var("position", 1),
+                )),
+            ))
+        if rest > 0:
+            body_steps.extend((
+                set_var("threshold", item(vals, initial)),
+                repeat(rest, (
+                    set_var("cand", candidate),
+                    if_(compare(var("cand"), var("threshold")), (
+                        *insert_sorted(initial - 1),
+                        set_var("threshold", item(vals, initial)),
+                    )),
+                    change_var("index", stride),
+                    change_var("position", 1),
+                )),
+            ))
+        if not direct_out:
+            src_list = vals if values else ids
+            body_steps.extend((
+                set_var("pos", 1),
+                repeat(initial, (
+                    append(out, item(src_list, var("pos"))),
+                    change_var("pos", 1),
+                )),
+            ))
+        if groups > 1:
+            body_steps.append(change_var("group", 1))
+        body = tuple(body_steps)
+    if groups == 1:
+        program_body = [clear(out), *body]
+    else:
+        program_body = [clear(out), set_var("group", 1), repeat(groups, body)]
     if stride != 1:
         program_body += [
             clear(scratch),
@@ -354,9 +428,11 @@ def _emit_cached_attention(ctx: KernelContext):
     dot = _unrolled_offset_dot_statements(
         width, left_list=q.list, right_list=k_cache.list, right_offset="key_offset",
     )
+    if slopes is not None:
+        ctx.temp_var("slope")
     logit = mul(var("sum"), scale)
     if slopes is not None:
-        logit = add(logit, mul(item(slopes.list, var("head_number")), var("key_distance")))
+        logit = add(logit, mul(var("slope"), var("key_distance")))
     sink = None if sinks is None else item(sinks.list, var("head_number"))
     # Without a window every cached token is attended, from the first.
     tokens = var("attend_tokens") if window else var("cache_tokens")
@@ -375,6 +451,15 @@ def _emit_cached_attention(ctx: KernelContext):
         change_var("denominator", mathop("e ^", sub(sink, var("maximum")))),
     )
     limit = current_unroll_limit()
+    score_loop = (
+        repeat(tokens, (
+            set_var("sum", 0),
+            set_var("left_index", var("query_start")),
+            *dot,
+            *score_step,
+            change_var("key_offset", key_stride),
+        )),
+    )
     if limit >= 4:
         for name in ("tokens4", "tokens_rem"):
             ctx.temp_var(name)
@@ -549,17 +634,12 @@ def _emit_cached_attention(ctx: KernelContext):
             sub(var("key_head"), var("query_start")), key_stride,
         )),
         *(() if slopes is None else (
+            set_var("slope", item(slopes.list, var("head_number"))),
             set_var("key_distance", sub(
                 var("first_token") if window else 0, var(position),
             )),
         )),
-        repeat(tokens, (
-            set_var("sum", 0),
-            set_var("left_index", var("query_start")),
-            *dot,
-            *score_step,
-            change_var("key_offset", key_stride),
-        )),
+        *score_loop,
         *normalize,
         set_var("feature", 0),
         *value_projection,

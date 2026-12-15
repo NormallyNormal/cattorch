@@ -2021,3 +2021,90 @@ def test_packed_gate_up_swiglu_quantized_and_sharded(tmp_path, small_list_limit)
     lists = {entry[0] for entry in sprite["lists"].values()}
     assert sum("gate_weight_" in name for name in lists) > 1
     assert sum("value_weight_" in name for name in lists) > 1
+
+
+@pytest.mark.parametrize("largest", [True, False])
+def test_one_pass_sorted_topk_matches_pytorch_without_taken_list(tmp_path, largest):
+    class TopKPair(nn.Module):
+        def __init__(self, k, dim):
+            super().__init__()
+            self.k = k
+            self.dim = dim
+
+        def forward(self, x):
+            vals, ids = torch.topk(x, self.k, dim=self.dim, largest=largest)
+            return vals, ids.float()
+
+    # Distinct values verify exact match with torch.topk across partial and strided cases.
+    distinct = torch.tensor([
+        [[3.1, 1.2, 4.5, 2.0, 5.4, 0.3], [4.1, 3.9, 4.8, -1.0, 2.2, 6.0]],
+        [[1.4, 5.1, 2.3, 5.9, 3.0, 4.2], [-2.5, 0.1, -2.0, 7.3, 3.2, 1.1]],
+    ])
+    for name, k, dim in [("partial_last", 3, -1), ("full_strided", 2, 1)]:
+        model = TopKPair(k, dim).eval()
+        result = transpile(model, distinct, str(tmp_path / f"topk_{largest}_{name}"))
+        assert verify(model, distinct, result, atol=1e-6).passed
+        sprite = load_sprite(result.path)
+        lists = {str(entry[0]) for entry in sprite["lists"].values()}
+        assert not any("topk_taken" in item for item in lists)
+
+    # Equal values preserve lower position first, matching Scratch top-k tie semantics,
+    # and single-group top-k omits `topk_bases`.
+    from sprite_helpers import SpriteEmulator
+
+    ties = torch.tensor([3.0, 1.0, 3.0, 2.0, 5.0, 0.0])
+    tie_res = transpile(TopKPair(3, -1).eval(), ties, str(tmp_path / f"topk_{largest}_ties"))
+    tie_sprite = load_sprite(tie_res.path)
+    tie_lists = {str(entry[0]) for entry in tie_sprite["lists"].values()}
+    assert not any("topk_bases" in item for item in tie_lists)
+    em = SpriteEmulator(tie_sprite)
+    em.lists["input"] = ties.tolist()
+    em.run_procedure("cattorch forward")
+    assert em.lists["output_1"] == ([4, 0, 2] if largest else [5, 1, 3])
+
+
+def test_static_program_outputs_omit_redundant_length_checks(tmp_path):
+    from cattorch import EntryPoint, ExportProgram, Input, Output, State, StateInput, StateUpdate
+
+    class StaticAndDynamic(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("buf", torch.zeros(3))
+
+        def forward_static(self, x, buf):
+            next_buf = buf + x
+            return next_buf * 2, next_buf
+
+        def forward_dynamic(self, x):
+            return x + 1
+
+    model = StaticAndDynamic().eval()
+    program = ExportProgram(
+        entrypoints=(
+            EntryPoint(
+                "static",
+                method="forward_static",
+                arguments=(Input("x", torch.randn(3)), StateInput("buf")),
+                returns=(Output("out"), StateUpdate("buf")),
+            ),
+            EntryPoint(
+                "dynamic",
+                method="forward_dynamic",
+                arguments=(Input("x", torch.randn(2, 2), dynamic=(1, 4)),),
+                returns=(Output("dyn_out"),),
+            ),
+        ),
+        states=(State("buf", model.buf, mode="replace"),),
+    )
+    result = transpile(model, program, str(tmp_path / "prog_checks"))
+    sprite = load_sprite(result.path)
+    literals = [
+        str(val)
+        for block in sprite["blocks"].values()
+        for inp in block.get("inputs", {}).values()
+        if isinstance(inp, list) and len(inp) > 1 and isinstance(inp[1], list) and len(inp[1]) > 1
+        for val in inp[1][1:]
+    ]
+    assert literals.count("wrong number of items: prog_checks static out") == 0
+    assert literals.count("wrong number of items: prog_checks state buf") == 1
+    assert literals.count("wrong number of items: prog_checks dynamic dyn_out") == 1

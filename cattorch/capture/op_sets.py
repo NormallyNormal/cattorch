@@ -139,11 +139,11 @@ def _available_decompositions() -> dict:
     return table
 
 
-_LAYER_PATH = re.compile(r"(?:^|\.)blocks\.(\d+)(?:\.|$)")
+_LAYER_PATH = re.compile(r"(?:^|\.)(?:blocks|layers|layer|h)\.(\d+)(?:\.|$)")
 
 
 def _layer_path(node) -> tuple[str, int] | None:
-    """The ``blocks`` list a node's module sits in (its outermost), and its index."""
+    """The layer list a node's module sits in (its outermost), and its index."""
     for entry in reversed(tuple(node.meta.get("nn_module_stack", {}).values())):
         if not entry or not entry[0]:
             continue
