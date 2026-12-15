@@ -4,6 +4,7 @@ torch, so any module can use it."""
 from __future__ import annotations
 
 import functools
+import re
 from typing import Callable
 
 import torch
@@ -136,3 +137,17 @@ def _available_decompositions() -> dict:
         if operator is not None and operator not in table:
             table[operator] = operator.decompose
     return table
+
+
+_LAYER_PATH = re.compile(r"(?:^|\.)blocks\.(\d+)(?:\.|$)")
+
+
+def _layer_path(node) -> tuple[str, int] | None:
+    """The ``blocks`` list a node's module sits in (its outermost), and its index."""
+    for entry in reversed(tuple(node.meta.get("nn_module_stack", {}).values())):
+        if not entry or not entry[0]:
+            continue
+        match = _LAYER_PATH.search(entry[0])
+        if match:
+            return entry[0][:match.start(1) - 1].lstrip("."), int(match.group(1))
+    return None

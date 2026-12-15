@@ -17,7 +17,7 @@ from cattorch.compiler.lowering import _Lowering
 from cattorch.kernels.api import Argument, _kernel_instruction
 from cattorch.kernels.generic import INDEX_MAP_KERNEL, index_map
 from cattorch.kernels.registry import INDEX_MAP_OPS
-from cattorch.kernels.tensor import CAT_KERNEL, STRIDED_SLICE_KERNEL, copy_instruction
+from cattorch.kernels.tensor import CAT_KERNEL, CAT_MULTI_KERNEL, STRIDED_SLICE_KERNEL, copy_instruction
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +135,20 @@ def lower_cat(c: _Lowering, node, target_list: str) -> None:
             target_list, Argument(source_list, source_shape), chunk=math.prod(source_shape)
         )
         c.emit(instruction, [source_list], target_list)
+        return
+
+    if len(resolved) >= 3:
+        num_outer = math.prod(resolved[0][1][:dim]) if dim > 0 else 1
+        chunks = tuple(math.prod(shape[dim:]) for _, shape in resolved)
+        cat_inputs = [lst for lst, _ in resolved]
+        cat_args = [Argument(lst, shape) for lst, shape in resolved]
+        instruction = _kernel_instruction(
+            CAT_MULTI_KERNEL,
+            target_list,
+            *cat_args,
+            options={"outer": num_outer, "chunks": chunks},
+        )
+        c.emit(instruction, cat_inputs, target_list)
         return
 
     cur_list, cur_shape = resolved[0]

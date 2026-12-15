@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 import uuid
 
 import numpy as np
 import torch
+
+from cattorch.capture.op_sets import _layer_path
 
 from cattorch.sprite.procedures import (
     add_definition, chain_tail, detach_root, merge_variables_by_name, root_blocks, suffix_ids,
@@ -33,7 +34,6 @@ from cattorch.capture.graph import _GraphInfo
 log = logging.getLogger(__name__)
 
 
-_LAYER_PATH = re.compile(r"(?:^|\.)blocks\.(\d+)(?:\.|$)")
 # The offset of the current layer's rows in the banked K/V caches, which the
 # shared layer's cached attention adds to its cache indices.
 _LAYER_CACHE_BASE = "cattorch layer cache base"
@@ -68,17 +68,6 @@ def layer_sharing_warning(reason: str, entry_point: str | None = None) -> str:
         f"{entry_point!r}: {reason}; that entry point was exported without "
         "layer sharing"
     )
-
-
-def _layer_path(node) -> tuple[str, int] | None:
-    """The ``blocks`` list a node's module sits in (its outermost), and its index."""
-    for entry in reversed(tuple(node.meta.get("nn_module_stack", {}).values())):
-        if not entry or not entry[0]:
-            continue
-        match = _LAYER_PATH.search(entry[0])
-        if match:
-            return entry[0][:match.start(1) - 1].lstrip("."), int(match.group(1))
-    return None
 
 
 def _graph_layer(node) -> int | None:

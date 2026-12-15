@@ -484,44 +484,98 @@ def elementwise_kernel(target: str) -> Kernel:
     return Kernel(target, _emit_elementwise, name="elementwise_optimized")
 
 
-def _arithmetic_value(ctx: KernelContext, values, operand, index):
+_ARITHMETIC_UNARY = {
+    "aten.neg.default": lambda x: mul(-1, x),
+    "aten.rsqrt.default": lambda x: div(1, mathop("sqrt", x)),
+    "aten.sqrt.default": lambda x: mathop("sqrt", x),
+    "aten.exp.default": lambda x: mathop("e ^", x),
+    "aten.log.default": lambda x: mathop("ln", x),
+    "aten.log10.default": lambda x: mathop("log", x),
+    "aten.abs.default": lambda x: mathop("abs", x),
+    "aten.floor.default": lambda x: mathop("floor", x),
+    "aten.ceil.default": lambda x: mathop("ceiling", x),
+    "aten.reciprocal.default": lambda x: div(1, x),
+    "aten.sigmoid.default": sigmoid_of,
+    "aten.tanh.default": tanh_of,
+}
+
+
+def _arithmetic_value(ctx: KernelContext, values, operand, index, input_expr):
     kind, value = operand
     if kind == "input":
-        return item(ctx.inputs[ctx.argument_names[value]].list, index)
+        return input_expr(value, index)
     if kind == "step":
         return values[value]
     return value
 
 
 def _emit_arithmetic_expression(ctx: KernelContext):
-    """Evaluate a same-shape arithmetic chain in one list traversal.
+    """Evaluate a fused elementwise expression chain in one list traversal.
 
     ``ctx.options["steps"]`` lists ``(target, operands)`` in order; each
     operand is ``("input", position)``, ``("step", index)`` of an earlier
-    step, or ``("constant", value)``. The last step is the result, of
-    ``ctx.options["size"]`` values.
+    step, or ``("constant", value)``. Supports broadcastable inputs and
+    single-read unary math ops (plus an optional trailing ReLU).
     """
     index = ctx.temp_var("index")
     out = ctx.output.list
     first = ctx.inputs[ctx.argument_names[0]]
-    count = length(first.list) if first.dynamic_axis is not None else ctx.options["size"]
+    output_shape = tuple(ctx.options.get("output_shape") or first.shape)
+    dynamic_input = next(
+        (tensor for tensor in ctx.inputs.values() if tensor.dynamic_axis is not None),
+        None,
+    )
+    count = length(dynamic_input.list) if dynamic_input is not None else ctx.options["size"]
+    steps = ctx.options["steps"]
+    trailing_relu = bool(steps) and steps[-1][0] == "aten.relu.default"
+    if trailing_relu:
+        ctx.temp_var("value")
+    declared_maps: set[str] = set()
+
+    def input_expr(slot: int, idx):
+        inp = ctx.inputs[ctx.argument_names[slot]]
+        if inp.dynamic_axis is not None and tuple(inp.shape) == output_shape:
+            return item(inp.list, idx)
+        map_name = f"_arith_broadcast_map_{slot}"
+        mapped, map_values = _broadcast_index(inp.shape, output_shape, map_name, index=idx)
+        if map_values is not None and map_name not in declared_maps:
+            ctx.static_list(map_name, map_values)
+            declared_maps.add(map_name)
+        return item(inp.list, mapped)
+
+    expr_steps = steps[:-1] if trailing_relu else steps
 
     def expr_at(offset: int):
         idx = add(var(index), offset) if offset else var(index)
         values = []
-        for target, operands in ctx.options["steps"]:
-            resolved = [_arithmetic_value(ctx, values, operand, idx) for operand in operands]
-            values.append(
-                mul(-1, resolved[0]) if target == "aten.neg.default"
-                else _BINARY[target](*resolved)
+        for target, operands in expr_steps:
+            resolved = [
+                _arithmetic_value(ctx, values, operand, idx, input_expr)
+                for operand in operands
+            ]
+            unary = _ARITHMETIC_UNARY.get(target)
+            values.append(unary(resolved[0]) if unary is not None else _BINARY[target](*resolved))
+        if trailing_relu:
+            arg = _arithmetic_value(ctx, values, steps[-1][1][0], idx, input_expr)
+            return (
+                set_var("value", arg),
+                if_else(gt(var("value"), 0), (append(out, var("value")),), (append(out, 0),)),
             )
         return (append(out, values[-1]),)
 
+    factor = (
+        4
+        if trailing_relu or any(
+            target != "aten.neg.default" and target in _ARITHMETIC_UNARY
+            for target, _ in steps
+        )
+        else 8
+    )
     traversal = _chunked_index_statements(
         count,
         expr_at,
         advances=lambda step: (change_var(index, step),),
-        factor=8,
+        factor=factor,
     )
     return (clear(out), set_var(index, 1), *traversal)
 
@@ -600,57 +654,87 @@ def _emit_paired_linear_swiglu(ctx: KernelContext):
     swiglu = mul(mul(gate, sigmoid_of(gate)), var(value_sum))
     projections = []
     batch = min(current_unroll_limit(), inner, 8)
+    g_names = ("gate sum", "gate sum 1", "gate sum 2", "gate sum 3")
+    u_names = ("value sum", "value sum 1", "value sum 2", "value sum 3")
+
     if batch >= 2:
         v_names = tuple("input value" if t == 0 else f"v{t}" for t in range(batch))
         for name in ("gate start", "value start", "gate index", "value index", *v_names[1:]):
             ctx.temp_var(name)
-        chunks, remainder = divmod(inner, batch)
         loads = tuple(
             set_var(v_names[t], item(source.list, add(var(input_index), t) if t else var(input_index)))
             for t in range(batch)
         )
 
-        def paired_body(glist: str, vlist: str, width: int):
-            g_expr = var(gate_sum)
-            v_expr = var(value_sum)
-            for t in range(width):
-                vt = var(v_names[t])
-                gi = add(var("gate index"), t) if t else var("gate index")
-                vi = add(var("value index"), t) if t else var("value index")
-                g_expr = add(g_expr, mul(vt, item(glist, gi)))
-                v_expr = add(v_expr, mul(vt, item(vlist, vi)))
-            return (*loads[:width], set_var(gate_sum, g_expr), set_var(value_sum, v_expr))
+        def paired_body(glist: str, vlist: str, width: int, rows_group: int):
+            exprs_g = [var(g_names[r]) for r in range(rows_group)]
+            exprs_u = [var(u_names[r]) for r in range(rows_group)]
+            for r in range(rows_group):
+                row_off = r * inner
+                for t in range(width):
+                    vt = var(v_names[t])
+                    off = row_off + t
+                    gi = add(var("gate index"), off) if off else var("gate index")
+                    vi = add(var("value index"), off) if off else var("value index")
+                    exprs_g[r] = add(exprs_g[r], mul(vt, item(glist, gi)))
+                    exprs_u[r] = add(exprs_u[r], mul(vt, item(vlist, vi)))
+            return (
+                *loads[:width],
+                *(set_var(g_names[r], exprs_g[r]) for r in range(rows_group)),
+                *(set_var(u_names[r], exprs_u[r]) for r in range(rows_group)),
+            )
 
         for (gate_weight, value_weight), count in zip(pairs, shard_rows):
+            use_group4 = count % 4 == 0 and inner * count >= 512
+            if use_group4:
+                for name in (*g_names[1:], *u_names[1:]):
+                    ctx.temp_var(name)
+                rows_group = 4
+            else:
+                rows_group = 1
+            step_batch = batch
+            chunks, remainder = divmod(inner, step_batch)
             inner_stmts = []
             if chunks:
                 c_body = (
-                    *paired_body(gate_weight.list, value_weight.list, batch),
-                    change_var(input_index, batch),
-                    change_var("gate index", batch),
-                    change_var("value index", batch),
+                    *paired_body(gate_weight.list, value_weight.list, step_batch, rows_group),
+                    change_var(input_index, step_batch),
+                    change_var("gate index", step_batch),
+                    change_var("value index", step_batch),
                 )
                 if chunks == 1:
                     inner_stmts.extend(c_body)
                 else:
                     inner_stmts.append(repeat(chunks, c_body))
             if remainder:
-                inner_stmts.extend(paired_body(gate_weight.list, value_weight.list, remainder))
+                inner_stmts.extend(
+                    paired_body(gate_weight.list, value_weight.list, remainder, rows_group)
+                )
+            inits = []
+            appends = []
+            for r in range(rows_group):
+                out_idx = add(var(output_index), r) if r else var(output_index)
+                g_init = item(gate_bias.list, out_idx) if gate_bias else 0
+                u_init = item(value_bias.list, out_idx) if value_bias else 0
+                inits.extend((set_var(g_names[r], g_init), set_var(u_names[r], u_init)))
+                g_val = var(g_names[r])
+                appends.append(append(out, mul(mul(g_val, sigmoid_of(g_val)), var(u_names[r]))))
+            outer_step = (
+                *inits,
+                set_var(input_index, var(row_start)),
+                set_var("gate index", var("gate start")),
+                set_var("value index", var("value start")),
+                *inner_stmts,
+                *appends,
+                change_var("gate start", rows_group * inner),
+                change_var("value start", rows_group * inner),
+                change_var(output_index, rows_group),
+            )
+            iters = count // rows_group
             projections.extend((
                 set_var("gate start", 1),
                 set_var("value start", 1),
-                repeat(count, (
-                    set_var(gate_sum, gate_initial),
-                    set_var(value_sum, value_initial),
-                    set_var(input_index, var(row_start)),
-                    set_var("gate index", var("gate start")),
-                    set_var("value index", var("value start")),
-                    *inner_stmts,
-                    append(out, swiglu),
-                    change_var("gate start", inner),
-                    change_var("value start", inner),
-                    change_var(output_index, 1),
-                )),
+                outer_step if iters == 1 else repeat(iters, outer_step),
             ))
     else:
         for (gate_weight, value_weight), count in zip(pairs, shard_rows):

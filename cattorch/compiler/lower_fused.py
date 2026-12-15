@@ -12,6 +12,7 @@ import math
 
 import torch
 
+from cattorch.capture.fusions import _PackedSwiGLU
 from cattorch.capture.op_sets import _get_shape
 from cattorch.compiler.lowering import _Lowering, call_arguments
 from cattorch.kernels.api import Argument, _kernel_instruction
@@ -162,10 +163,73 @@ def lower_silu_mul(c: _Lowering, node) -> None:
 
 
 def lower_paired_swiglu(c: _Lowering, node) -> None:
-    """SwiGLU with its gate and value Linears: both projections of one input."""
-    silu, gate, value = c.graph.paired_swiglu_fusions[node.name]
+    """SwiGLU with its gate and value Linears (or a packed gate+up Linear)."""
+    entry = c.graph.paired_swiglu_fusions[node.name]
     target_list = c.scope.get_list_for_node(node)
+    if isinstance(entry, _PackedSwiGLU):
+        linear = entry.linear
+        source = linear.args[0]
+        source_list = c.resolve_name(source.name)
+        source_arg = c.argument(source_list, source)
+        packed_weight = c.graph.resolve_weight(linear.args[1].name)
+        assert isinstance(packed_weight, torch.Tensor)
+        bias_node = linear.args[2] if len(linear.args) > 2 else None
+        packed_bias = (
+            c.graph.resolve_weight(bias_node.name)
+            if bias_node is not None and hasattr(bias_node, "name")
+            else None
+        )
+        if not isinstance(packed_bias, torch.Tensor):
+            packed_bias = None
+        input_lists, shard_rows = c.weights.packed_linear_swiglu_weights(
+            node,
+            packed_weight,
+            packed_bias,
+            source_list,
+            gate_first=entry.gate_first,
+        )
+        hidden, inner = packed_weight.shape[0] // 2, packed_weight.shape[1]
+        if len(shard_rows) > 1:
+            shapes = [torch.Size([rows, inner]) for rows in shard_rows for _ in "gv"]
+        else:
+            shapes = [torch.Size([hidden, inner]), torch.Size([hidden, inner])]
+        weights = [
+            Argument(name, shape, dtype=packed_weight.dtype, static=True)
+            for name, shape in zip(input_lists[1:-2], shapes)
+        ]
+        bias_shape = torch.Size([hidden]) if packed_bias is not None else torch.Size([])
+        gate_bias_arg = Argument(
+            input_lists[-2],
+            bias_shape,
+            dtype=packed_bias.dtype if packed_bias is not None else None,
+            static=packed_bias is not None,
+        )
+        value_bias_arg = Argument(
+            input_lists[-1],
+            bias_shape,
+            dtype=packed_bias.dtype if packed_bias is not None else None,
+            static=packed_bias is not None,
+        )
+        instruction = _kernel_instruction(
+            PAIRED_LINEAR_SWIGLU_KERNEL,
+            target_list,
+            source_arg,
+            *weights,
+            gate_bias_arg,
+            value_bias_arg,
+            options={"shard_rows": shard_rows},
+        )
+        c.emit(instruction, input_lists, target_list)
+        c.scope.release_dependencies(linear)
+        if entry.split is not None:
+            c.scope.release_dependencies(entry.split)
+        c.scope.release_dependencies(entry.gate_view)
+        c.scope.release_dependencies(entry.value_view)
+        c.scope.release_dependencies(entry.silu)
+        c.scope.release_dependencies(node)
+        return
 
+    silu, gate, value = entry
     source = gate.args[0]
     gate_bias = gate.args[2] if len(gate.args) > 2 else None
     value_bias = value.args[2] if len(value.args) > 2 else None
@@ -231,23 +295,29 @@ def lower_fused_arithmetic(c: _Lowering, node) -> None:
 
     chain_steps = []
     for fused_node in chain:
+        target_name = str(fused_node.target)
         arguments = (
-            fused_node.args[:1]
-            if str(fused_node.target) == "aten.neg.default"
-            else fused_node.args[:2]
+            fused_node.args[:2]
+            if target_name in {"aten.add.Tensor", "aten.sub.Tensor", "aten.mul.Tensor", "aten.div.Tensor"}
+            else fused_node.args[:1]
         )
         chain_steps.append(
-            (str(fused_node.target), tuple(operand(value) for value in arguments))
+            (target_name, tuple(operand(value) for value in arguments))
         )
         steps[fused_node.name] = len(chain_steps) - 1
 
     input_lists = [c.resolve_name(value.name) for value in external_nodes]
     args = [c.argument(name, value) for name, value in zip(input_lists, external_nodes)]
+    output_shape = tuple(_get_shape(node))
     instruction = _kernel_instruction(
         ARITHMETIC_EXPRESSION_KERNEL,
         target_list,
         *args,
-        options={"steps": tuple(chain_steps), "size": math.prod(_get_shape(node))},
+        options={
+            "steps": tuple(chain_steps),
+            "output_shape": output_shape,
+            "size": math.prod(output_shape),
+        },
     )
     c.emit(instruction, input_lists, target_list)
     for fused_node in chain:

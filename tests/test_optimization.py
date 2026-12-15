@@ -1892,3 +1892,132 @@ def test_grouped_matmul_matches_pytorch(tmp_path, left_shape, right_shape, trans
         storage=StorageConfig(compression=False),
     )
     assert verify(MatMulPair().eval(), (a, b), result, atol=1e-4).passed
+
+
+def test_elementwise_chain_fuses_broadcast_operands_and_unary_math(tmp_path):
+    class BroadcastMath(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = nn.Parameter(torch.randn(16))
+            self.bias = nn.Parameter(torch.randn(16))
+            self.row_bias = nn.Parameter(torch.randn(4, 1))
+
+        def forward(self, x, var):
+            inv = torch.rsqrt(var + 1e-5)
+            return torch.relu(torch.sigmoid(x * inv) * self.scale + self.bias + self.row_bias)
+
+    torch.manual_seed(91)
+    model = BroadcastMath().eval()
+    x = torch.randn(2, 4, 16)
+    var = torch.rand(2, 4, 1) + 0.1
+    graph = _prepare_graph(model, (x, var))
+    # Both [add, rsqrt] and [mul, sigmoid, mul, add, add, relu] fuse.
+    assert len(graph.elementwise_fusions) == 2
+    result = transpile(model, (x, var), str(tmp_path / "bcast_chain"))
+    assert verify(model, (x, var), result, atol=1e-4).passed
+
+
+def test_elementwise_chain_broadcasts_with_dynamic_extent(tmp_path):
+    class DynamicScaleShift(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = nn.Parameter(torch.randn(8))
+            self.bias = nn.Parameter(torch.randn(8))
+
+        def forward(self, x):
+            return torch.tanh(self.scale * x + self.bias)
+
+    torch.manual_seed(92)
+    model = DynamicScaleShift().eval()
+    example = torch.randn(1, 3, 8)
+    graph = _prepare_graph(model, (example,), dynamic_inputs={0: ("seq", 1, 8, 1)})
+    assert len(graph.elementwise_fusions) == 1
+    result = transpile(
+        model, example, str(tmp_path / "dyn_bcast"),
+        dynamic={0: {1: (1, 8)}},
+    )
+    longer = torch.randn(1, 5, 8)
+    assert verify(model, longer, result, atol=1e-4).passed
+
+
+def test_multi_input_cat_uses_single_pass_without_accumulators(tmp_path):
+    class MultiCat(nn.Module):
+        def forward(self, a, b, c):
+            return torch.cat((a, b, c, a), dim=-1)
+
+    torch.manual_seed(93)
+    model = MultiCat().eval()
+    a = torch.randn(2, 3, 4)
+    b = torch.randn(2, 3, 5)
+    c = torch.randn(2, 3, 2)
+    result = transpile(
+        model, (a, b, c), str(tmp_path / "multi_cat"),
+        storage=StorageConfig(compression=False),
+    )
+    assert verify(model, (a, b, c), result, atol=1e-4).passed
+    sprite = load_sprite(result.path)
+    variables = {entry[0] for entry in sprite["variables"].values()}
+    assert "_cat_index_3" in variables
+    assert not any("temporary" in str(entry[0]) for entry in sprite["lists"].values())
+
+
+@pytest.mark.parametrize("mode", ["chunk", "split", "slice"])
+@pytest.mark.parametrize("gate_first", [True, False])
+def test_packed_gate_up_swiglu_fusion_is_exact(tmp_path, mode, gate_first):
+    class PackedSwiGLU(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Linear(12, 16)
+            self.down = nn.Linear(8, 6)
+
+        def forward(self, x):
+            proj = self.gate_up_proj(x)
+            if mode == "chunk":
+                a, b = proj.chunk(2, dim=-1)
+            elif mode == "split":
+                a, b = torch.split(proj, 8, dim=-1)
+            else:
+                a, b = proj[..., :8], proj[..., 8:]
+            gated = (nn.functional.silu(a) * b) if gate_first else (a * nn.functional.silu(b))
+            return self.down(gated)
+
+    torch.manual_seed(94)
+    model = PackedSwiGLU().eval()
+    x = torch.randn(2, 5, 12)
+    graph = _prepare_graph(model, (x,))
+    assert len(graph.paired_swiglu_fusions) == 1
+    result = transpile(model, x, str(tmp_path / f"packed_{mode}_{gate_first}"))
+    assert verify(model, x, result, atol=1e-4).passed
+    sprite = load_sprite(result.path)
+    lists = {entry[0] for entry in sprite["lists"].values()}
+    assert not any("gate_up_proj" in name for name in lists)
+    assert any("gate_weight" in name for name in lists)
+    assert any("value_weight" in name for name in lists)
+
+
+def test_packed_gate_up_swiglu_quantized_and_sharded(tmp_path, small_list_limit):
+    from cattorch import QuantizationConfig
+
+    small_list_limit(260)
+
+    class PackedSwiGLU(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Linear(16, 48, bias=False)
+
+        def forward(self, x):
+            g, u = self.gate_up_proj(x).chunk(2, dim=-1)
+            return nn.functional.silu(g) * u
+
+    torch.manual_seed(95)
+    model = PackedSwiGLU().eval()
+    x = torch.randn(2, 16)
+    result = transpile(
+        model, x, str(tmp_path / "packed_q"),
+        quantization=QuantizationConfig(bits=8, group_size=16, min_quantized_values=64),
+    )
+    assert verify(model, x, result, atol=0.1).passed
+    sprite = load_sprite(result.path)
+    lists = {entry[0] for entry in sprite["lists"].values()}
+    assert sum("gate_weight_" in name for name in lists) > 1
+    assert sum("value_weight_" in name for name in lists) > 1

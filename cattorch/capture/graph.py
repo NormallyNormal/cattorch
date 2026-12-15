@@ -755,12 +755,16 @@ def _prepare_graph(
     )
     fusions = _Fusions(protected=protected)
     _match_linear_epilogues(fusions, nodes, node_order, generated_weights)
-    _match_swiglu(fusions, nodes, node_order)
+    _match_swiglu(
+        fusions, nodes, node_order, resolve_weight, generated_weights, runtime_axes.row_loops,
+    )
     _match_embedding_adds(fusions, nodes)
-    _match_elementwise_chains(fusions, nodes, runtime_axes.row_loops)
     _match_causal_attention(fusions, nodes, aliases, resolve_weight)
     # Rewrites aliases so Q, K and V read the shared projection.
     _match_qkv(fusions, nodes, aliases)
+    _match_elementwise_chains(
+        fusions, nodes, runtime_axes.row_loops, runtime_axes.axes, node_order,
+    )
     by_name = {node.name: node for node in nodes}
     fusion_records = _fusion_records(fusions, by_name)
     _check_fusions(fusion_records, fusions.fused_nodes, aliases)

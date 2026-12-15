@@ -108,35 +108,35 @@
   },
   "huggingface/gpt2_forward": {
    "hf_forward.sprite3/672522eb2a4b5223a6b949c9af129638.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "hf_forward.sprite3/sprite.json": "e5d28a60a8dd8f2fd128f0b8acc9281bb2f49cfc9af85f56f0f1e62e56e1af29"
+   "hf_forward.sprite3/sprite.json": "cf36511e7e17f62bbfdd16327a120c5747375e20afbdc2a721c0c03a86f4687f"
   },
   "huggingface/gpt2_generation": {
    "hf_gpt2.sprite3/03d8f6ffbf8ea8cdd1d68942f7593740.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "hf_gpt2.sprite3/sprite.json": "3512938968442e48ed5069bd15feff53609423914e43e4d52943c3db8d75ab50"
+   "hf_gpt2.sprite3/sprite.json": "9d5f6b4c8d00f963bc6d49c5fe446a26bc931e97802375d0efc8e170fbd8832c"
   },
   "huggingface/llama_generation": {
    "hf_llama.sprite3/c736660b47126d6ca61696cad5ad15ff.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "hf_llama.sprite3/sprite.json": "7a1c3064b9711e146fb666a2fbfac989168f27ffa2c569640333eb340e5dff3c"
+   "hf_llama.sprite3/sprite.json": "4cf3de1246d7af2d0af2b1c09fda3f11369510db58abe099af78057cd1706770"
   },
   "huggingface/mamba2_recurrent": {
    "hf_mamba2.sprite3/410dfb8705c14ca7f3e496f0bb1ef63d.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "hf_mamba2.sprite3/sprite.json": "2d66babd56b29e3ff317f76f5b23f6fe3c578909f399147ec9b36fd2535758d4"
+   "hf_mamba2.sprite3/sprite.json": "bfc4cacdb75c88d68a08fea81590f450a109303e5ed632de8f9882d24e900816"
   },
   "huggingface/mamba_recurrent": {
    "hf_mamba.sprite3/45916ec28108b313f2411494a048617c.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "hf_mamba.sprite3/sprite.json": "eb1929f9d58cef34b4a21a2a9141ee409e7a62b24e5fbea1b91e6a92e22aa1db"
+   "hf_mamba.sprite3/sprite.json": "df86c7e149eea6463dfd60c5abdad9aab85236ca5c9fa7a32bb165e49d4e6888"
   },
   "huggingface/qwen2_generation": {
    "hf_qwen2.sprite3/1d83187f20f5313beec2f900e8eac377.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "hf_qwen2.sprite3/sprite.json": "107dfc1d1ecfa8faa48c7e97212e9455ec78268359e2ef2a962d8106ea46b695"
+   "hf_qwen2.sprite3/sprite.json": "8e601dac90ef1da2481a4a7a8ffbe39f9c7e807cc6a1dbd70c116a6d319367c4"
   },
   "huggingface/rwkv_recurrent": {
    "hf_rwkv.sprite3/dc84f532b755f02d148ea314983b8af3.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "hf_rwkv.sprite3/sprite.json": "eb46021fc9c342d996f4a6e0b560b044c334e26d729b930f2c239376177b2b3a"
+   "hf_rwkv.sprite3/sprite.json": "648bec012bbd3f0727bcbc9906052262ff442be4e766c27c443ed1b93b51cbda"
   },
   "kernels/custom_kernel_and_op": {
    "decomposed.sprite3/d6dafa7f02e02b23fd957d01ced03499.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "decomposed.sprite3/sprite.json": "5e843d6145022aa0c711d8749e0d7839236f61750f3348ce08710dc341380017",
+   "decomposed.sprite3/sprite.json": "3c3fca5cd84b11d18cb9b4183b841e56f711edd736dbe8b7ee22ba431c7aa725",
    "kernels.sprite3/d01b84fda507090bbbb626ee421da586.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
    "kernels.sprite3/sprite.json": "8bb6091adcb18a395a42ad5fbb9a39f2080d9c94600e3bf41ed63685a9c9bc64"
   },
@@ -164,7 +164,7 @@
   },
   "plain/activations": {
    "plain_activations.sprite3/7ee9e5a1cef3e2b5bb5a6409e09f10c3.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "plain_activations.sprite3/sprite.json": "cf7962034e00d5c8d9e9dae32bdffa8353ff0acece564bb4141bf73410faea30"
+   "plain_activations.sprite3/sprite.json": "c062be10768b396a9e6c6bc5a18f16ae6244dfa6f2a06eb7663c8718aa42a2e7"
   },
   "plain/cnn": {
    "plain_cnn.sprite3/7b7e604c95a53646b0a439889e9356cd.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
@@ -196,7 +196,7 @@
   },
   "plain/norms": {
    "plain_norms.sprite3/f969aef0f89ed7f6eee04c8afc3c848d.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "plain_norms.sprite3/sprite.json": "8f6437f6460483d9af423f4aa248eea1a3b28a94e5428ed2757a04f9c02a6c66"
+   "plain_norms.sprite3/sprite.json": "541c8e66487da30d9e048d062cfa9108ae182d266879f607c395d13f532b9ad7"
   },
   "plain/pooling": {
    "plain_pooling.sprite3/1e67fb24204805db5ed980becc41352b.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
@@ -208,7 +208,7 @@
   },
   "plain/shapes_kwargs_multi_output": {
    "shapes.sprite3/db596900b02382b4e1f2472dd55db1a8.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "shapes.sprite3/sprite.json": "ea0423225534a8102a1bfea8a2037cdf58997a855d9e7751a13df24460ddaf98"
+   "shapes.sprite3/sprite.json": "8b594be56924e7ebaed05b3d2503fcff48c0a1bcc3ef2d2b2ce930c3dd0d17e1"
   },
   "plain/transformer_encoder_layer": {
    "plain_transformer_encoder_layer.sprite3/76c62acfd52cfbc2a85919f30021df4c.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
@@ -220,7 +220,7 @@
   },
   "program/states_and_entry_points": {
    "machine.sprite3/14754f13e5280c5d49d2ae536c2d57e2.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "machine.sprite3/sprite.json": "bdfc6c623c4287a567caf55b9dc90ce0e631e7b02456b093fe37653577233474"
+   "machine.sprite3/sprite.json": "59059bc0bea4996b4d6df34ccc8fc4b5672a7463ea9a1a8f4c68a6def5337fdf"
   },
   "project/add_to_project": {
    "added.sb3/6ac3a6339b85092fa9b1694f2da7779d.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
@@ -264,7 +264,7 @@
    "machine_project.sb3/14754f13e5280c5d49d2ae536c2d57e2.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
    "machine_project.sb3/6ac3a6339b85092fa9b1694f2da7779d.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
    "machine_project.sb3/ff3f2e0196df3c7d286c4c13e441b003.svg": "1fc8f6f6d3542fa54de6f8f86690eaa46f8d5c59efa3caa52552ebbdad44b052",
-   "machine_project.sb3/project.json": "a54e3995df805cfeb79fe035d764b6fcd1ae37d0ff208c2a8e12c51254f1d091"
+   "machine_project.sb3/project.json": "7d08016b19b655a34ab6e381f48b250245ea1822761c531b4bd876d4781f0462"
   },
   "quantization/gptq_calibrated": {
    "gptq.sprite3/09bf2bb1950743915b74a6dcdead0128.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
@@ -292,7 +292,7 @@
   },
   "recurrent/ssm": {
    "recurrent_ssm.sprite3/f0fd481cab2341e4e57d7c16767cebac.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",
-   "recurrent_ssm.sprite3/sprite.json": "a4d9641dcc21c90566b94ef6f41cadff0b663959c8fca7635db6b45f764b1388"
+   "recurrent_ssm.sprite3/sprite.json": "274572033ff17ae8bbd52c6be90e0524eaea4f1260367d002664b2265623bc83"
   },
   "sharding/input_and_output": {
    "wide.sprite3/b71e59a3962a4af02e9a7dc3b88ed3ea.svg": "06396bc2ef56d816f4a9099a8cfaef3b6d564cbe1359a2b762f08ec23cf19478",

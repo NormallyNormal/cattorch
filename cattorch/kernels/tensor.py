@@ -290,9 +290,31 @@ def _emit_cat(ctx: KernelContext):
     )
 
 
+def _emit_cat_multi(ctx: KernelContext):
+    """Concatenate three or more inputs in a single pass without accumulators."""
+    chunks = tuple(ctx.options["chunks"])
+    outer = int(ctx.options["outer"])
+    indices = [ctx.temp_var(f"cat_index_{i}") for i in range(len(chunks))]
+    out = ctx.output.list
+    copy_body = tuple(
+        stmt
+        for name, index, chunk in zip(ctx.argument_names, indices, chunks)
+        for stmt in _unrolled_copy_statements(
+            ctx.inputs[name].list, index, chunk, destination=out,
+        )
+    )
+    inits = tuple(set_var(index, 1) for index in indices)
+    if outer == 1:
+        return (clear(out), *inits, *copy_body)
+    return (clear(out), *inits, repeat(outer, copy_body))
+
+
 CAT_KERNEL = Kernel(
     "cattorch.cat_pair", _emit_cat, name="cat_optimized",
     arguments=("first", "second", "outer", "first_chunk", "second_chunk"),
+)
+CAT_MULTI_KERNEL = Kernel(
+    "cattorch.cat_multi", _emit_cat_multi, name="cat_multi_optimized",
 )
 
 
@@ -375,6 +397,6 @@ STRIDED_SLICE_KERNEL = Kernel(
 
 
 __all__ = [
-    "CAT_KERNEL", "EMBEDDING_ADD_KERNEL", "EMBEDDING_KERNEL", "GETITEM_KERNEL",
-    "MASKED_FILL_KERNEL", "STRIDED_SLICE_KERNEL", "TRANSPOSE_KERNELS",
+    "CAT_KERNEL", "CAT_MULTI_KERNEL", "EMBEDDING_ADD_KERNEL", "EMBEDDING_KERNEL",
+    "GETITEM_KERNEL", "MASKED_FILL_KERNEL", "STRIDED_SLICE_KERNEL", "TRANSPOSE_KERNELS",
 ]

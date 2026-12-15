@@ -333,15 +333,62 @@ class _WeightLayout:
             )
         return [input_lists[0], *names, *input_lists[2:]], tuple(row_counts), grouped
 
-    def paired_linear_weights(self, node, gate, value, input_lists):
-        """Lay out the two weights of a paired SwiGLU's ``gate`` and ``value`` Linears.
+    def _store_paired_swiglu_weights(
+        self,
+        node,
+        source: str,
+        gate_weight: torch.Tensor,
+        value_weight: torch.Tensor,
+        gate_bias: str,
+        value_bias: str,
+        *,
+        gate_source_numel: int | None = None,
+        value_source_numel: int | None = None,
+        whole_lists: tuple[str, str] | None = None,
+    ):
+        hidden, inner = gate_weight.shape
+        limit = self._row_shard_limit(gate_weight)
+        rows_per_shard = limit // inner
+        if rows_per_shard >= 4:
+            rows_per_shard -= rows_per_shard % 4
 
-        ``input_lists`` is the input, the gate's weight and bias, the value's
-        weight and bias. Returns the lists in the kernel's order (the input,
-        each shard's gate and value weights, then both biases) and the rows
-        in each shard: none when the weights are read whole through the
-        generic sharder, one count when they fit a list each.
-        """
+        def store_pair(gate_slice: torch.Tensor, value_slice: torch.Tensor, suffix: str = ""):
+            gate_key = f"swiglu_{node.name}_gate_weight{suffix}"
+            value_key = f"swiglu_{node.name}_value_weight{suffix}"
+            self.statics.lists[gate_key] = gate_slice
+            self.statics.lists[value_key] = value_slice
+            if gate_source_numel is not None:
+                self.statics.source_numels[gate_key] = gate_source_numel
+            if value_source_numel is not None:
+                self.statics.source_numels[value_key] = value_source_numel
+            return f"W_{gate_key}", f"W_{value_key}"
+
+        if rows_per_shard < 1:
+            if whole_lists is not None:
+                return [source, whole_lists[0], whole_lists[1], gate_bias, value_bias], ()
+            gate_name, value_name = store_pair(gate_weight, value_weight)
+            return [source, gate_name, value_name, gate_bias, value_bias], ()
+        if gate_weight.numel() <= limit:
+            if whole_lists is not None:
+                return [source, whole_lists[0], whole_lists[1], gate_bias, value_bias], (hidden,)
+            gate_name, value_name = store_pair(gate_weight, value_weight)
+            return [source, gate_name, value_name, gate_bias, value_bias], (hidden,)
+
+        names: list[str] = []
+        row_counts: list[int] = []
+        for index, start in enumerate(range(0, hidden, rows_per_shard), 1):
+            end = min(hidden, start + rows_per_shard)
+            gate_name, value_name = store_pair(
+                gate_weight[start:end].detach().clone(),
+                value_weight[start:end].detach().clone(),
+                f"_{index}",
+            )
+            names.extend((gate_name, value_name))
+            row_counts.append(end - start)
+        return [source, *names, gate_bias, value_bias], tuple(row_counts)
+
+    def paired_linear_weights(self, node, gate, value, input_lists):
+        """Lay out the two weights of a paired SwiGLU's ``gate`` and ``value`` Linears."""
         source, gate_list, gate_bias, value_list, value_bias = input_lists
         whole = [source, gate_list, value_list, gate_bias, value_bias]
         gate_weight = self.graph.resolve_weight(gate.args[1].name)
@@ -353,31 +400,54 @@ class _WeightLayout:
             or gate_weight.shape != value_weight.shape
         ):
             return whole, ()
-        hidden, inner = gate_weight.shape
-        # Cut at whole rows within what one stored list holds, as Linear
-        # weights are, so no list the generic sharder splits ends mid-row.
-        limit = self._row_shard_limit(gate_weight)
-        rows_per_shard = limit // inner
-        if rows_per_shard >= 4:
-            rows_per_shard -= rows_per_shard % 4
-        if rows_per_shard < 1:
-            return whole, ()
-        if gate_weight.numel() <= limit:
-            return whole, (hidden,)
+        return self._store_paired_swiglu_weights(
+            node,
+            source,
+            gate_weight,
+            value_weight,
+            gate_bias,
+            value_bias,
+            gate_source_numel=gate_weight.numel(),
+            value_source_numel=value_weight.numel(),
+            whole_lists=(gate_list, value_list),
+        )
 
-        names = []
-        row_counts = []
-        for index, start in enumerate(range(0, hidden, rows_per_shard), 1):
-            end = min(hidden, start + rows_per_shard)
-            gate_key = f"swiglu_{node.name}_gate_weight_{index}"
-            value_key = f"swiglu_{node.name}_value_weight_{index}"
-            self.statics.lists[gate_key] = gate_weight[start:end].detach().clone()
-            self.statics.lists[value_key] = value_weight[start:end].detach().clone()
-            self.statics.source_numels[gate_key] = gate_weight.numel()
-            self.statics.source_numels[value_key] = value_weight.numel()
-            names.extend((f"W_{gate_key}", f"W_{value_key}"))
-            row_counts.append(end - start)
-        return [source, *names, gate_bias, value_bias], tuple(row_counts)
+    def packed_linear_swiglu_weights(
+        self,
+        node,
+        packed_weight: torch.Tensor,
+        packed_bias: torch.Tensor | None,
+        source: str,
+        *,
+        gate_first: bool,
+    ):
+        """Split a packed ``[2 * hidden, inner]`` gate+up Linear for ``PAIRED_LINEAR_SWIGLU_KERNEL``."""
+        hidden = packed_weight.shape[0] // 2
+        first_w = packed_weight[:hidden].detach().clone()
+        second_w = packed_weight[hidden:].detach().clone()
+        gate_weight, value_weight = (first_w, second_w) if gate_first else (second_w, first_w)
+        if packed_bias is not None:
+            first_b = packed_bias[:hidden].detach().clone()
+            second_b = packed_bias[hidden:].detach().clone()
+            gate_bias_t, value_bias_t = (first_b, second_b) if gate_first else (second_b, first_b)
+            gate_bias_key = f"swiglu_{node.name}_gate_bias"
+            value_bias_key = f"swiglu_{node.name}_value_bias"
+            self.statics.lists[gate_bias_key] = gate_bias_t
+            self.statics.lists[value_bias_key] = value_bias_t
+            gate_bias = f"W_{gate_bias_key}"
+            value_bias = f"W_{value_bias_key}"
+        else:
+            gate_bias, value_bias = "_none", "_none"
+        return self._store_paired_swiglu_weights(
+            node,
+            source,
+            gate_weight,
+            value_weight,
+            gate_bias,
+            value_bias,
+            gate_source_numel=packed_weight.numel(),
+            value_source_numel=packed_weight.numel(),
+        )
 
     def matmul_weight(self, node, rhs: torch.Tensor):
         """Store a matmul's static right-hand matrix ``rhs`` as output-major
