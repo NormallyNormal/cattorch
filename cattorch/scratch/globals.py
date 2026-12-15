@@ -31,6 +31,7 @@ import uuid
 from cattorch import interface
 from cattorch.scratch.references import BROADCASTS, iter_references
 from cattorch.scratch.symbols import refresh_data_display_names
+from cattorch.scratch.ids import _base64url_uint
 from cattorch.scratch.remap import remap_ids
 from cattorch.sprite.procedures import procedure_codes, procedure_mutation
 
@@ -44,8 +45,16 @@ _LOCAL_STATUS = interface.internal_name(interface.STATUS_VARIABLE)
 
 
 def _fresh_id(kind: str, taken: set[str]) -> str:
+    if kind == "receiver":
+        counter = 0
+        while True:
+            identifier = f"gr{_base64url_uint(counter)}"
+            counter += 1
+            if identifier not in taken:
+                taken.add(identifier)
+                return identifier
     while True:
-        identifier = f"cattorch_{kind}_{uuid.uuid4().hex[:20]}"
+        identifier = f"cg{_base64url_uint(uuid.uuid4().int & ((1 << 48) - 1), width=8)}"
         if identifier not in taken:
             taken.add(identifier)
             return identifier

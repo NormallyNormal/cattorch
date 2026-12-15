@@ -307,7 +307,7 @@ class _Builder:
     def monitor(self, name: str, *, kind: str, x: int, y: int, **extra) -> None:
         section = "lists" if kind == "list" else "variables"
         identifier = slot_id(self.stage, section, name)
-        value = self.global_lists[name] if kind == "list" else self.global_variables[name]
+        value = [] if kind == "list" else self.global_variables[name]
         self.monitors.append(monitor(identifier, name, value, kind=kind, x=x, y=y, **extra))
 
     def note(self, target: dict, text: str) -> None:

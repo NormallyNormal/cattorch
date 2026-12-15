@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 
 import torch
 
@@ -381,16 +382,40 @@ def _fuse_rotate_half(graph) -> None:
         if not call(negated, "aten.neg.default"):
             return None
         second = negated.args[0]
-        if not call(second, "aten.slice.Tensor"):
-            return None
-        source = second.args[0]
-        width = _get_shape(source)[-1]
-        half = width // 2
-        if width % 2 or not (
-            half_slice(second, source, half, width) and half_slice(first, source, 0, half)
+        if call(second, "aten.slice.Tensor"):
+            source = second.args[0]
+            width = _get_shape(source)[-1]
+            half = width // 2
+            if width % 2 or not (
+                half_slice(second, source, half, width) and half_slice(first, source, 0, half)
+            ):
+                return None
+            return source
+        if (
+            second.op == "call_function" and second.target is operator.getitem
+            and first.op == "call_function" and first.target is operator.getitem
+            and second.args[0] is first.args[0]
+            and second.args[1] == 1 and first.args[1] == 0
         ):
-            return None
-        return source
+            chunks = second.args[0]
+            if not isinstance(chunks, torch.fx.Node) or chunks.op != "call_function":
+                return None
+            source = chunks.args[0]
+            if not isinstance(source, torch.fx.Node):
+                return None
+            shape = _get_shape(source)
+            if not shape or shape[-1] % 2:
+                return None
+            half = shape[-1] // 2
+            dim = chunks.args[2] if len(chunks.args) > 2 else 0
+            target = str(chunks.target)
+            if not last_dim(source, dim):
+                return None
+            if target == "aten.chunk.default" and chunks.args[1] == 2:
+                return source
+            if target == "aten.split.Tensor" and chunks.args[1] == half:
+                return source
+        return None
 
     def product(value):
         """``(tensor, factor)`` pairs of a ``mul`` node, both ways round."""
@@ -458,11 +483,174 @@ def _drop_identity_permutes(graph) -> None:
             graph.erase_node(node)
 
 
-# Operations ``_fuse_rotate_half`` replaces with one kernel.
+# Operations ``_fuse_rotate_half`` and ``_fuse_rmsnorm`` replace with one kernel.
 _ROTARY_PARTS = frozenset({
     "aten.add.Tensor", "aten.mul.Tensor", "aten.neg.default", "aten.cat.default",
-    "aten.slice.Tensor",
+    "aten.slice.Tensor", "aten.chunk.default", "aten.split.Tensor",
 })
+_RMSNORM_PARTS = frozenset({
+    "aten.pow.Tensor_Scalar", "aten.mul.Tensor", "aten.mean.dim",
+    "aten.add.Tensor", "aten.rsqrt.default",
+})
+
+
+def _fuse_rmsnorm(graph) -> None:
+    """Rewrite manual RMSNorm subgraphs into ``aten.rms_norm.default``."""
+
+    def _unwrap_float_cast(node, target_node):
+        if (
+            isinstance(node, torch.fx.Node)
+            and node.op == "call_function"
+            and str(node.target) == "aten.to.dtype"
+            and node.args
+            and node.args[0] is target_node
+        ):
+            return node
+        return None
+
+    for rsqrt_node in list(graph.nodes):
+        if (
+            rsqrt_node.op != "call_function"
+            or str(rsqrt_node.target) != "aten.rsqrt.default"
+            or rsqrt_node.kwargs
+            or len(rsqrt_node.args) != 1
+            or len(rsqrt_node.users) != 1
+        ):
+            continue
+        eps_add = rsqrt_node.args[0]
+        if (
+            not isinstance(eps_add, torch.fx.Node)
+            or eps_add.op != "call_function"
+            or str(eps_add.target) != "aten.add.Tensor"
+            or eps_add.kwargs
+            or len(eps_add.args) != 2
+            or len(eps_add.users) != 1
+        ):
+            continue
+        a0, a1 = eps_add.args
+        if isinstance(a0, torch.fx.Node) and isinstance(a1, (int, float)) and not isinstance(a1, bool):
+            mean_node, eps = a0, float(a1)
+        elif isinstance(a1, torch.fx.Node) and isinstance(a0, (int, float)) and not isinstance(a0, bool):
+            mean_node, eps = a1, float(a0)
+        else:
+            continue
+        if not math.isfinite(eps) or eps <= 0:
+            continue
+        if (
+            mean_node.op != "call_function"
+            or str(mean_node.target) != "aten.mean.dim"
+            or mean_node.kwargs
+            or len(mean_node.args) < 3
+            or len(mean_node.users) != 1
+            or mean_node.args[2] is not True
+        ):
+            continue
+        dims = mean_node.args[1]
+        sq_node = mean_node.args[0]
+        if not isinstance(sq_node, torch.fx.Node) or sq_node.op != "call_function" or len(sq_node.users) != 1:
+            continue
+        source_compute = None
+        sq_target = str(sq_node.target)
+        if sq_target == "aten.pow.Tensor_Scalar" and len(sq_node.args) == 2 and sq_node.args[1] == 2:
+            source_compute = sq_node.args[0]
+        elif sq_target == "aten.mul.Tensor" and len(sq_node.args) == 2 and sq_node.args[0] is sq_node.args[1]:
+            source_compute = sq_node.args[0]
+        if not isinstance(source_compute, torch.fx.Node):
+            continue
+        shape = _get_shape(source_compute)
+        if not shape or not isinstance(dims, (list, tuple)) or len(dims) != 1:
+            continue
+        dim = dims[0]
+        if not isinstance(dim, int) or dim % len(shape) != len(shape) - 1:
+            continue
+        dtype = _get_dtype(source_compute)
+        if dtype is None or not dtype.is_floating_point:
+            continue
+
+        scaled_node = next(iter(rsqrt_node.users))
+        if (
+            scaled_node.op != "call_function"
+            or str(scaled_node.target) != "aten.mul.Tensor"
+            or scaled_node.kwargs
+            or len(scaled_node.args) != 2
+        ):
+            continue
+        other_mul = (
+            scaled_node.args[1] if scaled_node.args[0] is rsqrt_node
+            else (scaled_node.args[0] if scaled_node.args[1] is rsqrt_node else None)
+        )
+        if other_mul is not source_compute:
+            continue
+
+        real_source = source_compute
+        cast_in = None
+        if (
+            source_compute.op == "call_function"
+            and str(source_compute.target) == "aten.to.dtype"
+            and source_compute.args
+            and isinstance(source_compute.args[0], torch.fx.Node)
+            and (_get_dtype(source_compute.args[0]) or torch.float32).is_floating_point
+            and len(source_compute.users) == 2
+        ):
+            cast_in = source_compute
+            real_source = source_compute.args[0]
+
+        final_node = scaled_node
+        if (
+            cast_in is not None
+            and len(final_node.users) == 1
+        ):
+            maybe_cast_out = next(iter(final_node.users))
+            if (
+                _unwrap_float_cast(maybe_cast_out, final_node) is not None
+                and _get_dtype(maybe_cast_out) == _get_dtype(real_source)
+            ):
+                final_node = maybe_cast_out
+
+        weight_node = None
+        width = _get_shape(real_source)[-1]
+        if len(final_node.users) == 1:
+            trailing = next(iter(final_node.users))
+            if (
+                trailing.op == "call_function"
+                and str(trailing.target) == "aten.mul.Tensor"
+                and not trailing.kwargs
+                and len(trailing.args) == 2
+            ):
+                candidate = (
+                    trailing.args[1] if trailing.args[0] is final_node
+                    else (trailing.args[0] if trailing.args[1] is final_node else None)
+                )
+                if (
+                    isinstance(candidate, torch.fx.Node)
+                    and tuple(_get_shape(candidate)) == (width,)
+                    and _get_dtype(candidate) == _get_dtype(real_source)
+                ):
+                    final_node = trailing
+                    weight_node = candidate
+
+        if any(user.op == "output" for user in final_node.users):
+            # Keep graph output node name intact by mutating ``final_node`` itself.
+            pass
+        if tuple(_get_shape(final_node)) != tuple(_get_shape(real_source)):
+            continue
+        replaced = list(final_node.all_input_nodes)
+        final_node.target = torch.ops.aten.rms_norm.default
+        final_node.args = (real_source, [width], weight_node, eps)
+        final_node.kwargs = {}
+        erased: set[torch.fx.Node] = set()
+        while replaced:
+            unused = replaced.pop()
+            if (
+                unused not in erased
+                and unused is not real_source
+                and unused is not weight_node
+                and unused.op == "call_function"
+                and not unused.users
+            ):
+                erased.add(unused)
+                replaced.extend(unused.all_input_nodes)
+                graph.erase_node(unused)
 
 
 def _dynamic_placeholders(captured, dynamic_inputs) -> frozenset[str]:
@@ -487,6 +675,8 @@ def _normalize_graph(graph, protected=frozenset(), varying=frozenset()) -> None:
     _normalize_linear_shapes(graph)
     _drop_identity_permutes(graph)
     _broadcast_matmul_batches(graph, varying)
+    if not protected & _RMSNORM_PARTS:
+        _fuse_rmsnorm(graph)
     if not protected & _ROTARY_PARTS:
         _fuse_rotate_half(graph)
 

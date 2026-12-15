@@ -164,14 +164,22 @@ def decode_payloads(sprite):
             elif name == "cattorch huffman table":
                 table = None
             elif name not in ("cattorch decoded bytes", "cattorch decoded values"):
-                lists[block["fields"]["LIST"][0]] = np.array(decoded, dtype=np.float64)
+                lists[block["fields"]["LIST"][0]] = np.empty(0, dtype=np.float64)
                 stored[block["fields"]["LIST"][0]] = (precision, identity)
         elif opcode == "control_for_each":
-            target = blocks[block["inputs"]["SUBSTACK"][1]]["fields"]["LIST"][0].lstrip("_")
+            raw_target = blocks[block["inputs"]["SUBSTACK"][1]]["fields"]["LIST"][0]
+            target = raw_target.lstrip("_")
             if target == "cattorch decoded scales":
                 scales.extend(decoded)
             elif target == "cattorch huffman table":
                 table = list(raw[:256])
+            elif raw_target in lists:
+                chunk_values = np.array(decoded, dtype=np.float64)
+                lists[raw_target] = (
+                    chunk_values
+                    if lists[raw_target].size == 0
+                    else np.concatenate((lists[raw_target], chunk_values))
+                )
     for definition in _definitions(blocks, "interleave grouped weights"):
         segments: list = []
         for operation in _flatten(blocks, blocks[definition]["next"]):

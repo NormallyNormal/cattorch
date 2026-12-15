@@ -381,7 +381,7 @@ def _add_tokenizer_interface(
     )
     detokenize = Program(
         "detokenize_in_epoch",
-        variables=(status, _EPOCH, _DETOKENIZED, TEXT_VARIABLE, "_cattorch check index"),
+        variables=(status, _EPOCH, _DETOKENIZED, TEXT_VARIABLE, "_cattorch check index", "_cattorch check value"),
         lists=(TOKEN_IDS_LIST,),
         body=(
             set_var(status, ok),

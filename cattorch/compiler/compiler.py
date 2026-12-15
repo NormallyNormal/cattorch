@@ -54,7 +54,26 @@ class _Compiler:
         self.weights = _WeightLayout(graph, storage, self.statics)
         self._compiled_output_lists: tuple[str, ...] = ()
 
+    def _mark_full_slice_aliases(self) -> None:
+        """Promote no-op full slices to aliases before lifetime analysis."""
+        for node in self.graph.nodes:
+            if (
+                node.op != "call_function"
+                or node.name in self.graph.aliases
+                or node.name in self.graph.generated_weights
+                or node.name in self.graph.fused_nodes
+                or str(node.target) != "aten.slice.Tensor"
+                or not is_full_slice(node)
+            ):
+                continue
+            src_name = node.args[0].name
+            while src_name in self.graph.aliases:
+                src_name = self.graph.aliases[src_name]
+            self.graph.aliases[node.name] = src_name
+            log.info("Alias: %s -> %s (full slice)", node.name, src_name)
+
     def compile(self) -> dict:
+        self._mark_full_slice_aliases()
         self.scope.analyze_lifetimes(
             self.graph.nodes,
             skip=set(self.graph.aliases) | set(self.graph.generated_weights),
@@ -127,16 +146,6 @@ class _Compiler:
     def _compile_node(self, node) -> None:
         self.active_node = node.name
         if lower_fusion(self, node):
-            return
-
-        # Full-range slices become aliases — detect before allocating a list
-        if str(node.target) == "aten.slice.Tensor" and is_full_slice(node):
-            source = node.args[0]
-            src_name = source.name
-            while src_name in self.graph.aliases:
-                src_name = self.graph.aliases[src_name]
-            self.graph.aliases[node.name] = src_name
-            log.info("Alias: %s -> %s (full slice)", node.name, src_name)
             return
 
         target_list = self.scope.get_list_for_node(node)

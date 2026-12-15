@@ -561,34 +561,63 @@ def _match_causal_attention(fusions, nodes, aliases, resolve_weight):
         value = resolve_weight(name)
         return value if isinstance(value, torch.Tensor) else None
 
+    def _is_causal_additive_mask(tensor: torch.Tensor, length: int) -> bool:
+        if not tensor.is_floating_point() or tensor.ndim < 2:
+            return False
+        if any(size != 1 for size in tensor.shape[:-2]) or tuple(tensor.shape[-2:]) != (length, length):
+            return False
+        view = tensor.reshape(length, length)
+        upper = torch.triu(torch.ones((length, length), dtype=torch.bool, device=tensor.device), diagonal=1)
+        lower = ~upper
+        return bool(torch.all(view[lower] == 0) and torch.all(view[upper] <= -1e9))
+
+    def _causal_mask_node(node):
+        target = str(node.target)
+        if (
+            target == "aten.masked_fill.Scalar"
+            and len(node.args) >= 3
+            and isinstance(node.args[2], (int, float))
+            and not isinstance(node.args[2], bool)
+            and float(node.args[2]) <= -1e9
+        ):
+            mask = static_tensor(node.args[1])
+            output_shape = _get_shape(node)
+            if (
+                mask is None or mask.dtype != torch.bool or mask.ndim != 2
+                or len(output_shape) < 3
+                or output_shape[-1] != output_shape[-2]
+                or tuple(mask.shape) != tuple(output_shape[-2:])
+            ):
+                return None
+            length = output_shape[-1]
+            expected_mask = torch.triu(
+                torch.ones((length, length), dtype=torch.bool, device=mask.device),
+                diagonal=1,
+            )
+            if not torch.equal(mask, expected_mask):
+                return None
+            return node.args[0], output_shape, length
+        if target == "aten.add.Tensor" and len(node.args) == 2 and not node.kwargs:
+            output_shape = _get_shape(node)
+            if len(output_shape) < 3 or output_shape[-1] != output_shape[-2]:
+                return None
+            length = output_shape[-1]
+            for score_idx, mask_idx in ((0, 1), (1, 0)):
+                mask = static_tensor(node.args[mask_idx])
+                if mask is not None and _is_causal_additive_mask(mask, length):
+                    return node.args[score_idx], output_shape, length
+        return None
+
     for mask_node in nodes:
-        if (
-            mask_node.op != "call_function"
-            or str(mask_node.target) != "aten.masked_fill.Scalar"
-            or len(mask_node.args) < 3
-            or mask_node.args[2] != float("-inf")
-        ):
+        if mask_node.op != "call_function":
             continue
-        score_value = mask_node.args[0]
-        mask = static_tensor(mask_node.args[1])
-        output_shape = _get_shape(mask_node)
-        if (
-            mask is None or mask.dtype != torch.bool or mask.ndim != 2
-            or len(output_shape) < 3
-            or output_shape[-1] != output_shape[-2]
-            or tuple(mask.shape) != tuple(output_shape[-2:])
-        ):
+        matched = _causal_mask_node(mask_node)
+        if matched is None:
             continue
-        length = output_shape[-1]
+        score_value, output_shape, length = matched
         if length < 2:
             # A one-token causal mask masks nothing; the generic lowering is
             # exact, while the causal kernels assume a triangle to skip.
-            continue
-        expected_mask = torch.triu(
-            torch.ones((length, length), dtype=torch.bool, device=mask.device),
-            diagonal=1,
-        )
-        if not torch.equal(mask, expected_mask):
             continue
 
         scale = 1.0
@@ -617,6 +646,23 @@ def _match_causal_attention(fusions, nodes, aliases, resolve_weight):
             continue
         qk = score_value
         q, transposed_k = qk.args[:2]
+        if (
+            scale_node is None
+            and hasattr(q, "name") and q.op == "call_function"
+            and len(q.users) == 1
+            and str(q.target) in {"aten.mul.Tensor", "aten.div.Tensor"}
+            and len(q.args) > 1
+            and hasattr(q.args[0], "name")
+            and not hasattr(q.args[1], "name")
+            and isinstance(q.args[1], (int, float))
+            and not isinstance(q.args[1], bool)
+            and q.args[1] != 0
+            and _get_shape(q.args[0]) == _get_shape(q)
+        ):
+            operand = float(q.args[1])
+            scale = operand if str(q.target) == "aten.mul.Tensor" else 1.0 / operand
+            scale_node = q
+            q = q.args[0]
         if (
             not hasattr(q, "name") or not hasattr(transposed_k, "name")
             or transposed_k.op != "call_function"

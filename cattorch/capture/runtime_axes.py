@@ -659,8 +659,6 @@ def _follow_runtime_axis(
         or target == "aten.embedding.default" and dynamic_parents == [node.args[1]]
     ) and (
         any(tuple(_get_shape(value)) != output_shape for value in dynamic_parents)
-        # Elementwise kernels size their loop from the first operand.
-        or not (node.args and getattr(node.args[0], "name", None) in dynamic_axes)
         or (target in _RUNTIME_POINTWISE and any(
             _broadcasts_along(value, axis, output_shape)
             for value in node.all_input_nodes if value.name not in dynamic_axes

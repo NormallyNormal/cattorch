@@ -974,8 +974,10 @@ def _emit_causal_value_matmul(ctx: KernelContext):
             change_var("feature", 1),
         ))
     else:
-        chunks4 = mathop("floor", div(var("valid"), 4))
-        rem4 = mod(var("valid"), 4)
+        for name in ("chunks4", "rem4"):
+            ctx.temp_var(name)
+        chunks4 = var("chunks4")
+        rem4 = var("rem4")
 
         def single_feature_dot4():
             expr = var("sum")
@@ -1005,12 +1007,10 @@ def _emit_causal_value_matmul(ctx: KernelContext):
             append(out, var("sum")),
             change_var("feature", 1),
         )
-        groups4, tail_features = divmod(width, 4)
-        feature_steps = []
-        if groups4 and limit >= 4:
-            for name in ("sum a", "sum b", "sum c", "sum d", "p0", "p1", "p2", "p3"):
+        def make_grouped_value(group_width: int):
+            sum_names = tuple(f"sum {chr(ord('a') + i)}" for i in range(group_width))
+            for name in (*sum_names, "p0", "p1", "p2", "p3"):
                 ctx.temp_var(name)
-            sum_names = ("sum a", "sum b", "sum c", "sum d")
 
             def f_expr(svar: str, f_off: int):
                 expr = var(svar)
@@ -1020,7 +1020,7 @@ def _emit_causal_value_matmul(ctx: KernelContext):
                     expr = add(expr, mul(var(f"p{t}"), item(values.list, vi)))
                 return set_var(svar, expr)
 
-            grouped_body = (
+            return (
                 *(set_var(name, 0) for name in sum_names),
                 set_var("probability_index", var("probability_row")),
                 set_var("value_index", add(var("value_group_start"), var("feature"))),
@@ -1032,7 +1032,7 @@ def _emit_causal_value_matmul(ctx: KernelContext):
                         )
                         for t in range(4)
                     ),
-                    *(f_expr(sum_names[c], c) for c in range(4)),
+                    *(f_expr(sum_names[c], c) for c in range(group_width)),
                     change_var("probability_index", 4),
                     change_var("value_index", 4 * width),
                 )),
@@ -1043,25 +1043,36 @@ def _emit_causal_value_matmul(ctx: KernelContext):
                             sum_names[c],
                             mul(var("p0"), item(values.list, add(var("value_index"), c) if c else var("value_index"))),
                         )
-                        for c in range(4)
+                        for c in range(group_width)
                     ),
                     change_var("probability_index", 1),
                     change_var("value_index", width),
                 )),
                 *(append(out, var(name)) for name in sum_names),
-                change_var("feature", 4),
+                change_var("feature", group_width),
             )
-            if groups4 == 1:
-                feature_steps.extend(grouped_body)
+
+        feature_steps = []
+        remaining = width
+        if limit >= 8 and remaining >= 8:
+            groups8, remaining = divmod(remaining, 8)
+            grouped8 = make_grouped_value(8)
+            if groups8 == 1:
+                feature_steps.extend(grouped8)
             else:
-                feature_steps.append(repeat(groups4, grouped_body))
-            if tail_features == 1:
-                feature_steps.extend(single_feature_body)
-            elif tail_features > 1:
-                feature_steps.append(repeat(tail_features, single_feature_body))
-            feature_loop = tuple(feature_steps)
-        else:
-            feature_loop = (repeat(width, single_feature_body),)
+                feature_steps.append(repeat(groups8, grouped8))
+        if limit >= 4 and remaining >= 4:
+            groups4, remaining = divmod(remaining, 4)
+            grouped4 = make_grouped_value(4)
+            if groups4 == 1:
+                feature_steps.extend(grouped4)
+            else:
+                feature_steps.append(repeat(groups4, grouped4))
+        if remaining == 1:
+            feature_steps.extend(single_feature_body)
+        elif remaining > 1:
+            feature_steps.append(repeat(remaining, single_feature_body))
+        feature_loop = tuple(feature_steps)
     features = feature_loop if isinstance(feature_loop, tuple) else (feature_loop,)
     if ctx.options.get("transposed"):
         batches = math.prod(probabilities.shape[:-3])
@@ -1070,9 +1081,14 @@ def _emit_causal_value_matmul(ctx: KernelContext):
         ctx.temp_var("batch_val_start")
         head_prob_stride = sequence * sequence
         head_val_stride = sequence * width
+        chunk_setup = (
+            set_var("chunks4", mathop("floor", div(var("valid"), 4))),
+            set_var("rem4", mod(var("valid"), 4)),
+        ) if limit != 1 else ()
         token_loop = repeat(sequence, (
             set_var("probability_row", var("batch_prob_row")),
             set_var("value_group_start", var("batch_val_start")),
+            *chunk_setup,
             repeat(heads, (
                 set_var("feature", 0),
                 *features,
@@ -1108,6 +1124,14 @@ def _emit_causal_value_matmul(ctx: KernelContext):
         repeat(groups, (
             set_var("valid", 1),
             repeat(sequence, (
+                *(
+                    (
+                        set_var("chunks4", mathop("floor", div(var("valid"), 4))),
+                        set_var("rem4", mod(var("valid"), 4)),
+                    )
+                    if limit != 1
+                    else ()
+                ),
                 set_var("feature", 0),
                 *features,
                 change_var("probability_row", sequence),

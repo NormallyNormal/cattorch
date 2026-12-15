@@ -418,11 +418,19 @@ def _emit_batch_norm(ctx: KernelContext):
         div(length(source.list), math.prod(shape[1:])) if source.dynamic_axis is not None
         else shape[0]
     )
-    channel, index, mean, std, scale, offset = (
-        ctx.temp_var(name) for name in ("channel", "index", "mean", "std", "scale", "offset")
+    channel, index, mean, scale = (
+        ctx.temp_var(name) for name in ("channel", "index", "mean", "scale")
     )
     out = ctx.output.list
-    result = add(mul(div(sub(item(source.list, var(index)), var(mean)), var(std)), var(scale)), var(offset))
+    std_expr = mathop("sqrt", add(item(variance_list, var(channel)), ctx.scalars["eps"]))
+    scaled = mul(sub(item(source.list, var(index)), var(mean)), var(scale))
+    if bias:
+        offset = ctx.temp_var("offset")
+        result = add(scaled, var(offset))
+        load_offset = (set_var(offset, item(bias.list, var(channel))),)
+    else:
+        result = scaled
+        load_offset = ()
     return (
         clear(out),
         set_var(index, 1),
@@ -430,9 +438,8 @@ def _emit_batch_norm(ctx: KernelContext):
             set_var(channel, 1),
             repeat(shape[1], (
                 set_var(mean, item(mean_list, var(channel))),
-                set_var(std, mathop("sqrt", add(item(variance_list, var(channel)), ctx.scalars["eps"]))),
-                set_var(scale, item(weight.list, var(channel)) if weight else 1),
-                set_var(offset, item(bias.list, var(channel)) if bias else 0),
+                set_var(scale, div(item(weight.list, var(channel)) if weight else 1, std_expr)),
+                *load_offset,
                 *_static_unrolled_repeat(math.prod(shape[2:]), (
                     append(out, result),
                     change_var(index, 1),

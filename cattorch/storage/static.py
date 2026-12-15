@@ -516,10 +516,8 @@ def _static_storage_shard_limits(
         group_size = _static_storage_group_size(
             tensor, storage, (interleaved_layouts or {}).get(key, ()),
         )
-        if precision == "float32":
-            limit = SCRATCH_LIST_LIMIT // 4
-        elif precision == "float16":
-            limit = SCRATCH_LIST_LIMIT // 2
+        if precision in {"float32", "float16"}:
+            limit = SCRATCH_LIST_LIMIT
         else:
             scale_bytes = 4 if storage.scale_precision == "float32" else 2
             scale_groups = SCRATCH_LIST_LIMIT // scale_bytes
@@ -802,11 +800,11 @@ def _apply_static_storage(
                 continue
             payload_name = f"cattorch payload {len(specs) + 1}"
             segments = physical_interleaves.get(shard.name, ())
-            encoded_contents = (
-                _deinterleave_static_values(contents, segments)
-                if segments else contents
-            )
             if precision in ("int8", "int6", "int4"):
+                encoded_contents = (
+                    _deinterleave_static_values(contents, segments)
+                    if segments else contents
+                )
                 codes, scales = _quantize_arrays(
                     encoded_contents,
                     precision,
@@ -830,9 +828,11 @@ def _apply_static_storage(
                     payload_bytes=raw_payload,
                     scale_values=tuple(scales.tolist()),
                 ))
+                if segments:
+                    runtime_interleaves.append((shard.name, segments))
             else:
                 raw_payload = _float_bytes(
-                    encoded_contents, cast(Literal["float32", "float16"], precision),
+                    contents, cast(Literal["float32", "float16"], precision),
                 )
                 specs.append(EncodedList(
                     shard.name,
@@ -841,8 +841,6 @@ def _apply_static_storage(
                     precision,
                     payload_bytes=raw_payload,
                 ))
-            if segments:
-                runtime_interleaves.append((shard.name, segments))
             sprite["lists"][shard.identifier][1] = []
         # Its shards hold the payload now; let a derived tensor go.
         static_tensors[logical_name.removeprefix("W_")] = None

@@ -428,11 +428,12 @@ def test_a_split_output_keeps_its_public_names(tmp_path):
     assert set(interface.shard_variables("output")) <= names["local"]
 
 
-def test_sharded_lists_names_only_public_lists(tmp_path):
-    # The weight is split in two, but it is internal. (Not one of its rows
-    # fits a float32 list, so the generic sharder splits it.)
-    model = nn.Linear(60_000, 2, bias=False).eval()
-    result = transpile(model, torch.randn(1, 60_000), tmp_path / "weights")
+def test_sharded_lists_names_only_public_lists(tmp_path, small_list_limit):
+    # The weight is split in two by the generic sharder, while public input
+    # and output lists stay unsharded: result.sharded_lists names only public ones.
+    small_list_limit(3_000)
+    model = nn.Conv1d(10, 10, 40, bias=False).eval()
+    result = transpile(model, torch.randn(1, 10, 40), tmp_path / "weights")
     sprite = load_sprite(result.path)
     names = {entry[0] for entry in sprite["lists"].values()}
     assert any(name.startswith("_W_") and name.endswith(" shard 2") for name in names)

@@ -94,12 +94,6 @@ def _gate_hidden_outputs(
         ):
             only_hidden.add(node.name)
     roots = emitted_roots
-    gated = [
-        position < node_roots and name in only_hidden
-        for position, (name, _) in enumerate(roots)
-    ]
-    if not any(gated):
-        return
     blocks = sprite["blocks"]
     definition = find_procedure_definition(sprite, interface.FORWARD)
     chain = []
@@ -107,22 +101,34 @@ def _gate_hidden_outputs(
     while current is not None:
         chain.append(current)
         current = blocks[current].get("next")
-    emitted = [block for _, block in roots]
-    if [block for block in chain if block in set(emitted)] != emitted:
+    chain_set = set(chain)
+    present = [
+        (position, name, block)
+        for position, (name, block) in enumerate(roots)
+        if block in chain_set
+    ]
+    present_set = {block for _, _, block in present}
+    if [block for block in chain if block in present_set] != [b for _, _, b in present]:
         log.info("Hidden prefill computes every output: the compiled roots were rearranged")
         return
+    gated = [
+        position < node_roots and name in only_hidden
+        for position, name, _ in present
+    ]
+    if not any(gated):
+        return
     position = 0
-    while position < len(roots):
+    while position < len(present):
         if not gated[position]:
             position += 1
             continue
         end = position
-        while end < len(roots) and gated[end]:
+        while end < len(present) and gated[end]:
             end += 1
         _gate_chain(
             sprite,
-            roots[position][1],
+            present[position][2],
             PROJECT_OUTPUT,
-            stop=roots[end][1] if end < len(roots) else None,
+            stop=present[end][2] if end < len(present) else None,
         )
         position = end

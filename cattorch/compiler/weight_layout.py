@@ -107,8 +107,7 @@ class _WeightLayout:
     def _row_shard_limit(self, weight: torch.Tensor) -> int:
         """The most values in each row shard of an output-major ``weight``.
 
-        Storage caps each physical list by its encoded size, which is below
-        Scratch's list limit for a weight it keeps in float16 or float32.
+        Quantized storage caps each physical list by its scale stream size.
         Every weight is cut to that cap, at whole rows: a list the generic
         sharder split instead would end mid-row, and the kernel would read
         each weight as a sum over every shard, in its innermost loop. A

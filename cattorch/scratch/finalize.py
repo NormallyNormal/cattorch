@@ -174,11 +174,19 @@ def _compact_internal_display_names(
 def _trim_safe_schema_defaults(sprite: dict) -> None:
     """Drop defaults accepted and preserved by the official Scratch VM."""
     for block in sprite.get("blocks", {}).values():
+        if not isinstance(block, dict):
+            continue
         if (
             block.get("shadow") is False
             and block.get("opcode") != "procedures_prototype"
         ):
-            block.pop("shadow")
+            block.pop("shadow", None)
+        if block.get("topLevel") is False:
+            block.pop("topLevel", None)
+        if block.get("fields") == {}:
+            block.pop("fields", None)
+        if block.get("inputs") == {}:
+            block.pop("inputs", None)
 
 
 def finalize_sprite(
@@ -261,11 +269,19 @@ def finalize_sprite(
         costume_names = BASE92_ALPHABET if uses_costume_codec else ("cat",)
 
     # Codec costumes share one physical SVG, adding only their JSON metadata.
+    codec_costume = {
+        "dataFormat": "svg",
+        "assetId": asset_id,
+        "md5ext": md5ext,
+    }
     sprite.update({
         "name": sprite_name,
         "comments": {},
         "currentCostume": 0,
-        "costumes": [{**costume, "name": name} for name in costume_names],
+        "costumes": [
+            {**(costume if index == 0 or not uses_costume_codec else codec_costume), "name": name}
+            for index, name in enumerate(costume_names)
+        ],
         "sounds": [],
         "volume": 100,
         "visible": True,

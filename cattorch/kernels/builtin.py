@@ -178,7 +178,6 @@ def _emit_topk(ctx: KernelContext, *, values: bool):
     for name in ("group", "base", "index", "position", "best", "acc"):
         ctx.temp_var(name)
     bases_list = ctx.static_list("topk_bases", [base + 1 for base in bases])
-    taken = ctx.temp_list("topk_taken", extent)
     order_list = scratch = None
     order = []
     if stride != 1:
@@ -194,34 +193,53 @@ def _emit_topk(ctx: KernelContext, *, values: bool):
     out = ctx.output.list
 
     candidate = item(source.list, var("index"))
-    scan = (
-        set_var("best", 0),
-        set_var("index", var("base")),
-        set_var("position", 1),
-        repeat(extent, (
-            if_(eq(item(taken, var("position")), 0), (
-                if_(
-                    # The first untaken position always becomes the best.
-                    eq(var("best"), 0),
-                    (set_var("best", var("position")), set_var("acc", candidate)),
-                ),
+    if k == 1:
+        body = (
+            set_var("base", item(bases_list, var("group"))),
+            set_var("best", 1),
+            set_var("acc", item(source.list, var("base"))),
+            set_var("index", add(var("base"), stride) if stride != 1 else add(var("base"), 1)),
+            set_var("position", 2),
+            repeat(extent - 1, (
                 if_(compare(candidate, var("acc")), (
                     set_var("best", var("position")), set_var("acc", candidate),
                 )),
+                change_var("index", stride),
+                change_var("position", 1),
             )),
-            change_var("index", stride),
-            change_var("position", 1),
-        )),
-        replace(taken, var("best"), 1),
-        append(out, var("acc") if values else sub(var("best"), 1)),
-    )
-    body = (
-        clear(taken),
-        repeat(extent, (append(taken, 0),)),
-        set_var("base", item(bases_list, var("group"))),
-        repeat(k, scan),
-        change_var("group", 1),
-    )
+            append(out, var("acc") if values else sub(var("best"), 1)),
+            change_var("group", 1),
+        )
+    else:
+        taken = ctx.temp_list("topk_taken", extent)
+        scan = (
+            set_var("best", 0),
+            set_var("index", var("base")),
+            set_var("position", 1),
+            repeat(extent, (
+                if_(eq(item(taken, var("position")), 0), (
+                    if_(
+                        # The first untaken position always becomes the best.
+                        eq(var("best"), 0),
+                        (set_var("best", var("position")), set_var("acc", candidate)),
+                    ),
+                    if_(compare(candidate, var("acc")), (
+                        set_var("best", var("position")), set_var("acc", candidate),
+                    )),
+                )),
+                change_var("index", stride),
+                change_var("position", 1),
+            )),
+            replace(taken, var("best"), 1),
+            append(out, var("acc") if values else sub(var("best"), 1)),
+        )
+        body = (
+            clear(taken),
+            repeat(extent, (append(taken, 0),)),
+            set_var("base", item(bases_list, var("group"))),
+            repeat(k, scan),
+            change_var("group", 1),
+        )
     program_body = [clear(out), set_var("group", 1), repeat(groups, body)]
     if stride != 1:
         program_body += [
@@ -356,21 +374,53 @@ def _emit_cached_attention(ctx: KernelContext):
     sink_term = () if sink is None else (
         change_var("denominator", mathop("e ^", sub(sink, var("maximum")))),
     )
-    normalize = (
-        set_var("denominator", 0),
-        set_var("score_index", 1),
-        repeat(tokens, (
-            set_var("score", mathop("e ^", sub(item(scores, var("score_index")), var("maximum")))),
-            replace(scores, var("score_index"), var("score")),
-            change_var("denominator", var("score")),
-            change_var("score_index", 1),
-        )),
-        *sink_term,
-    )
     limit = current_unroll_limit()
     if limit >= 4:
-        tokens4 = mathop("floor", div(tokens, 4))
-        tokens_rem = mod(tokens, 4)
+        for name in ("tokens4", "tokens_rem"):
+            ctx.temp_var(name)
+        tokens4 = var("tokens4")
+        tokens_rem = var("tokens_rem")
+        norm_step = lambda off: (
+            set_var(
+                "score",
+                mathop("e ^", sub(
+                    item(scores, add(var("score_index"), off) if off else var("score_index")),
+                    var("maximum"),
+                )),
+            ),
+            replace(scores, add(var("score_index"), off) if off else var("score_index"), var("score")),
+            change_var("denominator", var("score")),
+        )
+        normalize = (
+            set_var("denominator", 0),
+            set_var("score_index", 1),
+            repeat(tokens4, (
+                *(stmt for off in range(4) for stmt in norm_step(off)),
+                change_var("score_index", 4),
+            )),
+            repeat(tokens_rem, (
+                *norm_step(0),
+                change_var("score_index", 1),
+            )),
+            *sink_term,
+        )
+    else:
+        normalize = (
+            set_var("denominator", 0),
+            set_var("score_index", 1),
+            repeat(tokens, (
+                set_var("score", mathop("e ^", sub(item(scores, var("score_index")), var("maximum")))),
+                replace(scores, var("score_index"), var("score")),
+                change_var("denominator", var("score")),
+                change_var("score_index", 1),
+            )),
+            *sink_term,
+        )
+    if limit >= 4:
+        for name in ("tokens4", "tokens_rem"):
+            ctx.temp_var(name)
+        tokens4 = var("tokens4")
+        tokens_rem = var("tokens_rem")
         single_value_loop = (
             set_var("sum", 0),
             set_var("score_index", 1),
@@ -405,11 +455,10 @@ def _emit_cached_attention(ctx: KernelContext):
             append(out, div(var("sum"), var("denominator"))),
             change_var("feature", 1),
         )
-        groups4, tail_values = divmod(value_width, 4)
-        if groups4:
-            for name in ("sum a", "sum b", "sum c", "sum d", "p0", "p1", "p2", "p3"):
+        def make_grouped_value(group_width: int):
+            sum_names = tuple(f"sum {chr(ord('a') + i)}" for i in range(group_width))
+            for name in (*sum_names, "p0", "p1", "p2", "p3"):
                 ctx.temp_var(name)
-            sum_names = ("sum a", "sum b", "sum c", "sum d")
 
             def v_expr(svar: str, f_off: int):
                 expr = var(svar)
@@ -419,7 +468,7 @@ def _emit_cached_attention(ctx: KernelContext):
                     expr = add(expr, mul(var(f"p{t}"), item(v_cache.list, vi)))
                 return set_var(svar, expr)
 
-            grouped_value_body = (
+            return (
                 *(set_var(name, 0) for name in sum_names),
                 set_var("score_index", 1),
                 set_var("value_index", from_first(
@@ -433,7 +482,7 @@ def _emit_cached_attention(ctx: KernelContext):
                         )
                         for t in range(4)
                     ),
-                    *(v_expr(sum_names[c], c) for c in range(4)),
+                    *(v_expr(sum_names[c], c) for c in range(group_width)),
                     change_var("score_index", 4),
                     change_var("value_index", 4 * value_stride),
                 )),
@@ -444,26 +493,36 @@ def _emit_cached_attention(ctx: KernelContext):
                             sum_names[c],
                             mul(var("p0"), item(v_cache.list, add(var("value_index"), c) if c else var("value_index"))),
                         )
-                        for c in range(4)
+                        for c in range(group_width)
                     ),
                     change_var("score_index", 1),
                     change_var("value_index", value_stride),
                 )),
                 *(append(out, div(var(name), var("denominator"))) for name in sum_names),
-                change_var("feature", 4),
+                change_var("feature", group_width),
             )
-            value_loop = []
-            if groups4 == 1:
-                value_loop.extend(grouped_value_body)
+
+        value_loop = []
+        remaining = value_width
+        if limit >= 8 and remaining >= 8:
+            groups8, remaining = divmod(remaining, 8)
+            grouped8 = make_grouped_value(8)
+            if groups8 == 1:
+                value_loop.extend(grouped8)
             else:
-                value_loop.append(repeat(groups4, grouped_value_body))
-            if tail_values == 1:
-                value_loop.extend(single_value_loop)
-            elif tail_values > 1:
-                value_loop.append(repeat(tail_values, single_value_loop))
-            value_projection = tuple(value_loop)
-        else:
-            value_projection = (repeat(value_width, single_value_loop),)
+                value_loop.append(repeat(groups8, grouped8))
+        if remaining >= 4:
+            groups4, remaining = divmod(remaining, 4)
+            grouped4 = make_grouped_value(4)
+            if groups4 == 1:
+                value_loop.extend(grouped4)
+            else:
+                value_loop.append(repeat(groups4, grouped4))
+        if remaining == 1:
+            value_loop.extend(single_value_loop)
+        elif remaining > 1:
+            value_loop.append(repeat(remaining, single_value_loop))
+        value_projection = tuple(value_loop)
     else:
         value_projection = (repeat(value_width, (
             set_var("sum", 0),
@@ -486,7 +545,6 @@ def _emit_cached_attention(ctx: KernelContext):
         clear(scores),
         # A sink takes part in the maximum, so the shifted exponents stay small.
         set_var("maximum", -1e300 if sink is None else sink),
-        set_var("denominator", 0),
         set_var("key_offset", from_first(
             sub(var("key_head"), var("query_start")), key_stride,
         )),
@@ -524,6 +582,14 @@ def _emit_cached_attention(ctx: KernelContext):
             )),
             set_var("attend_tokens", sub(var("cache_tokens"), var("first_token"))),
         )),
+        *(
+            (
+                set_var("tokens4", mathop("floor", div(tokens, 4))),
+                set_var("tokens_rem", mod(tokens, 4)),
+            )
+            if limit >= 4
+            else ()
+        ),
         *(() if slopes is None and sinks is None else (set_var("head_number", 1),)),
         set_var("query_start", 1),
         set_var("key_head", add(base, 1)),

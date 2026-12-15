@@ -441,10 +441,11 @@ def item_checks(
         return ()
     status = status or STATUS_VARIABLE
     index = "_cattorch check index"
+    value_name = "_cattorch check value"
     invalid = (set_var(status, invalid_item(list_name)),)
     statements = []
     for read in lists or (list_name,):
-        value = item(read, var(index))
+        value = var(value_name)
         checks: tuple = ()
         if kind == NUMBERS:
             # Text, an empty item and NaN aren't equal to themselves plus 0.
@@ -467,7 +468,9 @@ def item_checks(
                 # Negative exactly when the index is outside low to high - 1.
                 below = value if low == 0 else sub(value, low)
                 checks += (if_(lt(mul(below, sub(high - 1, value)), 0), invalid),)
-        statements.append(for_each(index, length(read), checks))
+        statements.append(for_each(
+            index, length(read), (set_var(value_name, item(read, var(index))), *checks),
+        ))
     return tuple(statements)
 
 

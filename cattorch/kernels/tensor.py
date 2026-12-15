@@ -179,6 +179,32 @@ def _emit_transpose(ctx: KernelContext):
     permutation = _permutation(ctx, len(source.shape))
     index = ctx.temp_var("index")
     out = ctx.output.list
+    trailing = 0
+    while trailing < len(permutation) and permutation[len(permutation) - 1 - trailing] == len(permutation) - 1 - trailing:
+        trailing += 1
+    block_size = math.prod(source.shape[len(permutation) - trailing:]) if trailing else 1
+    if source.dynamic_axis is None and block_size >= 4 and (source.numel // block_size) <= SCRATCH_LIST_LIMIT:
+        outer_shape = source.shape[:len(permutation) - trailing]
+        outer_perm = permutation[:len(permutation) - trailing]
+        outer_count = source.numel // block_size
+        order = torch.arange(outer_count).reshape(outer_shape).permute(outer_perm).flatten()
+        table = ctx.static_list("_transpose_input_order", (order * block_size + 1).tolist())
+        src_index = ctx.temp_var("transpose_src")
+        block_copy = _unrolled_copy_statements(
+            source.list,
+            src_index,
+            block_size,
+            destination=out,
+        )
+        return (
+            clear(out),
+            set_var(index, 1),
+            repeat(outer_count, (
+                set_var(src_index, item(table, var(index))),
+                *block_copy,
+                change_var(index, 1),
+            )),
+        )
     if source.dynamic_axis is None and source.numel <= SCRATCH_LIST_LIMIT:
         order = torch.arange(source.numel).reshape(source.shape).permute(permutation).flatten() + 1
         table = ctx.static_list("_transpose_input_order", order.tolist())

@@ -274,7 +274,8 @@ def _add_prepare_for_save(
     used = used_lists(sprite)
     names += [
         entry[0] for entry in sprite.get("lists", {}).values()
-        if entry[0].startswith("_") and not entry[1] and entry[0] not in inputs
+        if (entry[0].startswith("_") or entry[0] in {"cattorch f32 powers", "cattorch f16 powers"})
+        and not entry[1] and entry[0] not in inputs
         and entry[0] not in names and entry[0] in used
     ]
     initialized = interface.INITIALIZED_VARIABLE
@@ -357,7 +358,7 @@ def _add_input_checks(sprite: dict, checks: Sequence[Sequence], lists: Sequence[
     _rename_procedure(sprite, interface.FORWARD, _CHECKED_FORWARD)
     wrapper = Program(
         "checked_forward",
-        variables=(STATUS_VARIABLE, "_cattorch check index", _EPOCH),
+        variables=(STATUS_VARIABLE, "_cattorch check index", "_cattorch check value", _EPOCH),
         lists=tuple(dict.fromkeys(lists)),
         body=(
             set_var(STATUS_VARIABLE, interface.OK),

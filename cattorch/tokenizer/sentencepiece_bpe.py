@@ -396,7 +396,6 @@ class SentencePieceBPETokenizer(_TokenizerBase):
             "_sp token id",
         )
         lists = (
-            "tokens",
             "token_ids",
             _TOKENIZED,
             "_sp split",
@@ -407,7 +406,6 @@ class SentencePieceBPETokenizer(_TokenizerBase):
             "_sp merge ids",
         )
         list_values = {
-            "tokens": pieces,
             "token_ids": [],
             _TOKENIZED: [],
             "_sp split": [],

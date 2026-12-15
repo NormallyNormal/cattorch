@@ -78,20 +78,53 @@ def _top_k_decision(rank: int, top_k: int):
     )
 
 
-def _build_top_k_program(top_k: int, *, logits: str = "output"):
-    """Select sorted top-k logits in one pass without mutating ``logits``."""
-    initialize = _top_k_placeholders(top_k)
+def _build_scalar_top_k_program(logits: str = "output"):
+    """Select the single top logit in scalar variables without list shifts."""
     return Program(
-        "generation_top_k",
-        variables=("top k index", "top k current"),
+        "generation_top_k_one",
+        variables=("top k index", "top k current", "top k threshold", "top k id"),
         lists=(logits, _TOP_K_VALUES, _TOP_K_IDS),
         body=(
-            *initialize,
+            clear(_TOP_K_VALUES),
+            clear(_TOP_K_IDS),
+            set_var("top k threshold", _TOP_K_EMPTY),
+            set_var("top k id", -1),
             for_each("top k index", length(logits), (
                 set_var("top k current", item(logits, var("top k index"))),
                 if_(
-                    gt(var("top k current"), item(_TOP_K_VALUES, top_k)),
-                    _top_k_decision(1, top_k),
+                    gt(var("top k current"), var("top k threshold")),
+                    (
+                        set_var("top k threshold", var("top k current")),
+                        set_var("top k id", sub(var("top k index"), 1)),
+                    ),
+                ),
+            )),
+            append(_TOP_K_VALUES, var("top k threshold")),
+            append(_TOP_K_IDS, var("top k id")),
+        ),
+    )
+
+
+def _build_top_k_program(top_k: int, *, logits: str = "output"):
+    """Select sorted top-k logits in one pass without mutating ``logits``."""
+    if top_k == 1:
+        return _build_scalar_top_k_program(logits=logits)
+    initialize = _top_k_placeholders(top_k)
+    return Program(
+        "generation_top_k",
+        variables=("top k index", "top k current", "top k threshold"),
+        lists=(logits, _TOP_K_VALUES, _TOP_K_IDS),
+        body=(
+            *initialize,
+            set_var("top k threshold", _TOP_K_EMPTY),
+            for_each("top k index", length(logits), (
+                set_var("top k current", item(logits, var("top k index"))),
+                if_(
+                    gt(var("top k current"), var("top k threshold")),
+                    (
+                        *_top_k_decision(1, top_k),
+                        set_var("top k threshold", item(_TOP_K_VALUES, top_k)),
+                    ),
                 ),
             )),
         ),
@@ -100,20 +133,23 @@ def _build_top_k_program(top_k: int, *, logits: str = "output"):
 
 def _build_compact_top_k_program(top_k: int, *, logits: str = "output"):
     """Select top-k with constant-size dynamic insertion loops."""
+    if top_k == 1:
+        return _build_scalar_top_k_program(logits=logits)
     initialize = _top_k_placeholders(top_k)
     return Program(
         "generation_top_k_compact",
         variables=(
-            "top k index", "top k current", "top k rank",
+            "top k index", "top k current", "top k threshold", "top k rank",
             "top k shift",
         ),
         lists=(logits, _TOP_K_VALUES, _TOP_K_IDS),
         body=(
             *initialize,
+            set_var("top k threshold", _TOP_K_EMPTY),
             for_each("top k index", length(logits), (
                 set_var("top k current", item(logits, var("top k index"))),
                 if_(
-                    gt(var("top k current"), item(_TOP_K_VALUES, top_k)),
+                    gt(var("top k current"), var("top k threshold")),
                     (
                         set_var("top k rank", 1),
                         repeat_until(
@@ -148,6 +184,7 @@ def _build_compact_top_k_program(top_k: int, *, logits: str = "output"):
                             var("top k rank"),
                             sub(var("top k index"), 1),
                         ),
+                        set_var("top k threshold", item(_TOP_K_VALUES, top_k)),
                     ),
                 ),
             )),
@@ -304,7 +341,7 @@ def _add_generation_blocks(
     decode = Program(
         "generation_decode",
         variables=(
-            *lifecycle_variables, "_cattorch check index",
+            *lifecycle_variables, "_cattorch check index", "_cattorch check value",
             *((interface.PROJECT_OUTPUT,) if hidden_prefill else ()),
         ),
         lists=(tokens, step_tokens, *lifecycle_lists),
@@ -346,7 +383,7 @@ def _add_generation_blocks(
     prefill = Program(
         "generation_prefill",
         variables=(
-            "prefill index", "_cattorch check index", *lifecycle_variables,
+            "prefill index", "_cattorch check index", "_cattorch check value", *lifecycle_variables,
             *((interface.PROJECT_OUTPUT,) if hidden_prefill else ()),
         ),
         lists=(tokens, buffer, step_tokens, *lifecycle_lists),

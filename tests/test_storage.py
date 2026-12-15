@@ -346,15 +346,15 @@ def test_compressed_static_shard_limits_cover_values_and_scales():
     tensors = {
         "f32": torch.ones(50_001),
         "f16": torch.ones(100_001),
-        "int": torch.ones(200_000, 1),
+        "int": torch.full((200_000, 1), 127.0),
     }
     assert _static_storage_shard_limits(tensors, StorageConfig()) == {
-        "W_f32": 50_000, "W_f16": 50_000, "W_int": 50_000,
+        "W_f32": 200_000, "W_f16": 200_000, "W_int": 200_000,
     }
     assert _static_storage_shard_limits(
         tensors,
         StorageConfig(precision="float16"),
-    ) == {"W_f32": 100_000, "W_f16": 100_000, "W_int": 100_000}
+    ) == {"W_f32": 200_000, "W_f16": 200_000, "W_int": 200_000}
     for scales, limit in (("float32", 50_000), ("float16", 100_000)):
         storage = quantized_storage(StorageConfig(), QuantizationConfig(
             bits=8, group_size=1, min_quantized_values=1, scale_precision=scales,
@@ -362,12 +362,13 @@ def test_compressed_static_shard_limits_cover_values_and_scales():
         assert _static_storage_shard_limits({"int": tensors["int"]}, storage) == {"W_int": limit}
 
 
-def test_default_float32_export_shards_for_temporary_decode_limit(tmp_path):
+def test_default_float32_export_chunks_decode_without_premature_sharding(tmp_path):
     torch.manual_seed(81)
     model = torch.nn.Linear(256, 256, bias=False).eval()
+    x = torch.randn(1, 256)
     result = transpile(
         model,
-        torch.randn(1, 256),
+        x,
         tmp_path / "large-f32",
         codegen=CodegenConfig(unrolling="compact", id_namespace=""),
     )
@@ -375,15 +376,55 @@ def test_default_float32_export_shards_for_temporary_decode_limit(tmp_path):
     emulator = SpriteEmulator(sprite)
     emulator.run_procedure("cattorch init")
 
-    weight_lengths = [
-        len(emulator.lists[name])
+    weight_lists = [
+        emulator.lists[name]
         for name in emulator._list_name_to_ids
         if name.startswith("_W_")
     ]
-    # Float32 storage caps a list at 50,000 values: the Linear kernel cuts
-    # the weight at whole four-row groups below that, not mid-row.
-    assert weight_lengths == [49_152, 16_384]
-    assert sum(weight_lengths) == model.weight.numel()
+    # Chunked Base92 decoding keeps float32 weights unsharded up to 200,000 items
+    # even though 65,536 float32 values need 262,144 temporary decoded bytes.
+    assert [len(values) for values in weight_lists] == [model.weight.numel()]
+    emulator.lists["input"] = x.flatten().tolist()
+    emulator.run_procedure("cattorch forward")
+    expected = model(x).detach().reshape(-1)
+    actual = torch.tensor(emulator.lists["output"], dtype=expected.dtype)
+    assert len(actual) == len(expected)
+    assert torch.allclose(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float16"])
+def test_chunked_float_unpack_supports_weights_above_byte_limit(
+    tmp_path, small_list_limit, precision,
+):
+    small_list_limit(260)
+    torch.manual_seed(82)
+    in_features = 10 if precision == "float32" else 20
+    out_features = 8
+    model = torch.nn.Linear(in_features, out_features, bias=False).eval()
+    x = torch.randn(1, in_features)
+    result = transpile(
+        model,
+        x,
+        tmp_path / f"chunked-{precision}",
+        storage=StorageConfig(precision=precision),
+        codegen=CodegenConfig(unrolling="compact", id_namespace=""),
+    )
+    sprite = load_sprite(result.path)
+    emulator = SpriteEmulator(sprite)
+    emulator.run_procedure("cattorch init")
+
+    weight_lists = [
+        emulator.lists[name]
+        for name in emulator._list_name_to_ids
+        if name.startswith("_W_")
+    ]
+    assert [len(values) for values in weight_lists] == [model.weight.numel()]
+    emulator.lists["input"] = x.flatten().tolist()
+    emulator.run_procedure("cattorch forward")
+    expected = model(x).detach().reshape(-1)
+    actual = torch.tensor(emulator.lists["output"], dtype=expected.dtype)
+    atol = 1e-4 if precision == "float32" else 2e-2
+    assert torch.allclose(actual, expected, atol=atol, rtol=atol)
 
 
 def test_quantization_scale_rounding_handles_underflow_and_rejects_overflow():

@@ -112,6 +112,10 @@ class _ConvolutionLayout:
             self.input_width + 2 * padding_width - dilation_width * (kernel_width - 1) - 1
         ) // stride_width + 1
         self.input_plane = self.input_height * self.input_width
+        self.kernel_height = kernel_height
+        self.kernel_width = kernel_width
+        self.dilation_height = dilation_height
+        self.dilation_width = dilation_width
         self.kernel_plane = kernel_height * kernel_width
         self.output_spatial = output_height * output_width
 
@@ -182,6 +186,11 @@ def _emit_convolution(ctx: KernelContext):
     limit = current_unroll_limit()
     kp = layout.kernel_plane
     all_full = bool(layout.map_counts) and all(count == kp for count in layout.map_counts)
+    full_rel_offsets = tuple(
+        kr * layout.dilation_height * layout.input_width + kc * layout.dilation_width
+        for kr in range(layout.kernel_height)
+        for kc in range(layout.kernel_width)
+    )
     if (
         layout.sparse is None
         and limit >= 4
@@ -200,7 +209,12 @@ def _emit_convolution(ctx: KernelContext):
         in_loads = tuple(
             set_var(
                 tap_names[t],
-                item(source, add(var("input_base"), item(input_offsets, add(var("map_index"), t) if t else var("map_index")))),
+                item(
+                    source,
+                    add(var("input_base"), full_rel_offsets[t])
+                    if full_rel_offsets[t]
+                    else var("input_base"),
+                ),
             )
             for t in range(kp)
         )
@@ -215,9 +229,9 @@ def _emit_convolution(ctx: KernelContext):
             return set_var(svar, expr)
 
         full_body = (
+            change_var("input_base", item(input_offsets, var("map_start"))),
             set_var("weight_index", var("output_weight_start")),
             repeat(layout.group_channels, (
-                set_var("map_index", var("map_start")),
                 *in_loads,
                 *(acc_row(sum_names[c], c) for c in range(group_size)),
                 change_var("input_base", layout.input_plane),
@@ -318,35 +332,53 @@ def _emit_convolution(ctx: KernelContext):
             repeat(layout.batches, batch_body),
         )
 
-    if limit >= 4 and kp >= 2:
-        taps_batch = min(limit, kp, 8)
-        taps_chunks, taps_rem = divmod(kp, taps_batch)
-        sequential_taps = _batched_sum_statements(
-            kp,
-            lambda offset: mul(
-                item(source, add(var("input_base"), item(input_offsets, add(var("map_index"), offset) if offset else var("map_index")))),
-                item(weight, add(var("weight_index"), offset) if offset else var("weight_index")),
-            ),
-            accumulator="sum",
-            advances=lambda step: (change_var("map_index", step), change_var("weight_index", step)),
-            batch=taps_batch,
-        )
-        if layout.sparse is None and layout.group_channels > 1:
-            if taps_chunks == 1 and taps_rem == 0:
-                sequential_taps = (*sequential_taps, change_var("weight_index", kp))
-            elif taps_rem:
-                sequential_taps = (*sequential_taps, change_var("weight_index", taps_rem))
-    else:
+    def build_sequential_taps(*, direct_offsets: bool):
+        def tap_input(offset: int):
+            if direct_offsets:
+                rel = full_rel_offsets[offset]
+                return item(source, add(var("input_base"), rel) if rel else var("input_base"))
+            return item(
+                source,
+                add(var("input_base"), item(input_offsets, add(var("map_index"), offset) if offset else var("map_index"))),
+            )
+
+        if direct_offsets:
+            batch = min(limit, kp, 8)
+            groups = []
+            for start in range(0, kp, batch):
+                end = min(start + batch, kp)
+                expr = var("sum")
+                for offset in range(start, end):
+                    w_pos = add(var("weight_index"), offset) if offset else var("weight_index")
+                    expr = add(expr, mul(tap_input(offset), item(weight, w_pos)))
+                groups.append(set_var("sum", expr))
+            if layout.group_channels > 1:
+                groups.append(change_var("weight_index", kp))
+            return tuple(groups)
+
+        if limit >= 4 and kp >= 2:
+            taps_batch = min(limit, kp, 8)
+            return _batched_sum_statements(
+                kp,
+                lambda offset: mul(
+                    tap_input(offset),
+                    item(weight, add(var("weight_index"), offset) if offset else var("weight_index")),
+                ),
+                accumulator="sum",
+                advances=lambda step: (change_var("map_index", step), change_var("weight_index", step)),
+                batch=taps_batch,
+            )
         sequential_step = (
             change_var("sum", mul(mapped_input, item(weight, var("weight_index")))),
             change_var("map_index", 1),
             change_var("weight_index", 1),
         )
         chunks, remainder = divmod(kp, 4)
-        sequential_taps = ()
+        taps = ()
         if chunks:
-            sequential_taps += (repeat(chunks, sequential_step * 4),)
-        sequential_taps += sequential_step * remainder
+            taps += (repeat(chunks, sequential_step * 4),)
+        return taps + sequential_step * remainder
+
     clipped_taps = repeat(var("valid_count"), (
         change_var("sum", mapped_product),
         change_var("map_index", 1),
@@ -354,12 +386,18 @@ def _emit_convolution(ctx: KernelContext):
 
     # The first input of the output channel's group.
     group_input_start = var("batch_input_start") if layout.groups == 1 else var("group_start")
+    use_direct_full = layout.sparse is None and ((limit >= 4 and 2 <= kp <= 15) or kp == 1)
     if layout.sparse is None:
+        full_taps = build_sequential_taps(direct_offsets=use_direct_full)
         full_kernel = (
+            (change_var("input_base", item(input_offsets, var("map_start"))),)
+            if use_direct_full
+            else ()
+        ) + (
             set_var("weight_index", var("output_weight_start")),
             repeat(layout.group_channels, (
-                set_var("map_index", var("map_start")),
-                *sequential_taps,
+                *(() if use_direct_full else (set_var("map_index", var("map_start")),)),
+                *full_taps,
                 change_var("input_base", layout.input_plane),
             )),
         )
@@ -395,7 +433,7 @@ def _emit_convolution(ctx: KernelContext):
                     change_var("active_map_index", 1),
                 )),
             )
-        full_kernel = active_kernel("weight_index", sequential_taps)
+        full_kernel = active_kernel("weight_index", build_sequential_taps(direct_offsets=False))
         clipped_kernel = active_kernel("weight_base", (clipped_taps,))
         output_setup = [
             set_var("active_start", item(active_starts, var("bias_index"))),
