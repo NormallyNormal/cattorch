@@ -2108,3 +2108,25 @@ def test_static_program_outputs_omit_redundant_length_checks(tmp_path):
     assert literals.count("wrong number of items: prog_checks static out") == 0
     assert literals.count("wrong number of items: prog_checks state buf") == 1
     assert literals.count("wrong number of items: prog_checks dynamic dyn_out") == 1
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_rope_shares_index_map_when_cos_sin_shapes_match(tmp_path, half):
+    import cattorch  # noqa: F401 - registers torch.ops.cattorch
+
+    op = torch.ops.cattorch.rotary_half if half else torch.ops.cattorch.rotary_embedding
+
+    class NonSuffixRoPE(nn.Module):
+        def forward(self, value, cos, sin):
+            return op(value, cos, sin)
+
+    torch.manual_seed(97)
+    # Broadcast across dim -2 (not a suffix), so _broadcast_index emits an index table.
+    value = torch.randn(1, 3, 2, 8)
+    angles = torch.randn(1, 3, 1, 8)
+    cos, sin = torch.cos(angles), torch.sin(angles)
+    result = transpile(NonSuffixRoPE().eval(), (value, cos, sin), str(tmp_path / f"rope_{half}"))
+    assert verify(NonSuffixRoPE().eval(), (value, cos, sin), result, atol=1e-5).passed
+    list_names = {str(entry[0]) for entry in load_sprite(result.path)["lists"].values()}
+    assert sum("_rope index map" in name for name in list_names) == 1
+    assert not any("_rope cos map" in name or "_rope sin map" in name for name in list_names)

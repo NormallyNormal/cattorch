@@ -42,19 +42,21 @@ To compare settings, time them in Scratch; see
 
 ## Optional compaction
 
-All three options are off by default.
+Redundant `"shadow": false` block defaults (preserving `procedures_prototype`)
+are always omitted by default because Scratch VM preserves the omission on save;
+`compact_internal_names` and `layer_sharing` are off by default (`compact_schema`
+is deprecated and stops working in 2.0).
 
 - `compact_internal_names=True` shortens the names of internal variables,
   lists, and custom blocks. The documented input, output, and lifecycle names
   don't change.
-- `compact_schema=True` leaves redundant fields out of the saved block data.
 - `layer_sharing=True` generates one copy of the code for repeated layers
   and calls it once per layer, with each layer's weights. See
   [layer sharing](#layer-sharing).
 
-Schema compaction and layer sharing are tested less widely than the
-defaults. After enabling either, run `verify` and check that the project
-imports, edits, runs, and saves in your Scratch client.
+Layer sharing is tested less widely than the defaults. After enabling it, run
+`verify` and check that the project imports, edits, runs, and saves in your
+Scratch client.
 
 ### Layer sharing
 

@@ -189,7 +189,7 @@ def test_finalizer_repairs_costume_menu_shadow_for_editor(tmp_path):
     finalize_sprite(
         sprite,
         path,
-        codegen=CodegenConfig(id_namespace="", compact_schema=True),
+        codegen=CodegenConfig(id_namespace=""),
     )
     finalized = load_sprite(path)
     switch = next(
@@ -245,7 +245,6 @@ def test_internal_name_compaction_preserves_public_interface(tmp_path):
         path,
         codegen=CodegenConfig(
             id_namespace="", compact_internal_names=True,
-            compact_schema=True,
         ),
     )
     sprite = load_sprite(path.with_suffix(".sprite3"))
@@ -680,3 +679,29 @@ def test_slot_merges_leave_the_other_blocks_as_a_full_remap_would(tmp_path, monk
         tmp_path / "generation",
     )
     assert checked
+
+
+def test_default_codegen_compacts_shadow_and_deprecates_compact_schema(tmp_path):
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.ReLU(), torch.nn.Linear(16, 8)).eval()
+    example = torch.randn(2, 16)
+    default_res = transpile(
+        model, example, tmp_path / "default",
+        codegen=CodegenConfig(id_namespace="a-_"),
+    )
+    with pytest.warns(DeprecationWarning, match="compact_schema"):
+        true_cg = CodegenConfig(id_namespace="a-_", compact_schema=True)
+    with pytest.warns(DeprecationWarning, match="compact_schema"):
+        false_cg = CodegenConfig(id_namespace="a-_", compact_schema=False)
+    assert true_cg.compact_schema is True
+    full_res = transpile(model, example, tmp_path / "full", codegen=false_cg)
+    assert default_res.expanded_json_bytes < full_res.expanded_json_bytes
+    assert all(
+        block.get("shadow") is True or "shadow" not in block
+        for block in load_sprite(default_res.path)["blocks"].values()
+        if isinstance(block, dict) and block.get("opcode") != "procedures_prototype"
+    )
+    assert any(
+        isinstance(block, dict) and block.get("shadow") is False
+        for block in load_sprite(full_res.path)["blocks"].values()
+    )

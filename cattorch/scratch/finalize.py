@@ -172,21 +172,17 @@ def _compact_internal_display_names(
 
 
 def _trim_safe_schema_defaults(sprite: dict) -> None:
-    """Drop defaults accepted and preserved by the official Scratch VM."""
+    """Drop defaults accepted and preserved across save by the official Scratch VM."""
     for block in sprite.get("blocks", {}).values():
         if not isinstance(block, dict):
             continue
+        # scratch-vm's serializeBlock re-adds inputs, fields, and topLevel=false,
+        # whereas omitting shadow=false persists through vm.toJSON() on save.
         if (
             block.get("shadow") is False
             and block.get("opcode") != "procedures_prototype"
         ):
             block.pop("shadow", None)
-        if block.get("topLevel") is False:
-            block.pop("topLevel", None)
-        if block.get("fields") == {}:
-            block.pop("fields", None)
-        if block.get("inputs") == {}:
-            block.pop("inputs", None)
 
 
 def finalize_sprite(
@@ -244,7 +240,7 @@ def finalize_sprite(
         sprite, sprite_name, public_data_names=public_data_names,
         public_procedures=public_procedures,
     )
-    if codegen.compact_schema:
+    if codegen.compact_schema is not False:
         _trim_safe_schema_defaults(sprite)
 
     # Derive a unique asset ID for this sprite's costume

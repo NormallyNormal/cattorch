@@ -309,7 +309,7 @@ for _label, _codegen in {
     "unrolling_speed": CodegenConfig(id_namespace="hsh", unrolling="speed"),
     "unrolling_compact": CodegenConfig(id_namespace="hsh", unrolling="compact"),
     "compact_names_schema": CodegenConfig(
-        id_namespace="", compact_internal_names=True, compact_schema=True,
+        id_namespace="", compact_internal_names=True,
     ),
     "small_json_budget": CodegenConfig(id_namespace="a-_", target_json_bytes=20_000),
     "random_namespace": None,
@@ -796,7 +796,7 @@ _generation(
 _generation(
     "generation/layer_sharing_compact", _nano(layers=3), GenerationProgram(max_context=8),
     codegen=CodegenConfig(
-        id_namespace="hsh", layer_sharing=True, compact_internal_names=True, compact_schema=True,
+        id_namespace="hsh", layer_sharing=True, compact_internal_names=True,
     ),
 )
 _generation("generation/rope_grouped_query", shared_models.RopeLM, GenerationProgram(max_context=8))

@@ -844,7 +844,7 @@ def transpile_program(
         sub_codegen = replace(
             codegen,
             compact_internal_names=False,
-            compact_schema=False,
+            compact_schema=None,
             id_namespace=None,
         )
         hidden = frozenset(

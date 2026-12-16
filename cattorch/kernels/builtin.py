@@ -66,6 +66,30 @@ def _validate_rotary_embedding(ctx: KernelContext) -> str | None:
     return None
 
 
+def _rotary_trig_indices(
+    ctx: KernelContext,
+    cosine,
+    sine,
+    output_shape: tuple[int, ...],
+    first_index,
+    second_index,
+):
+    """Build cosine/sine index expressions and share one table when shapes match."""
+    same_shape = tuple(cosine.shape) == tuple(sine.shape)
+    shared_table = False
+    indices = {}
+    for name, tensor in (("cos", cosine), ("sin", sine)):
+        map_name = "_rope index map" if same_shape else f"_rope {name} map"
+        low, low_table = _broadcast_index(tensor.shape, output_shape, map_name, first_index)
+        high, high_table = _broadcast_index(tensor.shape, output_shape, map_name, second_index)
+        table = low_table if low_table is not None else high_table
+        if table is not None and not (same_shape and shared_table):
+            ctx.static_list(map_name, table)
+            shared_table = same_shape
+        indices[name] = (low, high)
+    return indices["cos"], indices["sin"]
+
+
 def _emit_rotary_embedding(ctx: KernelContext):
     """Fused exact pairwise rotary embedding application."""
     value, cosine, sine = ctx.inputs["value"], ctx.inputs["cosine"], ctx.inputs["sine"]
@@ -76,26 +100,13 @@ def _emit_rotary_embedding(ctx: KernelContext):
     out = ctx.output.list
     even = var(index)
     odd = add(var(index), 1)
-    cos_even, cos_even_map = _broadcast_index(
-        cosine.shape, output_shape, "_rope cos map", even,
+    (cos_even, cos_odd), (sin_even, sin_odd) = _rotary_trig_indices(
+        ctx, cosine, sine, output_shape, even, odd,
     )
-    cos_odd, cos_odd_map = _broadcast_index(
-        cosine.shape, output_shape, "_rope cos map", odd,
-    )
-    sin_even, sin_even_map = _broadcast_index(
-        sine.shape, output_shape, "_rope sin map", even,
-    )
-    sin_odd, sin_odd_map = _broadcast_index(
-        sine.shape, output_shape, "_rope sin map", odd,
-    )
-    if cos_even_map is not None or cos_odd_map is not None:
-        ctx.static_list("_rope cos map", cos_even_map or cos_odd_map)
-    if sin_even_map is not None or sin_odd_map is not None:
-        ctx.static_list("_rope sin map", sin_even_map or sin_odd_map)
     pair = (
-        append(out, add(
+        append(out, sub(
             mul(item(value.list, even), item(cosine.list, cos_even)),
-            mul(mul(-1, item(value.list, odd)), item(sine.list, sin_even)),
+            mul(item(value.list, odd), item(sine.list, sin_even)),
         )),
         append(out, add(
             mul(item(value.list, odd), item(cosine.list, cos_odd)),
@@ -127,15 +138,9 @@ def _emit_rotary_half(ctx: KernelContext):
     out = ctx.output.list
     first = var(index)
     second = add(var(index), half)
-    indices = {}
-    for name, tensor in (("cos", cosine), ("sin", sine)):
-        map_name = f"_rope {name} map"
-        low, table = _broadcast_index(tensor.shape, output_shape, map_name, first)
-        high, _ = _broadcast_index(tensor.shape, output_shape, map_name, second)
-        if table is not None:
-            ctx.static_list(map_name, table)
-        indices[name] = (low, high)
-    (cos_low, cos_high), (sin_low, sin_high) = indices["cos"], indices["sin"]
+    (cos_low, cos_high), (sin_low, sin_high) = _rotary_trig_indices(
+        ctx, cosine, sine, output_shape, first, second,
+    )
     low_half = _static_unrolled_repeat(half, (
         append(out, sub(
             mul(item(value.list, first), item(cosine.list, cos_low)),

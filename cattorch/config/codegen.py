@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from cattorch.errors import warn
+
 
 _ID_NAMESPACE_RE = re.compile(r"[A-Za-z0-9_-]*\Z")
 
@@ -29,9 +31,10 @@ class CodegenConfig:
     display names. Public model/tokenizer interfaces keep their documented
     names so other sprites can continue to call and inspect them.
 
-    ``compact_schema`` drops redundant false-valued block fields. It is off
-    by default because it is tested less widely in browser import, edit,
-    and save.
+    Redundant ``"shadow": false`` block defaults (for non-prototype blocks) are
+    always omitted because the official Scratch VM preserves that omission on
+    load and save. ``compact_schema`` is deprecated and kept only for backward
+    compatibility (``None`` by default; stops working in 2.0).
 
     ``layer_sharing=True`` factors compatible repeated ``blocks.N`` layers
     into one procedure and banks their weights. Cached generation also
@@ -46,7 +49,7 @@ class CodegenConfig:
     unrolling: Literal["auto", "compact", "speed"] = "auto"
     id_namespace: str | None = None
     compact_internal_names: bool = False
-    compact_schema: bool = False
+    compact_schema: bool | None = None
     layer_sharing: bool = False
 
     def __post_init__(self) -> None:
@@ -76,8 +79,16 @@ class CodegenConfig:
                 )
         if not isinstance(self.compact_internal_names, bool):
             raise TypeError("compact_internal_names must be a bool")
-        if not isinstance(self.compact_schema, bool):
-            raise TypeError("compact_schema must be a bool")
+        if self.compact_schema is not None:
+            if not isinstance(self.compact_schema, bool):
+                raise TypeError("compact_schema must be a bool or None")
+            warn(
+                "CodegenConfig(compact_schema=...) is deprecated because safe "
+                "schema trimming is now always enabled; remove compact_schema= "
+                "(it stops working in 2.0).",
+                DeprecationWarning,
+                stacklevel=3,
+            )
         if not isinstance(self.layer_sharing, bool):
             raise TypeError("layer_sharing must be a bool")
 
