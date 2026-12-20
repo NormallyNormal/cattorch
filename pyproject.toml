@@ -29,7 +29,7 @@ dependencies = [
 
 [project.optional-dependencies]
 tokenizers = ["tokenizers", "transformers", "sentencepiece"]
-dev = ["pytest", "pytest-xdist", "expecttest", "ruff", "mypy", "transformers", "tokenizers", "sentencepiece", "twine"]
+dev = ["hypothesis", "pytest", "pytest-xdist", "expecttest", "ruff", "mypy", "transformers", "tokenizers", "sentencepiece", "twine"]
 
 [project.urls]
 Repository = "https://github.com/NormallyNormal/cattorch"

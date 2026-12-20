@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from cattorch.kernels import numerics
 from cattorch.kernels.api import Kernel, KernelContext
 from cattorch.scratch.dsl import (
     add,
@@ -14,6 +15,7 @@ from cattorch.scratch.dsl import (
     div,
     gt,
     if_,
+    if_else,
     item,
     length,
     mathop,
@@ -133,11 +135,12 @@ def _emit_softmax(ctx: KernelContext, *, log: bool = False):
             set_var(maximum, item(layout.source.list, var(index))),
             *maximum_scan,
             set_var(index, start),
-            set_var(total, 0),
-            *sum_scan,
-            *after_sum,
-            set_var(index, start),
-            *write_scan,
+            if_else(numerics.finite(var(maximum)), (
+                set_var(total, 0), *sum_scan, *after_sum,
+                set_var(index, start), *write_scan,
+            ), (repeat(size, (
+                layout.write(out, index, numerics.nan()), change_var(index, stride),
+            )),)),
         )
     return layout.group_loop(ctx, out, body)
 
@@ -303,8 +306,9 @@ def _emit_layer_norm(ctx: KernelContext):
         ))
         rewind = (change_var(index, -size),)
     out_pass = _layer_norm_output_pass(norm, out, index, feature, var(mean), var(inv_std), limit)
+    check, out_pass = numerics.normalized_write(ctx, norm, index, out, out_pass, reject_inf=True)
     return (
-        clear(out),
+        clear(out), check,
         set_var(index, 1),
         repeat(norm.groups, (
             set_var(mean, 0),
@@ -386,8 +390,21 @@ def _emit_rms_norm(ctx: KernelContext):
             change_var(feature, 1),
         ))
         rewind = (change_var(index, -size),)
+    inf_pass = (
+        repeat(size, (
+            if_else(
+                numerics.finite(current),
+                (append(out, mul(0, weight)),),
+                (append(out, numerics.nan()),),
+            ),
+            change_var(index, 1),
+            *((change_var(feature, 1),) if norm.weight else ()),
+        )),
+    )
+    out_pass = (if_else(numerics.finite(var(rms)), tuple(out_pass), inf_pass),)
+    check, out_pass = numerics.normalized_write(ctx, norm, index, out, out_pass)
     return (
-        clear(out),
+        clear(out), check,
         set_var(index, 1),
         repeat(norm.groups, (
             set_var(total, 0),

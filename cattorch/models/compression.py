@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections import Counter
 import logging
 import math
 
@@ -37,6 +38,13 @@ def _selected_rank(
     return rank
 
 
+def _svd(matrix: torch.Tensor):
+    # CPU SVD needs at least float32. copy_ casts back to the layer dtype.
+    if matrix.dtype in (torch.float16, torch.bfloat16):
+        matrix = matrix.float()
+    return torch.linalg.svd(matrix, full_matrices=False)
+
+
 def _factor_linear(module: nn.Linear, rank: int) -> nn.Sequential | None:
     original_macs = module.in_features * module.out_features
     factor_macs = rank * (module.in_features + module.out_features)
@@ -47,7 +55,7 @@ def _factor_linear(module: nn.Linear, rank: int) -> nn.Sequential | None:
         "dtype": module.weight.dtype,
     }
     with torch.no_grad():
-        u, singular, vh = torch.linalg.svd(module.weight.detach(), full_matrices=False)
+        u, singular, vh = _svd(module.weight.detach())
         first = nn.Linear(module.in_features, rank, bias=False, **factory_kwargs)
         second = nn.Linear(
             rank, module.out_features, bias=module.bias is not None, **factory_kwargs,
@@ -76,7 +84,7 @@ def _factor_conv(module: nn.Conv1d | nn.Conv2d, rank: int) -> nn.Sequential | No
     }
     with torch.no_grad():
         matrix = module.weight.detach().flatten(1)
-        u, singular, vh = torch.linalg.svd(matrix, full_matrices=False)
+        u, singular, vh = _svd(matrix)
         first = conv_type(
             module.in_channels, rank, module.kernel_size,
             stride=module.stride, padding=module.padding, dilation=module.dilation,
@@ -525,9 +533,13 @@ def prepare_compressed_model(
     # quantization overrides name the model's own parameters through them.
     factorized: list[str] = []
     unchecked = []
+    references = Counter(id(param) for _, param in transformed.named_parameters(remove_duplicate=False))
     for name, module in eligible:
         policy = config.policy_for(name)
         if not policy.enabled:
+            continue
+        if references[id(module.weight)] > 1:
+            warn(f"Skipped compression of {name!r} because its weight is shared")
             continue
         if uses is None:
             if policy.block_pruning:

@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from cattorch.kernels import numerics
 from cattorch.kernels.api import Argument, Kernel, KernelContext, _kernel_instruction
 from cattorch.scratch.dsl import (
     add,
@@ -929,10 +930,12 @@ def _emit_causal_softmax(ctx: KernelContext):
                 *max_scan,
                 set_var("index", var("row_start")),
                 set_var("sum", 0),
-                *sum_scan,
-                set_var("index", var("row_start")),
-                *write_scan,
-                repeat(sub(sequence, var("valid")), (append(out, 0),)),
+                if_else(numerics.finite(var("max")), (
+                    *sum_scan,
+                    set_var("index", var("row_start")),
+                    *write_scan,
+                    repeat(sub(sequence, var("valid")), (append(out, 0),)),
+                ), (repeat(sequence, (append(out, numerics.nan()),)),)),
                 change_var("row_start", sequence),
                 change_var("valid", 1),
             )),

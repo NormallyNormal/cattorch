@@ -6,6 +6,7 @@ import math
 
 
 
+from cattorch.kernels import numerics
 from cattorch.kernels.api import Kernel, KernelContext
 from cattorch.kernels.common import (
     _static_unrolled_repeat,
@@ -361,8 +362,10 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
             set_var("route", 0),
             repeat(top_k, (
                 set_var("expert", 1),
-                set_var("best", "-Infinity"),
-                set_var("selected", 1),
+                # Scratch compares every number, even -Infinity, above
+                # empty text. The first unused expert always wins initially.
+                set_var("best", ""),
+                set_var("selected", 0),
                 repeat(experts, (
                     if_(eq(index_of(route_ids, var("expert")), 0), (
                         if_(gt(item(logits, var("expert")), var("best")), (
@@ -400,19 +403,12 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
                 set_var("sum", 0),
                 *router_loop,
                 append(logits, var("sum")),
-                *(
-                    ()
-                    if (normalize_selected and top_k == 1)
-                    else (
-                        if_(gt(var("sum"), var("maximum")), (
-                            set_var("maximum", var("sum")),
-                        )),
-                    )
-                ),
+                if_(gt(var("sum"), var("maximum")), (set_var("maximum", var("sum")),)),
                 change_var("expert", 1),
             )),
-            *router_softmax,
-            *route_and_execute,
+            if_else(numerics.finite(var("maximum")), (
+                *router_softmax, *route_and_execute,
+            ), (repeat(output_width, (append(out, numerics.nan()),)),)),
             change_var("token", 1),
             change_var("input start", width),
         )),
@@ -475,19 +471,11 @@ def _selected_routes(ctx, routes, weights, top_k, experts):
                             set_var("best", candidate),
                             set_var("selected", var("expert")),
                         ),
-                        (if_else(
-                            not_(eq(candidate, candidate)),
-                            (if_(eq(var("best"), var("best")), (
-                                set_var("best", candidate),
-                                set_var("selected", var("expert")),
-                            )),),
-                            (if_(eq(var("best"), var("best")), (
-                                if_(gt(candidate, var("best")), (
-                                    set_var("best", candidate),
-                                    set_var("selected", var("expert")),
-                                )),
-                            )),),
-                        ),),
+                        # Scratch orders NaNs first and keeps the first tie.
+                        (if_(gt(candidate, var("best")), (
+                            set_var("best", candidate),
+                            set_var("selected", var("expert")),
+                        )),),
                     ),
                 )),
                 change_var("expert", 1),

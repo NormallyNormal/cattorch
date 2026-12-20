@@ -6,7 +6,72 @@ import pytest
 import torch
 import torch.nn as nn
 
-from cattorch import UnsupportedModelError, transpile, verify
+from cattorch import UnsupportedModelError, interface, transpile, verify
+from sprite_helpers import load_emulator
+
+
+@pytest.mark.parametrize("computed", [False, True])
+def test_empty_index_range_rejects_both_endpoints(tmp_path, computed):
+    class Check(nn.Module):
+        def forward(self, ids):
+            index = ids + 1 if computed else ids
+            return torch.ops.cattorch.check_index(index, 0, 0, 0)
+
+    result = transpile(Check().eval(), torch.tensor([0]), tmp_path / "bounds")
+    emulator = load_emulator(result)
+    for index in (0, -1, 1):
+        emulator.lists["input"] = [index - int(computed)]
+        emulator.run_procedure("cattorch forward")
+        assert emulator.variables[interface.STATUS_VARIABLE] == interface.invalid_item("bounds input")
+        assert emulator.lists["output"] == []
+
+
+@pytest.mark.parametrize(("value", "index"), [
+    (torch.tensor(3.), torch.tensor(0)),
+    (torch.tensor(3.), torch.tensor([0, 0])),
+    (torch.tensor([3., 4.]), torch.tensor(1)),
+])
+def test_scalar_gather(tmp_path, value, index):
+    class Gather(nn.Module):
+        def forward(self, x, ids):
+            return torch.gather(x, -1, ids)
+
+    model = Gather().eval()
+    result = transpile(model, (value, index), tmp_path / "gather")
+    assert verify(model, (value, index), result).passed
+    emulator = load_emulator(result)
+    emulator.lists["input"] = value.flatten().tolist()
+    emulator.lists["input_1"] = [value.numel()] * index.numel()
+    emulator.run_procedure("cattorch forward")
+    assert emulator.variables[interface.STATUS_VARIABLE] == interface.invalid_item("gather input_1")
+
+
+def test_scalar_scatter_and_reductions(tmp_path):
+    class Scatter(nn.Module):
+        def forward(self, value, index, source):
+            return (
+                value.scatter(0, index, source),
+                value.scatter_add(-1, index, source),
+                value.scatter_reduce(0, index, source, "mean"),
+            )
+
+    model = Scatter().eval()
+    inputs = (torch.tensor(3.), torch.tensor(0), torch.tensor(4.))
+    result = transpile(model, inputs, tmp_path / "scatter")
+    assert verify(model, inputs, result).passed
+
+
+@pytest.mark.parametrize("k", [0, 1])
+@pytest.mark.parametrize("dim", [-1, 0])
+def test_scalar_topk_keeps_both_scalar_outputs(tmp_path, k, dim):
+    class TopK(nn.Module):
+        def forward(self, x):
+            return x.topk(k, dim=dim)
+
+    model, x = TopK().eval(), torch.tensor(-3.)
+    result = transpile(model, x, tmp_path / "topk")
+    assert verify(model, x, result).passed
+    assert [spec.shape for spec in result.outputs] == [(), ()]
 
 
 class TopKGather(nn.Module):
@@ -169,3 +234,17 @@ def test_embedding_bag_follows_a_variable_number_of_bags(tmp_path):
 def test_unsupported_embedding_bag_options_are_named(tmp_path, options, message):
     with pytest.raises(UnsupportedModelError, match=message):
         transpile(Bags(**options).eval(), INDICES, tmp_path / "bags")
+
+
+@pytest.mark.parametrize("bad", ["abc", "NaN", 1.5, -1, 5])
+def test_integer_and_bounds_checked_together(bad):
+    from cattorch.scratch import dsl
+    from cattorch.scratch.emulator import ScratchEmulator
+
+    value = dsl.var("index")
+    checks = interface._index_checks(value, 0, 5, (dsl.set_var("invalid", 1),))
+    sprite = dsl.Program("check", variables=("index", "invalid"),
+                         variable_values={"index": bad, "invalid": 0}, body=checks).compile()
+    emulator = ScratchEmulator(sprite)
+    emulator.run()
+    assert emulator.variables["invalid"] == 1

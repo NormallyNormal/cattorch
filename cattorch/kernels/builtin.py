@@ -13,6 +13,7 @@ from functools import partial
 import torch
 
 from cattorch import interface
+from cattorch.kernels import numerics
 from cattorch.kernels.api import Kernel, KernelContext
 from cattorch.kernels.generic import _reduction_layout
 from cattorch.kernels.common import (
@@ -176,12 +177,17 @@ def _emit_topk(ctx: KernelContext, *, values: bool):
     source = ctx.inputs["value"]
     shape = source.shape
     k = int(ctx.scalars["k"])
-    dim = int(ctx.scalars["dim"]) % len(shape)
+    dim = int(ctx.scalars["dim"]) % max(len(shape), 1)
     compare = gt if ctx.scalars["largest"] else lt
-    extent = shape[dim]
+    extent = shape[dim] if shape else 1
+    if not 0 <= k <= extent:
+        raise ValueError(f"topk: selected index k out of range (k={k}, extent={extent})")
+    out = ctx.output.list
+    if not shape:
+        # PyTorch returns a scalar even for topk(scalar, k=0).
+        return (clear(out), append(out, item(source.list, 1) if values else 0))
     stride = math.prod(shape[dim + 1:])
     groups = math.prod(shape) // extent if extent else 0
-    out = ctx.output.list
     if k <= 0 or extent <= 0 or groups <= 0:
         return (clear(out),)
     _, _, bases, _ = _reduction_layout(shape, (dim,))
@@ -223,7 +229,7 @@ def _emit_topk(ctx: KernelContext, *, values: bool):
             *((change_var("group", 1),) if groups > 1 else ()),
         )
     else:
-        initial = min(k, extent)
+        initial = k
         rest = extent - initial
         direct_out = groups == 1 and stride == 1
         vals = out if direct_out and values else ctx.temp_list("topk_vals", initial)
@@ -634,7 +640,7 @@ def _emit_cached_attention(ctx: KernelContext):
     head = (
         clear(scores),
         # A sink takes part in the maximum, so the shifted exponents stay small.
-        set_var("maximum", -1e300 if sink is None else sink),
+        set_var("maximum", "-Infinity" if sink is None else sink),
         set_var("key_offset", from_first(
             sub(var("key_head"), var("query_start")), key_stride,
         )),
@@ -647,7 +653,8 @@ def _emit_cached_attention(ctx: KernelContext):
         *score_loop,
         *normalize,
         set_var("feature", 0),
-        *value_projection,
+        if_else(numerics.finite(var("maximum")), tuple(value_projection),
+                (repeat(width, (append(out, numerics.nan()),)),)),
         change_var("query_start", width),
         *(() if slopes is None and sinks is None else (change_var("head_number", 1),)),
         change_var("heads_on_key", 1),
@@ -747,19 +754,23 @@ def _index_bases(index_shape, target_shape, dim: int) -> list[int]:
 
 def _validate_runtime_index(ctx: KernelContext) -> str | None:
     source, index = ctx.inputs["self"], ctx.inputs["index"]
-    if len(index.shape) != len(source.shape):
+    # PyTorch treats a scalar as a length-one vector for indexing.
+    source_shape, index_shape = source.shape or (1,), index.shape or (1,)
+    if len(index_shape) != len(source_shape):
         return "index must have as many dimensions as the input"
-    dim = int(ctx.scalars["dim"]) % max(len(source.shape), 1)
+    dim = int(ctx.scalars["dim"]) % len(source_shape)
     if any(
-        index.shape[axis] > source.shape[axis]
-        for axis in range(len(source.shape)) if axis != dim
+        index_shape[axis] > source_shape[axis]
+        for axis in range(len(source_shape)) if axis != dim
     ):
         return "index may not be larger than the input outside dim"
     src = ctx.inputs.get("src")
-    if src is not None and any(
-        index.shape[axis] > src.shape[axis] for axis in range(len(src.shape))
-    ):
-        return "index may not be larger than src"
+    if src is not None:
+        src_shape = src.shape or (1,)
+        if len(index_shape) != len(src_shape) or any(
+            size > available for size, available in zip(index_shape, src_shape)
+        ):
+            return "index may not be larger than src"
     return None
 
 
@@ -800,8 +811,7 @@ def _emit_check_index(ctx: KernelContext):
     return (
         clear(out),
         for_each(position, length(index.list), (
-            # Negative exactly when the index is outside low to high - 1.
-            if_(lt(mul(sub(value, low), sub(high - 1, value)), 0), (
+            *interface._index_checks(value, low, high, (
                 if_(eq(var(status), interface.OK), (set_var(status, invalid),)),
             )),
             append(out, value),
@@ -812,7 +822,7 @@ def _emit_check_index(ctx: KernelContext):
 def _emit_gather(ctx: KernelContext):
     """``gather`` whose indices are computed at run time: one read per output."""
     source, index = ctx.inputs["self"], ctx.inputs["index"]
-    dim = int(ctx.scalars["dim"]) % len(source.shape)
+    dim = int(ctx.scalars["dim"]) % max(len(source.shape), 1)
     stride = math.prod(source.shape[dim + 1:])
     bases = ctx.static_list("gather_bases", _index_bases(index.shape, source.shape, dim))
     position = ctx.temp_var("index")
@@ -836,7 +846,7 @@ def _emit_scatter_reduce(ctx: KernelContext, *, scalar: bool, default: str | Non
     ``include_self``. A mean also counts the values reaching each position.
     """
     source, index = ctx.inputs["self"], ctx.inputs["index"]
-    dim = int(ctx.scalars["dim"]) % len(source.shape)
+    dim = int(ctx.scalars["dim"]) % max(len(source.shape), 1)
     stride = math.prod(source.shape[dim + 1:])
     reduce = default or ctx.scalars.get("reduce") or "sum"
     include_self = bool(ctx.scalars.get("include_self", True))
@@ -854,7 +864,7 @@ def _emit_scatter_reduce(ctx: KernelContext, *, scalar: bool, default: str | Non
     out = ctx.output.list
     current = item(out, var(target))
     if reduce in {"amax", "amin"}:
-        better = gt if reduce == "amax" else lt
+        better = gt if reduce == "amax" else numerics.smaller
         combine = (if_(better(written, current), (replace(out, var(target), written),)),)
     elif reduce in {"prod", "multiply"}:
         combine = (replace(out, var(target), mul(current, written)),)
@@ -911,7 +921,7 @@ def _emit_scatter_reduce(ctx: KernelContext, *, scalar: bool, default: str | Non
 def _emit_scatter(ctx: KernelContext, *, scalar: bool):
     """``scatter`` whose indices are computed at run time: copy, then write."""
     source, index = ctx.inputs["self"], ctx.inputs["index"]
-    dim = int(ctx.scalars["dim"]) % len(source.shape)
+    dim = int(ctx.scalars["dim"]) % max(len(source.shape), 1)
     stride = math.prod(source.shape[dim + 1:])
     targets = ctx.static_list("scatter_targets", _index_bases(index.shape, source.shape, dim))
     position = ctx.temp_var("index")
@@ -1044,7 +1054,9 @@ def _emit_recurrent_scan(ctx: KernelContext):
     else:
         update = (
             set_var("scan_acc", gate(0)),
-            replace(state, state_at(unit), mul(var("scan_acc"), gt(var("scan_acc"), 0))),
+            if_else(gt(var("scan_acc"), 0), (
+                replace(state, state_at(unit), var("scan_acc")),
+            ), (replace(state, state_at(unit), 0),)),
         )
     project = ()
     if raw is not None:
@@ -1293,6 +1305,7 @@ def _emit_runtime_softmax(ctx: KernelContext):
     # Positions along the axis are ``inner`` apart, so with ``inner > 1`` the
     # output is filled first and written in place.
     write = append(out, result) if inner == 1 else replace(out, var(position), result)
+    invalid = append(out, numerics.nan()) if inner == 1 else replace(out, var(position), numerics.nan())
     prefill = () if inner == 1 else (repeat(length(value.list), (append(out, 0),)),)
     return (
         clear(out),
@@ -1316,7 +1329,9 @@ def _emit_runtime_softmax(ctx: KernelContext):
                     change_var(position, inner),
                 )),
                 set_var(position, var(start)),
-                repeat(var(count), (write, change_var(position, inner))),
+                if_else(numerics.finite(var(peak)),
+                        (repeat(var(count), (write, change_var(position, inner))),),
+                        (repeat(var(count), (invalid, change_var(position, inner))),)),
                 change_var(column, 1),
             )),
             change_var(base, mul(var(count), inner)),

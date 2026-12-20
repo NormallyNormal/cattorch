@@ -481,7 +481,9 @@ def _build_entry_wrapper(
         if split_checks is not None and capacity is not None and capacity > SCRATCH_LIST_LIMIT:
             # The list will be split: its shards are checked one by one, in
             # a procedure built once the program knows them.
-            procedure = f"_cattorch check {name}"
+            # A shared state can have different index bounds in each
+            # entry point. Give each check its own procedure.
+            procedure = f"_cattorch check {len(split_checks)} {name}"
             split_checks.append((procedure, name, display(name), length_options, kind))
             body.append(if_(ok, (call(procedure),)))
             continue

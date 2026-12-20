@@ -54,7 +54,12 @@ def _decoded_value(precision):
                         if_else(
                             eq(var("decode mantissa"), 0),
                             (set_var("decode value", div(1, 0)),),
-                            (set_var("decode value", div(0, 0)),),
+                            (
+                                # Applying a negative sign with multiplication
+                                # would coerce NaN to zero in Scratch.
+                                set_var("decode sign", 0),
+                                set_var("decode value", div(0, 0)),
+                            ),
                         ),
                     ),
                     (

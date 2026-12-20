@@ -8,7 +8,7 @@ from torch import nn
 
 from cattorch import (
     CattorchWarning, CodegenConfig, EntryPoint, ExportProgram, Input, Output,
-    QuantizationConfig, QuantizationOverride, transpile, verify,
+    QuantizationConfig, QuantizationOverride, StorageConfig, transpile, verify,
 )
 from cattorch.storage.provenance import _StaticSourceRecorder
 from sprite_helpers import SpriteEmulator, load_emulator, load_sprite
@@ -102,6 +102,34 @@ def test_shared_layers_leave_the_input_list_unchanged(tmp_path):
     emulator.lists["input"] = value.flatten().tolist()
     emulator.run_procedure("cattorch forward")
     assert emulator.lists["input"] == value.flatten().tolist()
+
+
+class IntegerBlock(nn.Module):
+    def __init__(self, offset):
+        super().__init__()
+        self.register_buffer("offset", torch.tensor([offset, -offset], dtype=torch.int64))
+
+    def forward(self, value):
+        return value + self.offset
+
+
+@pytest.mark.parametrize(("compression", "base"), [(True, 2**16), (False, 2**24)])
+def test_shared_integer_banks_preserve_exact_values_and_validation(tmp_path, compression, base):
+    def stack(start):
+        model = Stack("plain")
+        model.blocks = nn.ModuleList(IntegerBlock(start + i) for i in (1, 3, 5))
+        return model.eval()
+
+    # Floating weights use float16, but the integer offsets must remain exact.
+    storage = StorageConfig(compression=compression, precision="float16")
+    model = stack(base)
+    value = torch.tensor([1, 2])
+    result = transpile(model, value, tmp_path / "exact", codegen=SHARED, storage=storage)
+    assert shared_procedure(result)
+    assert verify(model, value, result, atol=0, rtol=0).passed
+    limit = 2**24 if compression else 2**53
+    with pytest.raises(ValueError, match="not exactly representable"):
+        transpile(stack(limit), value, tmp_path / "invalid", codegen=SHARED, storage=storage)
 
 
 def test_unshareable_layers_warn_with_the_reason(tmp_path):

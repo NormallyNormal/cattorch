@@ -92,7 +92,7 @@ jobs:
       - name: Run sprites in scratch-vm
         env:
           CATTORCH_REQUIRE_VM: "1"
-        run: pytest tests/test_real_vm.py -v -n auto
+        run: pytest tests/ -m vm -v -n auto
 
   package:
     runs-on: ubuntu-latest

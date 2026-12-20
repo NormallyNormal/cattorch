@@ -543,6 +543,8 @@ def _float16_reason(
     a lower bound, one bit per value, is used. ``None`` means integers are
     smaller.
     """
+    if not values:
+        return None
     if counts is None:
         if config.precision == "int4":
             counts = np.zeros(15, dtype=np.int64)

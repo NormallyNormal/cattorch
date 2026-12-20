@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from cattorch.kernels import numerics
 from cattorch.kernels.api import Kernel, KernelContext, TensorInfo
 from cattorch.scratch.dsl import (
     add,
@@ -21,6 +22,7 @@ from cattorch.scratch.dsl import (
     lt,
     mathop,
     mul,
+    not_,
     for_each,
     repeat,
     round_,
@@ -187,6 +189,23 @@ _CLAMP = frozenset({
 })
 
 
+def _clamp_statements(name, low, high):
+    """Clamp a cached value in place, leaving NaN unchanged."""
+    if any(isinstance(bound, float) and math.isnan(bound) for bound in (low, high)):
+        return (set_var(name, div(0, 0)),)
+    cached = var(name)
+    limits = []
+    if low is not None:
+        limits.append(if_(lt(cached, low), (set_var(name, low),)))
+    if high is not None:
+        # Scratch compares NaN as text, which sorts above every number.
+        # Only check for it when the upper bound would replace the value.
+        limits.append(if_(gt(cached, high), (
+            if_(not_(eq(cached, "NaN")), (set_var(name, high),)),
+        )))
+    return tuple(limits)
+
+
 class _Elementwise:
     """One-based, shape-specialized elementwise lowering.
 
@@ -283,11 +302,22 @@ class _Elementwise:
         right = self.operand(1, "_right_broadcast_map", index=index)
         choices = {"left": left, "right": right}
         out = self.ctx.output.list
-        return (), if_else(
+        if self.op == "aten.minimum.default":
+            condition = numerics.smaller
+        branch = if_else(
             condition(left, right),
             (append(out, choices.get(if_true, if_true)),),
             (append(out, choices.get(if_false, if_false)),),
         )
+
+        if isinstance(if_true, int):
+            unordered = 1 if self.op.startswith("aten.ne.") else 0
+            # Scratch orders NaN above all numbers. Only a NaN on the
+            # greater side can falsely win. For equality both must be NaN.
+            value = right if self.op.split(".")[1] in {"lt", "le"} else left
+            if not isinstance(value, (float, int)) or math.isnan(value):
+                branch = if_else(numerics.is_nan(value), (append(out, unordered),), (branch,))
+        return (), branch
 
     def _where(self, index=None):
         condition = self.operand(0, "_condition_broadcast_map", index=index)
@@ -327,7 +357,7 @@ class _Elementwise:
         elif op == "aten.sigmoid.default":
             result = sigmoid_of(direct)
         elif op == "aten.rsqrt.default":
-            result = div(1, mathop("sqrt", direct))
+            output = choose(lt(direct, 0), numerics.nan(), div(1, mathop("sqrt", direct)))
         elif op == "aten.tanh.default":
             result = tanh_of(direct)
         elif op == "aten.relu.default":
@@ -355,13 +385,12 @@ class _Elementwise:
             result = mul(mul(0.5, cached), add(1, tanh_of(var("inner"))))
         elif op == "aten.leaky_relu.default":
             slope = argument_at(self.ctx, 1, 0.01)
-            if isinstance(slope, (int, float)) and not isinstance(slope, bool) and math.isfinite(slope):
-                result = add(
-                    mul(0.5 * (1.0 + slope), direct),
-                    mul(0.5 * (1.0 - slope), mathop("abs", direct)),
-                )
-            else:
-                output = choose(gt(direct, 0), direct, mul(direct, slope))
+            # Scratch orders NaN above 0, so it passes through unchanged.
+            # Scaling only the nonpositive branch avoids inf - inf.
+            scaled = (
+                div(0, 0) if isinstance(slope, float) and math.isnan(slope) else mul(direct, slope)
+            )
+            output = choose(gt(direct, 0), direct, scaled)
         elif op == "aten.elu.default":
             # scale * x, or scale * alpha * (exp(input_scale * x) - 1); SELU
             # and CELU use the scale arguments.
@@ -384,15 +413,18 @@ class _Elementwise:
         elif op in {"aten.asin.default", "aten.acos.default", "aten.atan.default"}:
             # ... and returns them.
             result = mul(mathop(op.split(".")[1], direct), 0.017453292519943295)
+            if op != "aten.atan.default":
+                output = choose(gt(mathop("abs", direct), 1), numerics.nan(), result)
         elif op == "aten.exp2.default":
             result = mathop("e ^", mul(direct, 0.6931471805599453))
         elif op == "aten.log2.default":
-            result = mul(mathop("ln", direct), 1.4426950408889634)
+            output = choose(lt(direct, 0), numerics.nan(), mul(mathop("ln", direct), 1.4426950408889634))
         elif op == "aten.lgamma.default":
             for name in _LGAMMA_VARIABLES:
                 self.ctx.temp_var(name)
             *statements, output = _lgamma_statements(cached, out)
             setup = (set_var("value", direct), *statements)
+            output = if_else(numerics.is_nan(cached), (append(out, numerics.nan()),), (output,))
         elif op == "aten.erfc.default":
             setup = (set_var("value", direct), *_erfc_statements(cached, "inner"))
             output = choose(lt(cached, 0), sub(2, var("inner")), var("inner"))
@@ -404,12 +436,7 @@ class _Elementwise:
         elif op in {"aten.logical_not.default", "aten.bitwise_not.default"}:
             output = choose(eq(direct, 0), 1, 0)
         elif op in _CLAMP:
-            low, high = self._clamp_bounds()
-            setup = (set_var("value", direct),)
-            if low is not None:
-                setup += (if_(lt(cached, low), (set_var("value", low),)),)
-            if high is not None:
-                setup += (if_(gt(cached, high), (set_var("value", high),)),)
+            setup = (set_var("value", direct), *_clamp_statements("value", *self._clamp_bounds()))
             result = cached
         elif op == "aten.to.dtype":
             # Only value-changing conversions reach the kernel; graph analysis
@@ -433,7 +460,7 @@ class _Elementwise:
         if exponent == 0.5:
             return (), mathop("sqrt", direct), None
         if exponent == -0.5:
-            return (), div(1, mathop("sqrt", direct)), None
+            return (), None, choose(lt(direct, 0), numerics.nan(), div(1, mathop("sqrt", direct)))
         if float(exponent).is_integer() and 1 <= abs(exponent) <= 4:
             result = cached
             for _ in range(int(abs(exponent)) - 1):
@@ -458,8 +485,8 @@ class _Elementwise:
             if int(exponent) % 2:
                 return setup, None, choose(lt(cached, 0), mul(-1, magnitude), magnitude)
             return setup, magnitude, None
-        # A negative base gives NaN through ln, as in PyTorch.
-        return (), mathop("e ^", mul(exponent, mathop("ln", direct))), None
+        result = mathop("e ^", mul(exponent, mathop("ln", direct)))
+        return (), None, choose(lt(direct, 0), numerics.nan(), result)
 
     def _clamp_bounds(self):
         values = self.args[1:]
@@ -486,7 +513,6 @@ def elementwise_kernel(target: str) -> Kernel:
 
 _ARITHMETIC_UNARY = {
     "aten.neg.default": lambda x: mul(-1, x),
-    "aten.rsqrt.default": lambda x: div(1, mathop("sqrt", x)),
     "aten.sqrt.default": lambda x: mathop("sqrt", x),
     "aten.exp.default": lambda x: mathop("e ^", x),
     "aten.log.default": lambda x: mathop("ln", x),
@@ -528,7 +554,8 @@ def _emit_arithmetic_expression(ctx: KernelContext):
     count = length(dynamic_input.list) if dynamic_input is not None else ctx.options["size"]
     steps = ctx.options["steps"]
     trailing_relu = bool(steps) and steps[-1][0] == "aten.relu.default"
-    if trailing_relu:
+    trailing_rsqrt = bool(steps) and steps[-1][0] == "aten.rsqrt.default"
+    if trailing_relu or trailing_rsqrt:
         ctx.temp_var("value")
     declared_maps: set[str] = set()
 
@@ -543,7 +570,7 @@ def _emit_arithmetic_expression(ctx: KernelContext):
             declared_maps.add(map_name)
         return item(inp.list, mapped)
 
-    expr_steps = steps[:-1] if trailing_relu else steps
+    expr_steps = steps[:-1] if trailing_relu or trailing_rsqrt else steps
 
     def expr_at(offset: int):
         idx = add(var(index), offset) if offset else var(index)
@@ -555,6 +582,13 @@ def _emit_arithmetic_expression(ctx: KernelContext):
             ]
             unary = _ARITHMETIC_UNARY.get(target)
             values.append(unary(resolved[0]) if unary is not None else _BINARY[target](*resolved))
+        if trailing_rsqrt:
+            arg = _arithmetic_value(ctx, values, steps[-1][1][0], idx, input_expr)
+            return (
+                set_var("value", arg),
+                if_else(lt(var("value"), 0), (append(out, numerics.nan()),),
+                        (append(out, div(1, mathop("sqrt", var("value")))),)),
+            )
         if trailing_relu:
             arg = _arithmetic_value(ctx, values, steps[-1][1][0], idx, input_expr)
             return (
@@ -565,7 +599,7 @@ def _emit_arithmetic_expression(ctx: KernelContext):
 
     factor = (
         4
-        if trailing_relu or any(
+        if trailing_relu or trailing_rsqrt or any(
             target != "aten.neg.default" and target in _ARITHMETIC_UNARY
             for target, _ in steps
         )

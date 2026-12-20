@@ -462,7 +462,16 @@ def main(argv=None):
     totals = Counter(outcome for outcome, _ in results.values())
     print(dict(totals))
     if args.check:
+        failures = {key: detail for key, (status, detail) in results.items()
+                    if status in {"error", "mismatch", "timeout"}}
+        if failures:
+            for key, detail in sorted(failures.items()):
+                print(f"unexpected failure: {key}: {detail}")
+            return 1
         if (reason := version_mismatch()) is not None:
+            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                with open(summary, "a") as stream:
+                    print(f"OpInfo baseline comparison skipped: {reason}", file=stream)
             print(f"skipped: {reason}")
             return 0
         expected = set(recorded()[1])

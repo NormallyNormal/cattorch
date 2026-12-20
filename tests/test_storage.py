@@ -122,10 +122,11 @@ def test_length_limiter_handles_an_extreme_fifteen_symbol_distribution():
     "precision,values",
     [
         ("float32", [0.0, -0.0, 1.0, -2.5, 1e-30, 12345.25]),
-        ("float16", [0.0, -0.0, 1.0, -2.5, 0.001, 123.5, 70_000, math.inf, -math.inf, math.nan]),
+        ("float16", [0.0, -0.0, 1.0, -2.5, 0.001, 123.5, 70_000]),
     ],
 )
 def test_scratch_base92_decoder_round_trips_ieee_values(precision, values):
+    values = [*values, math.inf, -math.inf, math.nan, -math.nan, -1.0]
     payload = encode_values(values, precision)
     program = build_unpack_program([
         EncodedList("weights", "payload", payload, precision),

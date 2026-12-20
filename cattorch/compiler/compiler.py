@@ -74,6 +74,7 @@ class _Compiler:
 
     def compile(self) -> dict:
         self._mark_full_slice_aliases()
+        records = {record.key.name: record for record in self.graph.fusion_records}
         self.scope.analyze_lifetimes(
             self.graph.nodes,
             skip=set(self.graph.aliases) | set(self.graph.generated_weights),
@@ -88,7 +89,14 @@ class _Compiler:
                 continue
             if node.name in self.graph.fused_nodes:
                 continue
-            self._compile_node(node)
+            self.active_node = node.name
+            try:
+                self._compile_node(node)
+            finally:
+                self.active_node = None
+            record = records.get(node.name)
+            for consumed in record.covered if record else (node,):
+                self.scope.release_dependencies(consumed)
         self.node_roots = len(self.emitted_roots)
         self._materialize_output_if_needed()
         # The output is always materialized into the sprite.
@@ -144,14 +152,12 @@ class _Compiler:
     # ── node dispatch ────────────────────────────────────────────────────
 
     def _compile_node(self, node) -> None:
-        self.active_node = node.name
         if lower_fusion(self, node):
             return
 
         target_list = self.scope.get_list_for_node(node)
         lower = tensor_lowering(self.graph, node) or lower_instruction
         lower(self, node, target_list)
-        self.scope.release_dependencies(node)
 
     # ── what the lowerings use (``lowering._Lowering``) ──────────────────
 
@@ -178,6 +184,8 @@ class _Compiler:
             visited.add(arg_name)
             arg_name = self.graph.aliases[arg_name]
         if arg_name in self.scope.assignments:
+            if self.scope.ref_counts[arg_name] <= 0:
+                raise RuntimeError(f"cattorch internal error: read after release of {arg_name}")
             name = f"T{self.scope.assignments[arg_name]}"
             self.dynamic_lists.add(name)
             return name
@@ -221,8 +229,9 @@ class _Compiler:
         roots = root_blocks(data["blocks"])
         if len(roots) != 1:
             raise ValueError(f"expected one instruction root, got {roots}")
-        if self.active_node is not None:
-            self.emitted_roots.append((self.active_node, roots[0]))
+        # Output copies have no graph node, but layer sharing still needs
+        # their roots to splice the wrapper before the copies.
+        self.emitted_roots.append((self.active_node or "", roots[0]))
 
         tensor_lists = [n for n in input_lists if not n.startswith("C_")]
         all_lists = tensor_lists + [target_list]

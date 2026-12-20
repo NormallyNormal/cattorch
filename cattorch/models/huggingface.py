@@ -101,7 +101,7 @@ class _HuggingFaceGate(torch.nn.Module):
         for name, value in vars(module).items():
             if not name.startswith("_") and isinstance(value, (bool, int, float, str)):
                 setattr(self, name, value)
-        if isinstance(getattr(module, "act_fn", None), torch.nn.Module):
+        if callable(getattr(module, "act_fn", None)):
             self.act_fn = copy.deepcopy(module.act_fn)
 
     def forward(self, gate_up):

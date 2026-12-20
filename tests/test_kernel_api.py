@@ -317,6 +317,23 @@ def test_builtin_rotary_and_topk_use_context_kernels():
         assert hasattr(kernel, "kernel") and isinstance(kernel.kernel, Kernel)
 
 
+@pytest.mark.parametrize("operation", ["topk_indices", "topk_values"])
+def test_strided_topk_rejects_too_many_entries_before_building_order_table(operation):
+    target = getattr(torch.ops.cattorch, operation).default
+    kernel = default_registry().operation(str(target)).kernel.kernel
+    context = KernelContext.from_arguments(
+        str(target), Argument("T2", torch.Size([3, 4])),
+        (
+            Argument("T1", torch.Size([2, 4])),
+            Argument("C_3", torch.Size([]), value=3),
+            Argument("C_0", torch.Size([]), value=0),
+            Argument("C_True", torch.Size([]), value=True),
+        ), target,
+    )
+    with pytest.raises(ValueError, match="k out of range"):
+        kernel.emit(context)
+
+
 def test_a_user_kernel_on_growing_state_is_rejected(tmp_path):
     from cattorch import entrypoint
     from cattorch.scratch import append, change_var, clear, gt, item, mul, repeat, set_var, var

@@ -1780,6 +1780,7 @@
   "topk#4",
   "topk#5",
   "topk#6",
+  "topk#7",
   "torch.ops.aten._safe_softmax.default#0",
   "torch.ops.aten._safe_softmax.default#1",
   "torch.ops.aten._safe_softmax.default#2",

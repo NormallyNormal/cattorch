@@ -569,6 +569,11 @@ def _share_repeated_transformer_layers(
 
     for _, names, _ in bank_roles:
         formats = [stored_as(name) for name in names]
+        # A large integer table and a floating weight can both use the
+        # float32 codec. Mixing them would bypass integer validation.
+        dtypes = {compiler.statics.lists[name.removeprefix("W_")].dtype for name in names}
+        if len(dtypes) > 1 and not all(dtype.is_floating_point for dtype in dtypes):
+            return reject("a non-floating weight has different dtypes across layers")
         for index, stored in enumerate(formats):
             if stored != formats[0]:
                 # Either layer's settings may be the odd ones out.
@@ -607,8 +612,16 @@ def _share_repeated_transformer_layers(
                 other_uses.add(field[1])
         for value in block.get("inputs", {}).values():
             note_reporters(value)
+    from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
+
     standalone: set[str] = set()
     for _, names, _ in bank_roles:
+        alignments = [compiler.statics.shard_alignments.get(name, 1) for name in names]
+        for name in names:
+            segments = compiler.statics.interleaved_layouts.get(name.removeprefix("W_"), ())
+            alignments.extend(4 * inner for _, _, inner in segments)
+        if math.lcm(*alignments) > SCRATCH_LIST_LIMIT:
+            return reject("the common weight bank alignment exceeds the Scratch list limit")
         for index, name in enumerate(names):
             if list_ids[name] not in other_uses:
                 continue
@@ -657,12 +670,20 @@ def _share_repeated_transformer_layers(
                 combined_layouts.append((layout_offset + start, rows, inner))
             layout_offset += tensor.numel()
         all_matrix = all(isinstance(tensor, torch.Tensor) and tensor.ndim >= 2 for tensor in tensors)
-        bank_tensor = (
-            torch.tensor(np.asarray(winner[1], dtype=np.float64), dtype=torch.float32)
-            if isinstance(winner[1], StaticValues)
-            else torch.tensor(winner[1], dtype=torch.float32)
-        )
-        if all_matrix and size >= storage.min_quantized_values:
+        # Keep integer and boolean banks on the same storage and exactness
+        # checks as the individual tensors. Floating lists may have already
+        # been rounded to the requested significant figures.
+        if not tensors[0].is_floating_point():
+            bank_tensor = torch.cat([tensor.detach().reshape(-1) for tensor in tensors])
+        elif isinstance(winner[1], StaticValues):
+            bank_tensor = torch.tensor(np.asarray(winner[1], dtype=np.float64), dtype=tensors[0].dtype)
+        else:
+            bank_tensor = torch.tensor(winner[1], dtype=tensors[0].dtype)
+        sources = [
+            take(compiler.statics.source_numels, name, name.removeprefix("W_"), 0)
+            for name in names
+        ]
+        if all_matrix and max(size, *sources) >= storage.min_quantized_values:
             matrix_shapes = {tuple(tensor.shape) for tensor in tensors}
             if len(matrix_shapes) == 1:
                 bank_tensor = bank_tensor.reshape(len(names), *next(iter(matrix_shapes)))
@@ -674,10 +695,6 @@ def _share_repeated_transformer_layers(
             recorder.banks[names[0].removeprefix("W_")] = tuple(
                 (name.removeprefix("W_"), tensor) for name, tensor in zip(names, tensors)
             )
-        sources = [
-            take(compiler.statics.source_numels, name, name.removeprefix("W_"), 0)
-            for name in names
-        ]
         if any(sources):
             # Row shards of weights: kept like those weights.
             compiler.statics.source_numels[names[0].removeprefix("W_")] = max(

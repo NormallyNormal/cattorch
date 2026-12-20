@@ -36,7 +36,7 @@ from cattorch.storage.codecs import (
 from cattorch.storage.decoders import build_decoder_programs, build_shared_unpack_program
 from cattorch.config.storage import StorageConfig
 from cattorch.scratch.dsl import (
-    Program, add, append, change_var, clear, for_each, item, length, repeat, set_var, var,
+    Program, add, append, change_var, clear, for_each, item, length, repeat, set_var, sub, var,
 )
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT, ListLayout
@@ -690,7 +690,21 @@ def _build_interleave_program(
     body = []
     for name, segments in specs:
         body.append(clear(temporary))
+        end = 0
+
+        def copy_gap(count):
+            body.extend((
+                set_var("interleave copy index", end + 1),
+                repeat(count, (
+                    append(temporary, item(name, var("interleave copy index"))),
+                    change_var("interleave copy index", 1),
+                )),
+            ))
+
         for start, rows, inner in segments:
+            if start > end:
+                copy_gap(start - end)
+            end = start + rows * inner
             body.extend((
                 set_var("interleave group start", start + 1),
                 repeat(rows // 4, (
@@ -714,6 +728,7 @@ def _build_interleave_program(
                     change_var("interleave group start", 4 * inner),
                 )),
             ))
+        copy_gap(sub(length(name), end))
         body.extend((
             clear(name),
             for_each(

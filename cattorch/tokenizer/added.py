@@ -232,7 +232,9 @@ def _reference_ids(
 ) -> list[int]:
     """The token IDs a character or raw BPE sprite writes for ``text``."""
     characters = dict(zip(reversed(matching.characters), reversed(matching.character_ids)))
-    ranks = {(left, right): (rank, merged) for rank, (left, right, merged) in enumerate(merges or ())}
+    ranks: dict[tuple[int, int], tuple[int, int]] = {}
+    for rank, (left, right, merged) in enumerate(merges or ()):
+        ranks.setdefault((left, right), (rank, merged))
     ids: list[int] = []
     for added_id, piece in _split_added(text, matching.added):
         if added_id is not None:

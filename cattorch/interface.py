@@ -420,6 +420,18 @@ WHOLE_LIMIT = 2**53
 BOOLEANS = "booleans"
 
 
+def _index_checks(value, low: int, high: int, invalid: tuple) -> tuple:
+    """Run ``invalid`` for an integer outside the half-open interval."""
+    if high <= low:
+        return invalid
+    # With ordered endpoints the product is negative exactly outside them.
+    below = value if low == 0 else sub(value, low)
+    return (
+        if_(not_(eq(value, round_(value))), invalid),
+        if_(lt(mul(below, sub(high - 1, value)), 0), invalid),
+    )
+
+
 def item_checks(
     list_name: str, kind: str | None, rows: int | tuple[int, int] | None = None, *,
     lists=None, status=None,
@@ -465,9 +477,7 @@ def item_checks(
                 checks += (if_(lt(mul(add(value, WHOLE_LIMIT), sub(WHOLE_LIMIT, value)), 0), invalid),)
             else:
                 low, high = (0, rows) if isinstance(rows, int) else rows
-                # Negative exactly when the index is outside low to high - 1.
-                below = value if low == 0 else sub(value, low)
-                checks += (if_(lt(mul(below, sub(high - 1, value)), 0), invalid),)
+                checks = _index_checks(value, low, high, invalid)
         statements.append(for_each(
             index, length(read), (set_var(value_name, item(read, var(index))), *checks),
         ))

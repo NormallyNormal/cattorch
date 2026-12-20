@@ -52,6 +52,27 @@ def _normalise_inputs(example_inputs):
     return (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
 
 
+def _failed_output(expected: torch.Tensor, actual: list) -> VerifyResult:
+    return VerifyResult(False, 0, tuple(expected.shape), len(actual),
+                        math.inf, math.inf, math.inf, None)
+
+
+def _check_top_ids(expected, largest, ids, atol, rtol) -> VerifyResult:
+    # Equal logits can select different IDs, but every ID must be real and unique.
+    indices = []
+    for raw in ids:
+        value = ScratchEmulator._scratch_number(raw)
+        if (
+            isinstance(raw, bool) or (isinstance(raw, str) and not raw.strip())
+            or value is None or not 0 <= value < expected.numel() or int(value) != value
+        ):
+            return _failed_output(largest, ids)
+        indices.append(int(value))
+    if len(indices) != largest.numel() or len(set(indices)) != len(indices):
+        return _failed_output(largest, ids)
+    return _compare_values(largest, expected[indices].tolist(), atol=atol, rtol=rtol)
+
+
 def _compare_values(
     expected: torch.Tensor,
     raw_actual: list,
@@ -59,10 +80,12 @@ def _compare_values(
     atol: float,
     rtol: float,
 ) -> VerifyResult:
+    if expected.dtype != torch.bool and any(isinstance(v, bool) for v in raw_actual):
+        return _failed_output(expected, raw_actual)
     expected_values = expected.detach().cpu().to(torch.float64).flatten()
     try:
         actual_values = torch.tensor([float(value) for value in raw_actual], dtype=torch.float64)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, OverflowError) as error:
         raise UnsupportedModelError("generated output contains a non-numeric Scratch value") from error
     expected_count = expected_values.numel()
     actual_count = actual_values.numel()
@@ -586,7 +609,7 @@ class _GenerationReference:
         if isinstance(program, GenerationProgram):
             method = resolved_generation_method(model, program)
             require_method(model, method, ", which GenerationProgram(method=...) names")
-            module = method_leaves(copy.deepcopy(model).float(), method)
+            module = method_leaves(copy.deepcopy(model).eval().float(), method)
             self.model = _stored_reference(
                 registry.adapt_model(module, _copy=False),
                 quantization=quantization, storage=storage, sig_figs=sig_figs,
@@ -612,11 +635,13 @@ class _GenerationReference:
         # A Hugging Face model's step is cattorch's own code, so its logits
         # come from the model's forward over every token read instead.
         if states is None:
+            if any(module.training for module in model.modules()):
+                model = copy.deepcopy(model).eval()
             adapted = adapted_recurrent_model(model)
             owned, states, step = adapted.module, adapted.states, adapted.step
             self.whole = adapted.reference
         else:
-            owned = copy.deepcopy(model).float()
+            owned = copy.deepcopy(model).eval().float()
         states = float32_states(states)
         export = step_program(states, step)
         self.model = _program_reference(
@@ -740,15 +765,10 @@ def _verify_generation(
             if top_k:
                 values_found = emulator.read_public_list(interface.TOP_K_VALUES)
                 ids_found = emulator.read_public_list(interface.TOP_K_IDS)
-                largest = torch.topk(expected, len(values_found)).values
+                assert program.top_k is not None
+                largest = torch.topk(expected, program.top_k).values
                 outputs.append(_compare_values(largest, values_found, atol=atol, rtol=rtol))
-                # Ties may list either ID, so the IDs are checked by the
-                # logits they point at.
-                try:
-                    pointed = expected[[int(float(value)) for value in ids_found]]
-                except (ValueError, IndexError):
-                    pointed = torch.full((len(ids_found),), math.nan)
-                outputs.append(_compare_values(largest, pointed.tolist(), atol=atol, rtol=rtol))
+                outputs.append(_check_top_ids(expected, largest, ids_found, atol, rtol))
         results.append(ProgramCallVerifyResult(
             entrypoint=block,
             passed=status == expected_status and all(value.passed for value in outputs),
@@ -808,8 +828,10 @@ def _expected_generation_status(
         if max_context is not None and len(values) > max_context:
             return interface.too_many_items(tokens)
     for value in values:
-        number = float(value)
-        if not number.is_integer() or not 0 <= number < vocabulary:
+        number = ScratchEmulator._scratch_number(value)
+        if isinstance(value, bool) or (isinstance(value, str) and not value.strip()):
+            return interface.invalid_item(tokens)
+        if number is None or not float(number).is_integer() or not 0 <= number < vocabulary:
             return interface.invalid_item(tokens)
     if block == "decode" and max_context is not None and cached >= max_context:
         return interface.CONTEXT_FULL
@@ -908,10 +930,11 @@ def _verify_tensors(
             "the sprite's output lists don't match the model's tensor outputs: "
             f"expected {output_names}, found {tuple(sorted(actual_names))}"
         )
+    ok = emulator.status() == OK
     comparisons = tuple(
         _compare_values(
             value, emulator.read_public_list(name), atol=atol, rtol=rtol,
-        )
+        ) if ok else _failed_output(value, emulator.read_public_list(name))
         for value, name in zip(leaves, output_names)
     )
     if len(comparisons) == 1:

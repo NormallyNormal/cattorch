@@ -13,18 +13,21 @@ class ScopeManager:
         # Tracks how many times a node's output will be used
         self.ref_counts = defaultdict(int)
         self._aliases = {}
+        self._dependencies = {}
+        self._skipped = set()
 
     def analyze_lifetimes(self, nodes, skip=None, aliases=None):
         # Step 1: Count how many times each node is used as an input.
         # Skipped (aliased) nodes don't get counted, and every use is charged
         # to the alias root that owns the data, so a list stays live until
         # the last read through any of its views. Graph outputs are pinned.
-        skip = skip or set()
+        self._skipped = skip = skip or set()
         self._aliases = dict(aliases or {})
         for node in nodes:
             if node.name in skip:
                 continue
-            for root in self._roots(node):
+            self._dependencies[node.name] = self._roots(node)
+            for root in self._dependencies[node.name]:
                 self.ref_counts[root] += 1
                 if node.op == "output":
                     # Never released: output lists are read after the run.
@@ -61,9 +64,15 @@ class ScopeManager:
 
     def release_dependencies(self, node):
         # Step 3: Check if inputs are finished. If so, recycle their lists.
-        for name in self._roots(node):
+        if node.name in self._skipped:
+            return
+        if node.name not in self._dependencies:
+            raise RuntimeError(f"Uncounted or already released dependencies for {node.name}")
+        for name in self._dependencies.pop(node.name):
             if name in self.assignments:
                 self.ref_counts[name] -= 1
+                if self.ref_counts[name] < 0:
+                    raise RuntimeError(f"Negative reference count for {name}")
                 if self.ref_counts[name] == 0:
                     # Input is no longer needed by any future node!
                     self.release_list(self.assignments[name])

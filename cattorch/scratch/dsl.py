@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Iterable, Mapping, Sequence, cast
+from typing import Callable, Iterable, Mapping, Sequence
 
 
 # Expressions -----------------------------------------------------------------
@@ -47,6 +47,7 @@ class ListLength(Expr):
 class ListIndex(Expr):
     name: str
     value: Expr
+    contains: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,10 @@ def item(name: str, index: Expr | int | float) -> ListItem:
 
 def length(name: str) -> ListLength:
     return ListLength(name)
+
+
+def contains(name: str, expr) -> ListIndex:
+    return ListIndex(name, value(expr), contains=True)
 
 
 def index_of(name: str, expr) -> ListIndex:
@@ -774,7 +779,7 @@ class _Lowerer:
             block["fields"]["LIST"] = [expr.name, self.list_ids[expr.name]]
             self.blocks[block_id] = block
         elif isinstance(expr, ListIndex):
-            block = self._base("data_itemnumoflist", parent)
+            block = self._base("data_listcontainsitem" if expr.contains else "data_itemnumoflist", parent)
             block["fields"]["LIST"] = [expr.name, self.list_ids[expr.name]]
             self.blocks[block_id] = block
             block["inputs"]["ITEM"] = self._expr(expr.value, block_id)
@@ -911,7 +916,7 @@ def _resolve_static_unrolling(
 def _expr_uses_variable(expr: Expr, name: str) -> bool:
     if isinstance(expr, Variable):
         return expr.name == name
-    if isinstance(expr, (Literal, ListLength, CostumeNumber, Answer, Argument)):
+    if isinstance(expr, (Literal, ListLength, CostumeNumber, Answer, Argument, Timer, DaysSince2000)):
         return False
     if isinstance(expr, ListItem):
         return _expr_uses_variable(expr.index, name)
@@ -942,19 +947,18 @@ def _expr_uses_variable(expr: Expr, name: str) -> bool:
     raise TypeError(type(expr).__name__)
 
 
-def _statement_accesses_variable(statement: Statement, name: str) -> bool:
+def _statement_reads_variable(statement: Statement, name: str) -> bool:
     if isinstance(statement, SetVariable):
-        return statement.name == name or _expr_uses_variable(statement.value, name)
+        return _expr_uses_variable(statement.value, name)
     if isinstance(statement, ChangeVariable):
         return statement.name == name or _expr_uses_variable(statement.value, name)
-    if isinstance(statement, ProcedureCall):
-        return any(_expr_uses_variable(expr, name) for _, expr in statement.arguments)
-    if isinstance(statement, (ClearList, BroadcastAndWait)):
+    if isinstance(statement, (ProcedureCall, BroadcastAndWait, Ask)):
+        # The called stack may read any sprite variable.
+        return True
+    if isinstance(statement, (ClearList, ResetTimer)):
         return False
     if isinstance(statement, SwitchCostume):
         return _expr_uses_variable(statement.value, name)
-    if isinstance(statement, Ask):
-        return _expr_uses_variable(statement.question, name)
     if isinstance(statement, Say):
         return _expr_uses_variable(statement.message, name)
     if isinstance(statement, AppendList):
@@ -966,127 +970,147 @@ def _statement_accesses_variable(statement: Statement, name: str) -> bool:
     if isinstance(statement, DeleteListItem):
         return _expr_uses_variable(statement.index, name)
     if isinstance(statement, (Repeat, ForEach)):
-        return (
-            (isinstance(statement, ForEach) and statement.variable == name)
-            or _expr_uses_variable(statement.times, name)
-            or any(_statement_accesses_variable(item, name) for item in statement.body)
-        )
-    if isinstance(statement, RepeatUntil):
-        return _expr_uses_variable(statement.condition, name) or any(
-            _statement_accesses_variable(item, name) for item in statement.body
-        )
-    if isinstance(statement, If):
-        return _expr_uses_variable(statement.condition, name) or any(
-            _statement_accesses_variable(item, name) for item in statement.body
+        if _expr_uses_variable(statement.times, name):
+            return True
+        if isinstance(statement, ForEach) and statement.variable == name:
+            return False  # Each iteration assigns the index before the body.
+        return not _variable_dead_after(statement.body, 0, name)
+    if isinstance(statement, (RepeatUntil, If)):
+        return _expr_uses_variable(statement.condition, name) or not _variable_dead_after(
+            statement.body, 0, name,
         )
     if isinstance(statement, IfElse):
         return (
             _expr_uses_variable(statement.condition, name)
-            or any(_statement_accesses_variable(item, name) for item in statement.then_body)
-            or any(_statement_accesses_variable(item, name) for item in statement.else_body)
+            or not _variable_dead_after(statement.then_body, 0, name)
+            or not _variable_dead_after(statement.else_body, 0, name)
         )
     raise TypeError(type(statement).__name__)
 
 
-def _statement_writes_variable(statement: Statement, name: str) -> bool:
+def _collect_count_inputs(expr: Expr, variables: set[str], lists: set[str]) -> bool:
+    """Collect dependencies of a known integer count, rejecting volatile reporters."""
+    if isinstance(expr, Literal):
+        return isinstance(expr.value, int)
+    if isinstance(expr, ListLength):
+        lists.add(expr.name)
+        return True
+    if isinstance(expr, StringLength) and isinstance(expr.string, Variable):
+        variables.add(expr.string.name)
+        return True
+    if isinstance(expr, Binary) and expr.opcode in {
+        "operator_add", "operator_subtract", "operator_multiply",
+    }:
+        return _collect_count_inputs(expr.left, variables, lists) and _collect_count_inputs(
+            expr.right, variables, lists,
+        )
+    return False
+
+
+def _changes_loop_state(statement: Statement, variables: set[str], lists: set[str]) -> bool:
+    """Can the body change the index or any input to the count?"""
+    if isinstance(statement, (ProcedureCall, BroadcastAndWait, Ask)):
+        return True
     if isinstance(statement, (SetVariable, ChangeVariable)):
-        return statement.name == name
+        return statement.name in variables
+    if isinstance(statement, (ClearList, AppendList, DeleteListItem)):
+        return statement.name in lists
     if isinstance(statement, (Repeat, ForEach, If, RepeatUntil)):
         return (
-            isinstance(statement, ForEach) and statement.variable == name
-        ) or any(_statement_writes_variable(item, name) for item in statement.body)
+            isinstance(statement, ForEach) and statement.variable in variables
+        ) or any(_changes_loop_state(item, variables, lists) for item in statement.body)
     if isinstance(statement, IfElse):
         return any(
-            _statement_writes_variable(item, name)
+            _changes_loop_state(item, variables, lists)
             for item in (*statement.then_body, *statement.else_body)
         )
     return False
 
 
-def _variable_dead_after(statements: tuple[Statement, ...], start: int, name: str) -> bool:
+def _can_use_for_each(times: Expr, index: str, body: tuple[Statement, ...]) -> bool:
+    # repeat rounds its count and captures it once. for each compares against
+    # the current count on every iteration.
+    variables: set[str] = set()
+    lists: set[str] = set()
+    if not _collect_count_inputs(times, variables, lists) or index in variables:
+        return False
+    variables.add(index)
+    return not any(_changes_loop_state(item, variables, lists) for item in body)
+
+
+def _variable_dead_after(
+    statements: tuple[Statement, ...], start: int, name: str,
+    dead_at_end: Callable[[str], bool] | None = None,
+) -> bool:
     for statement in statements[start:]:
         if isinstance(statement, SetVariable) and statement.name == name:
             return not _expr_uses_variable(statement.value, name)
-        if _statement_accesses_variable(statement, name):
+        if _statement_reads_variable(statement, name):
             return False
-    return True
+    return dead_at_end is None or dead_at_end(name)
 
 
-def _optimize_nested(statement: Statement) -> Statement:
-    if isinstance(statement, Repeat):
-        return Repeat(statement.times, _optimize_index_loops(statement.body))
-    if isinstance(statement, RepeatUntil):
-        return RepeatUntil(
-            statement.condition,
-            _optimize_index_loops(statement.body),
-        )
-    if isinstance(statement, ForEach):
-        return ForEach(
-            statement.variable,
-            statement.times,
-            _optimize_index_loops(statement.body),
-        )
+def _optimize_nested(
+    statement: Statement, dead_after: Callable[[str], bool],
+) -> Statement:
+    if isinstance(statement, (Repeat, RepeatUntil, ForEach)):
+        # The last index can escape into the loop test, the next iteration,
+        # or the statements after the enclosing loop.
+        def dead_at_end(name: str) -> bool:
+            if isinstance(statement, RepeatUntil) and _expr_uses_variable(statement.condition, name):
+                return False
+            if isinstance(statement, ForEach) and _expr_uses_variable(statement.times, name):
+                return False
+            return _variable_dead_after(statement.body, 0, name) and dead_after(name)
+
+        body = _optimize_index_loops(statement.body, dead_at_end)
+        if isinstance(statement, Repeat):
+            return Repeat(statement.times, body)
+        if isinstance(statement, RepeatUntil):
+            return RepeatUntil(statement.condition, body)
+        return ForEach(statement.variable, statement.times, body)
     if isinstance(statement, If):
-        return If(statement.condition, _optimize_index_loops(statement.body))
+        return If(statement.condition, _optimize_index_loops(statement.body, dead_after))
     if isinstance(statement, IfElse):
         return IfElse(
             statement.condition,
-            _optimize_index_loops(statement.then_body),
-            _optimize_index_loops(statement.else_body),
+            _optimize_index_loops(statement.then_body, dead_after),
+            _optimize_index_loops(statement.else_body, dead_after),
         )
     return statement
 
 
 def _optimize_index_loops(
     statements: tuple[Statement, ...],
+    dead_at_end: Callable[[str], bool] | None = None,
 ) -> tuple[Statement, ...]:
     """Use Scratch's official one-based loop when it removes index mutation."""
-    statements = tuple(_optimize_nested(statement) for statement in statements)
+    def nested(index: int, statement: Statement) -> Statement:
+        return _optimize_nested(
+            statement, lambda name: _variable_dead_after(statements, index + 1, name, dead_at_end),
+        )
+
     result: list[Statement] = []
     index = 0
     while index < len(statements):
         initial = statements[index]
-        if (
-            isinstance(initial, SetVariable)
-            and index + 1 < len(statements)
-            and isinstance(statements[index + 1], Repeat)
-            and not _expr_uses_variable(
-                cast(Repeat, statements[index + 1]).times, initial.name,
-            )
-        ):
-            loop = cast(Repeat, statements[index + 1])
-            body = loop.body
-            preincrement = (
-                isinstance(initial.value, Literal)
-                and initial.value.value == 0
-                and body
-                and isinstance(body[0], ChangeVariable)
-                and body[0].name == initial.name
-                and body[0].value == Literal(1)
-                and not any(
-                    _statement_writes_variable(item, initial.name)
-                    for item in body[1:]
-                )
-            )
-            postincrement = (
-                isinstance(initial.value, Literal)
-                and initial.value.value == 1
-                and body
-                and isinstance(body[-1], ChangeVariable)
-                and body[-1].name == initial.name
-                and body[-1].value == Literal(1)
-                and not any(
-                    _statement_writes_variable(item, initial.name)
-                    for item in body[:-1]
-                )
-                and _variable_dead_after(statements, index + 2, initial.name)
-            )
-            if preincrement or postincrement:
-                optimized_body = body[1:] if preincrement else body[:-1]
-                result.append(ForEach(initial.name, loop.times, optimized_body))
-                index += 2
-                continue
-        result.append(initial)
+        loop = statements[index + 1] if index + 1 < len(statements) else None
+        if isinstance(initial, SetVariable) and isinstance(loop, Repeat) and loop.body:
+            increment = ChangeVariable(initial.name, Literal(1))
+            pre = initial.value == Literal(0) and loop.body[0] == increment
+            post = initial.value == Literal(1) and loop.body[-1] == increment
+            if pre or post:
+                body = loop.body[1:] if pre else loop.body[:-1]
+                if _can_use_for_each(loop.times, initial.name, body) and (
+                    # A postincrement ends one past the final index. An empty
+                    # for each doesn't initialize the variable at all.
+                    (pre and isinstance(loop.times, Literal) and int(loop.times.value) > 0)
+                    or _variable_dead_after(statements, index + 2, initial.name, dead_at_end)
+                ):
+                    result.append(nested(index + 1, ForEach(initial.name, loop.times, body)))
+                    index += 2
+                    continue
+        result.append(nested(index, initial))
         index += 1
     return tuple(result)
 
@@ -1101,7 +1125,8 @@ def _render_expr(expr: Expr) -> str:
     if isinstance(expr, ListLength):
         return f"length({expr.name})"
     if isinstance(expr, ListIndex):
-        return f"index_of({_render_expr(expr.value)}, {expr.name})"
+        op = "contains" if expr.contains else "index_of"
+        return f"{op}({_render_expr(expr.value)}, {expr.name})"
     if isinstance(expr, StringItem):
         return f"letter({_render_expr(expr.index)}, {_render_expr(expr.string)})"
     if isinstance(expr, StringLength):

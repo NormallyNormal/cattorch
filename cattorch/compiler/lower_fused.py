@@ -54,7 +54,7 @@ def lower_causal_score(c: _Lowering, node) -> None:
     """Scaled, causally masked attention scores from the query and key."""
     fusion = c.graph.causal_score_fusions[node.name]
     final_node, q, k = fusion.mask, fusion.query, fusion.key
-    scale, transposed_k, scale_node = fusion.scale, fusion.transposed_key, fusion.scale_node
+    scale = fusion.scale
     target_list = c.scope.get_list_for_node(final_node)
     input_lists = [c.resolve_name(q.name), c.resolve_name(k.name)]
     args = [
@@ -75,14 +75,6 @@ def lower_causal_score(c: _Lowering, node) -> None:
     instruction = _kernel_instruction(CAUSAL_SCORE_KERNEL, target_list, *args)
     c.emit(instruction, input_lists, target_list)
 
-    # Mirror the dependency releases of the materialized chain that this
-    # single instruction replaces.
-    c.scope.release_dependencies(transposed_k)
-    c.scope.release_dependencies(node)
-    if scale_node is not None:
-        c.scope.release_dependencies(scale_node)
-    c.scope.release_dependencies(final_node)
-
 
 def lower_causal_value_transpose(c: _Lowering, node) -> None:
     """Causal attention ``probs @ values`` written directly in ``[token, head, dim]`` order."""
@@ -99,8 +91,6 @@ def lower_causal_value_transpose(c: _Lowering, node) -> None:
     )
     instruction.options = {"transposed": True}
     c.emit(instruction, input_lists, target_list)
-    c.scope.release_dependencies(node)
-    c.scope.release_dependencies(transposed)
 
 
 def lower_qkv_linear(c: _Lowering, node) -> None:
@@ -127,7 +117,6 @@ def lower_qkv_linear(c: _Lowering, node) -> None:
     )
     instruction = _kernel_instruction(QKV_LINEAR_KERNEL, target_list, *args)
     c.emit(instruction, input_lists, target_list)
-    c.scope.release_dependencies(node)
 
 
 def lower_embedding_add(c: _Lowering, node) -> None:
@@ -145,9 +134,6 @@ def lower_embedding_add(c: _Lowering, node) -> None:
         )
     }
     c.emit(instruction, input_lists, target_list)
-    c.scope.release_dependencies(first)
-    c.scope.release_dependencies(second)
-    c.scope.release_dependencies(node)
 
 
 def lower_silu_mul(c: _Lowering, node) -> None:
@@ -158,8 +144,6 @@ def lower_silu_mul(c: _Lowering, node) -> None:
     args = [c.argument(input_lists[0], gate), c.argument(input_lists[1], value)]
     instruction = _kernel_instruction(SWIGLU_KERNEL, target_list, *args)
     c.emit(instruction, input_lists, target_list)
-    c.scope.release_dependencies(silu)
-    c.scope.release_dependencies(node)
 
 
 def lower_paired_swiglu(c: _Lowering, node) -> None:
@@ -220,13 +204,6 @@ def lower_paired_swiglu(c: _Lowering, node) -> None:
             options={"shard_rows": shard_rows},
         )
         c.emit(instruction, input_lists, target_list)
-        c.scope.release_dependencies(linear)
-        if entry.split is not None:
-            c.scope.release_dependencies(entry.split)
-        c.scope.release_dependencies(entry.gate_view)
-        c.scope.release_dependencies(entry.value_view)
-        c.scope.release_dependencies(entry.silu)
-        c.scope.release_dependencies(node)
         return
 
     silu, gate, value = entry
@@ -268,10 +245,6 @@ def lower_paired_swiglu(c: _Lowering, node) -> None:
         options={"shard_rows": shard_rows},
     )
     c.emit(instruction, input_lists, target_list)
-    c.scope.release_dependencies(gate)
-    c.scope.release_dependencies(value)
-    c.scope.release_dependencies(silu)
-    c.scope.release_dependencies(node)
 
 
 def lower_fused_arithmetic(c: _Lowering, node) -> None:
@@ -320,14 +293,12 @@ def lower_fused_arithmetic(c: _Lowering, node) -> None:
         },
     )
     c.emit(instruction, input_lists, target_list)
-    for fused_node in chain:
-        c.scope.release_dependencies(fused_node)
 
 
 def lower_fused_linear(c: _Lowering, node) -> None:
     """A Linear with the residual add and activation that follow it."""
     fusion = c.graph.linear_fusions[node.name]
-    final_node, epilogue, chain = fusion.final, fusion.epilogue, fusion.chain
+    final_node, epilogue = fusion.final, fusion.epilogue
     target_list = c.scope.get_list_for_node(final_node)
 
     input_lists = c.resolve_args(node)
@@ -364,6 +335,3 @@ def lower_fused_linear(c: _Lowering, node) -> None:
         epilogue=epilogue,
     )
     c.emit(instruction, input_lists, target_list)
-    c.scope.release_dependencies(node)
-    for fused_node in chain:
-        c.scope.release_dependencies(fused_node)

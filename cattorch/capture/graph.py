@@ -754,7 +754,7 @@ def _prepare_graph(
         nodes, generated_weights, registry, runtime_axes.axes, resolve_weight,
     )
     fusions = _Fusions(protected=protected)
-    _match_linear_epilogues(fusions, nodes, node_order, generated_weights)
+    _match_linear_epilogues(fusions, nodes, node_order, generated_weights, runtime_axes.axes)
     _match_swiglu(
         fusions, nodes, node_order, resolve_weight, generated_weights, runtime_axes.row_loops,
     )

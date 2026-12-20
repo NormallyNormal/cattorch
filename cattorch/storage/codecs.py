@@ -35,7 +35,11 @@ def encode_values(values, precision: Literal["float32", "float16"]) -> str:
 def _uint_bytes(values, precision: Literal["uint8", "uint16", "uint24"]) -> bytes:
     """Big-endian unsigned integers packed into 1, 2, or 3 bytes."""
     width = {"uint8": 1, "uint16": 2, "uint24": 3}[precision]
-    array = np.asarray(values, dtype=np.int64).reshape(-1)
+    array = np.asarray(values).reshape(-1)
+    if array.size and (array.dtype.kind not in "biuf" or array.min() < 0
+                       or array.max() >= 1 << (8 * width)
+                       or (array.dtype.kind == "f" and not np.equal(array, np.floor(array)).all())):
+        raise ValueError(f"values must be unsigned integers fitting {precision}")
     if width == 1:
         return array.astype(np.uint8).tobytes()
     if width == 2:

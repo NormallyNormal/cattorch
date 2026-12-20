@@ -98,7 +98,7 @@ def _js_string(value) -> str:
         return "true" if value else "false"
     if kind is int:
         return str(value) if -_EXACT_INTEGER <= value <= _EXACT_INTEGER else (
-            _js_number_string(float(value))
+            _js_number_string(_js_value(value))
         )
     if kind is float:
         if value.is_integer() and abs(value) <= _EXACT_INTEGER:
@@ -111,7 +111,10 @@ def _js_value(value):
     """A value loaded from a project as JavaScript holds it: a JSON integer
     past 2**53 is a double."""
     if value.__class__ is int and not -_EXACT_INTEGER <= value <= _EXACT_INTEGER:
-        return float(value)
+        try:
+            return float(value)
+        except OverflowError:
+            return math.inf if value > 0 else -math.inf
     return value
 
 
@@ -169,7 +172,7 @@ def _js_is_int(value) -> bool:
     if value is True or value is False:
         return True
     if value.__class__ in (int, float):
-        return value != value or float(value).is_integer()
+        return value != value or (abs(value) < 1e21 and float(value).is_integer())
     if value.__class__ is str:
         return "." not in value
     return False
@@ -194,17 +197,18 @@ def _arithmetic_factory(symbol: str, left_kind: str, right_kind: str):
         lines.append(f"        if {name} != {name}:")
         lines.append(f"            {name} = 0")
         names.append(name)
+    # Round each operation as JavaScript would, including intermediate
+    # results that a later operation brings back into the exact range.
+    lines.append(f"        result = {names[0]} {symbol} {names[1]}")
     if symbol == "*":
-        # JavaScript multiplies doubles: an integer product past 2**53 rounds.
-        lines.append(f"        product = {names[0]} * {names[1]}")
-        lines.append(
-            "        if product.__class__ is int and not "
-            f"-{_EXACT_INTEGER} <= product <= {_EXACT_INTEGER}:"
-        )
-        lines.append("            return float(product)")
-        lines.append("        return product")
-    else:
-        lines.append(f"        return {names[0]} {symbol} {names[1]}")
+        lines.append(f"        if result.__class__ is int and result == 0 and ({names[0]} < 0 or {names[1]} < 0):")
+        lines.append("            return -0.0")
+    lines.append(
+        "        if result.__class__ is int and not "
+        f"-{_EXACT_INTEGER} <= result <= {_EXACT_INTEGER}:"
+    )
+    lines.append("            return float(result)")
+    lines.append("        return result")
     lines.append("    return run")
     namespace: dict = {}
     exec("\n".join(lines), namespace)  # noqa: S102 - generated from fixed templates
@@ -331,14 +335,14 @@ class ScratchEmulator:
         for name, ids in (stage._list_name_to_ids if stage else {}).items():
             self._list_name_to_ids.setdefault(name, []).extend(ids)
 
-        if stage is None and not sprite.get("isStage"):
-            self._add_unresolved_globals()
+        if not sprite.get("isStage"):
+            self._add_unresolved_globals(stage)
 
         # Public name-based views for test convenience
         self.variables = _NameView(self._vars, self._var_name_to_ids)
         self.lists = _NameView(self._lists, self._list_name_to_ids)
 
-    def _add_unresolved_globals(self) -> None:
+    def _add_unresolved_globals(self, stage=None) -> None:
         """Create the variables and lists the blocks use without defining, as globals.
 
         A sprite loaded on its own is like one uploaded into an empty project:
@@ -355,6 +359,12 @@ class ScratchEmulator:
                 continue
             if identifier in (self._vars if kind == VARIABLES else self._lists):
                 continue
+            if stage is not None:
+                names = stage._var_name_to_ids if kind == VARIABLES else stage._list_name_to_ids
+                if name in names:
+                    remap[identifier] = names[name][0]
+                    continue
+                names[name] = [identifier]
             winner = created.setdefault((kind, name), identifier)
             if winner != identifier:
                 remap[identifier] = winner
@@ -565,7 +575,7 @@ class ScratchEmulator:
 
             def run():
                 counts[opcode] += 1
-                variables[var_id] = numeric(variables[var_id]) + numeric(value())
+                variables[var_id] = _js_value(numeric(variables[var_id]) + numeric(value()))
 
         elif opcode == "data_deletealloflist":
             list_id = fields["LIST"][1]
@@ -683,35 +693,24 @@ class ScratchEmulator:
             procedures = self._procedures
             exec_chain = self._exec_chain
             argument_ids = json.loads(mutation.get("argumentids") or "[]")
-            if not argument_ids:
-                def run():
-                    counts[opcode] += 1
-                    if proccode not in procedures:
-                        raise ValueError(f"procedure not found: {proccode}")
-                    try:
-                        exec_chain(procedures[proccode])
-                    except _StopScript:
-                        pass
-            else:
-                names = self._argument_names(proccode)
-                arguments = [
-                    (names.get(identifier), value_of(inputs[identifier]))
-                    for identifier in argument_ids if identifier in inputs
-                ]
-                frames = self._arguments
+            names = self._argument_names(proccode) if argument_ids else {}
+            arguments = [
+                (names.get(identifier), value_of(inputs[identifier]))
+                for identifier in argument_ids if identifier in inputs
+            ]
+            frames = self._arguments
 
-                def run():
-                    counts[opcode] += 1
-                    if proccode not in procedures:
-                        raise ValueError(f"procedure not found: {proccode}")
-                    frames.append({name: value() for name, value in arguments})
-                    try:
-                        exec_chain(procedures[proccode])
-                    except _StopScript:
-                        pass
-                    finally:
-                        frames.pop()
-
+            def run():
+                counts[opcode] += 1
+                if proccode not in procedures:
+                    raise ValueError(f"procedure not found: {proccode}")
+                frames.append({name: value() for name, value in arguments})
+                try:
+                    exec_chain(procedures[proccode])
+                except _StopScript:
+                    pass
+                finally:
+                    frames.pop()
         elif opcode == "control_stop":
             option = fields["STOP_OPTION"][0]
             if option != "this script":
@@ -912,7 +911,8 @@ class ScratchEmulator:
                         a.__class__ is int and b.__class__ is int and b != 0
                         and -_EXACT_INTEGER <= a <= _EXACT_INTEGER
                     ):
-                        return a % b
+                        remainder = a % b
+                        return -0.0 if remainder == 0 and a < 0 else remainder
                     if b == 0 or not math.isfinite(a) or b != b:
                         return math.nan
                     result = math.fmod(a, b)
@@ -1030,7 +1030,7 @@ class ScratchEmulator:
             lists = self._lists
             return lambda: len(lists.get(list_id, ()))
 
-        if opcode == "data_itemnumoflist":
+        if opcode in ("data_itemnumoflist", "data_listcontainsitem"):
             list_id = fields["LIST"][1]
             item_of = value_of(inputs["ITEM"])
             lists = self._lists
@@ -1044,7 +1044,7 @@ class ScratchEmulator:
                     if compare(value, wanted) == 0:
                         return index + 1
                 return 0
-            return item_number
+            return (lambda: bool(item_number())) if opcode == "data_listcontainsitem" else item_number
 
         if opcode == "operator_length":
             text = value_of(inputs["STRING"])
@@ -1199,6 +1199,8 @@ class ScratchEmulator:
         number = cls._scratch_number(value)
         if number is None or number != number or value.strip(_JS_WHITESPACE) != value:
             return value
+        if abs(number) >= 1e21 and math.isfinite(number):
+            return value
         if math.isfinite(number) and number == int(number):
             number = int(number)
         return number if _js_string(number) == value else value
@@ -1219,7 +1221,7 @@ class ScratchEmulator:
             value = int(value)
             if -_EXACT_INTEGER <= value <= _EXACT_INTEGER:
                 return value
-            return float(value)
+            return _js_value(value)
         if kind is not str:
             return None
         s = value.strip(_JS_WHITESPACE)
@@ -1227,7 +1229,7 @@ class ScratchEmulator:
             return 0
         if _JS_RADIX_NUMBER.fullmatch(s):
             whole = int(s, 0)
-            return float(whole) if whole < 2**1024 else math.inf
+            return float(_js_value(whole))
         if _JS_DECIMAL_NUMBER.fullmatch(s):
             return float(s)
         return None

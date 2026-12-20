@@ -203,6 +203,8 @@ checks correctness, not speed. It works for every kind of export:
   is inside a container; a model with several returns a
   `MultiOutputVerifyResult`, whose `outputs` are in the same order as
   `TranspileResult.outputs`. Pass the same `example_kwargs` used at export.
+  A failed forward call fails every output comparison, even for empty
+  tensors. Its error metrics are infinite and no values are compared.
   Non-tensor outputs are ignored, as in `transpile`. Outputs that don't match
   the sprite's lists raise `UnsupportedModelError`.
 - **Programs** (`ExportProgram` or `@entrypoint` markers): `calls` is a
@@ -216,7 +218,10 @@ checks correctness, not speed. It works for every kind of export:
   `max_context` or `top_k` raises `ValueError`). `calls` names the calls `"prefill"`, `"decode"` and `"reset"` with their
   token IDs, such as `ProgramCall("prefill", (torch.tensor([[1, 2, 3]]),))`;
   by default a prefill and a few decodes. Each call's `NAME logits` and
-  top-k lists are compared with the model's next-token logits, and its
+  top-k lists are compared with the model's next-token logits. Both lists
+  must contain exactly `top_k` entries when requested. The IDs must be
+  distinct integers in range and point to the expected logits in order.
+  Tied logits may select different valid IDs. Verification compares the
   `NAME status` with the status its input should give, such as
   `context full` or `too many items: NAME token ids`.
 

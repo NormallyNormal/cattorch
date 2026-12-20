@@ -13,11 +13,11 @@ an argument a model rarely uses, so a partial or failing operator may
 still work in your model; see [supported models](supported-models.md)
 for what cattorch is designed to handle.
 
-Of 2153 samples tried with PyTorch 2.15, 1940 pass.
+Of 2153 samples tried with PyTorch 2.15, 1941 pass.
 Samples were skipped when their output is random, complex, or not a tensor,
 or an input holds NaN, which a sprite rejects.
 
-## Every sample passes (401)
+## Every sample passes (402)
 
 `H`, `T`, `__getitem__`, `__radd__`, `__rdiv__`, `__rmatmul__`, `__rmod__`,
 `__rmul__`, `__rpow__`, `__rsub__`, `_batch_norm_with_update`, `_chunk_cat`,
@@ -114,7 +114,7 @@ or an input holds NaN, which a sprite rejects.
 `split_with_sizes`, `split_with_sizes_copy`, `sqrt`, `square`, `squeeze`,
 `squeeze.multiple`, `squeeze_copy`, `stack`, `std`, `std.unbiased`, `std_mean`,
 `std_mean.unbiased`, `sum`, `sum_to_size`, `t`, `t_copy`, `take`,
-`take_along_dim`, `tan`, `tanh`, `tensordot`, `tile`,
+`take_along_dim`, `tan`, `tanh`, `tensordot`, `tile`, `topk`,
 `torch.ops.aten._safe_softmax.default`, `trace`, `transpose`, `transpose_copy`,
 `trapezoid`, `trapz`, `tril`, `triu`, `true_divide`, `trunc`, `unbind`,
 `unbind_copy`, `unflatten`, `unfold`, `unfold_copy`, `unsafe_chunk`,
@@ -122,7 +122,7 @@ or an input holds NaN, which a sprite rejects.
 `var_mean`, `var_mean.unbiased`, `vdot`, `view`, `view_as`, `view_copy`,
 `vsplit`, `vstack`, `where`, `xlogy`, `zero_`, `zeros_like`
 
-## Some samples pass (17)
+## Some samples pass (16)
 
 | Operator | Passing | Most common failure |
 |---|---|---|
@@ -142,7 +142,6 @@ or an input holds NaN, which a sprite rejects.
 | `rsub` | 4/6 | `aten.sub.Tensor`: The alpha=2 variant is not supported |
 | `sub` | 4/6 | `aten.sub.Tensor`: The alpha=2 variant is not supported |
 | `tensor_split` | 4/8 | passes only with constant integer arguments |
-| `topk` | 7/8 | tracing failed (RuntimeError: narrow() cannot be applied to a 0-dim tensor.) |
 
 ## No sample passes (33)
 

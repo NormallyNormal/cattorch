@@ -207,6 +207,10 @@ class _WeightLayout:
             shards = self._row_shards(tensor)
             return shards is not None and shards.grouped
 
+        plain = {
+            member.name for record in graph.fusion_records if not record.grouped_linear
+            for member in record.covered if str(member.target) == "aten.linear.default"
+        }
         readers: dict[tuple, set[str]] = {}
         tensors: dict[tuple, torch.Tensor] = {}
         for node in graph.nodes:
@@ -226,7 +230,7 @@ class _WeightLayout:
                     if target == "aten.embedding.default" and position == 0:
                         kind = "embedding"
                     elif target == "aten.linear.default" and position == 1:
-                        kind = "linear"
+                        kind = "other" if node.name in plain else "linear"
                     else:
                         kind = "other"
                     identity = _tensor_identity(tensor)

@@ -35,6 +35,13 @@ class _BlockSharder:
             for layout in layouts.values() if len(layout.shards) > 1
         }
         self.counter = itertools.count(1)
+        self.text_tables = {
+            key for key, layout in self.by_id.items()
+            if all(isinstance(sprite["lists"][part.identifier][1], list)
+                   and sprite["lists"][part.identifier][1]
+                   and all(isinstance(value, str) for value in sprite["lists"][part.identifier][1])
+                   for part in layout.shards)
+        }
 
     @staticmethod
     def _offsets(layout: ListLayout):
@@ -134,8 +141,14 @@ class _BlockSharder:
         }
         return identifier
 
-    def _sum_reporters(self, root_id, reporter_ids):
+    def _sum_reporters(self, root_id, reporter_ids, *, text=False, boolean=False):
         """Replace ``root_id`` with ``a + (b + (c + ...))`` of the reporters."""
+        # Exactly one read contributes. Missing reads return empty text.
+        operation, a, b = ("operator_join", "STRING1", "STRING2") if text else (
+            "operator_add", "NUM1", "NUM2",
+        )
+        if boolean:
+            operation, a, b = "operator_or", "OPERAND1", "OPERAND2"
         original_parent = self.blocks[root_id].get("parent")
         last = len(reporter_ids) - 2
         identifiers = [root_id, *(self.new_id("sum") for _ in range(last))]
@@ -145,11 +158,11 @@ class _BlockSharder:
             left = reporter_ids[position]
             right = reporter_ids[-1] if position == last else identifiers[position + 1]
             self.blocks[identifier] = {
-                "opcode": "operator_add", "next": None,
+                "opcode": operation, "next": None,
                 "parent": self.blocks[left]["parent"],
                 "inputs": {
-                    "NUM1": self._reporter(left),
-                    "NUM2": self._reporter(right),
+                    a: [2, left] if boolean else self._reporter(left),
+                    b: [2, right] if boolean else self._reporter(right),
                 },
                 "fields": {}, "shadow": False, "topLevel": False,
             }
@@ -168,7 +181,7 @@ class _BlockSharder:
                 zip(layout.shards, self._offsets(layout))
             )
         ]
-        self._sum_reporters(identifier, reads)
+        self._sum_reporters(identifier, reads, text=layout.shards[0].identifier in self.text_tables)
 
     def _rewrite_length(self, identifier, block, layout):
         lengths = [self._length_reporter(shard, identifier) for shard in layout.shards]
@@ -312,6 +325,34 @@ class _BlockSharder:
         if old_next in self.blocks:
             self.blocks[old_next]["parent"] = identifier
 
+    def _prepare_index(self, identifier, block, layout):
+        """Require replayable indices before cloning reporters across shards."""
+        inputs = block.get("inputs", {})
+        index = inputs.get("INDEX")
+        if not index:
+            return
+        literal = index[1][1] if isinstance(index[1], list) else None
+        if literal == "last":
+            root = self._length_reporter(layout.shards[0], identifier)
+            self._rewrite_length(root, self.blocks[root], layout)
+            inputs["INDEX"] = self._reporter(root)
+            return
+        if literal in ("any", "random"):
+            raise NotImplementedError("sharded tensor list needs a stable index")
+        if block["opcode"] == "data_deleteoflist":
+            reporter = self.blocks[index[1]] if self._is_reporter(index) else {}
+            if (reporter.get("opcode") != "data_lengthoflist"
+                    or reporter["fields"]["LIST"][1] != layout.shards[0].identifier):
+                raise NotImplementedError("sharded tensor lists only support tail deletion")
+        stack = [index]
+        while stack:
+            spec = stack.pop()
+            if self._is_reporter(spec):
+                reporter = self.blocks[spec[1]]
+                if reporter["opcode"] in {"operator_random", "sensing_timer", "sensing_dayssince2000"}:
+                    raise NotImplementedError("sharded tensor list needs a stable index")
+                stack.extend(reporter.get("inputs", {}).values())
+
     def apply(self):
         pending = []
         priorities = {"data_lengthoflist": 0, "data_itemoflist": 1}
@@ -325,6 +366,7 @@ class _BlockSharder:
         for order, (identifier, block) in enumerate(tuple(self.blocks.items())):
             field = block.get("fields", {}).get("LIST")
             if field and field[1] in self.by_id:
+                self._prepare_index(identifier, block, self.by_id[field[1]])
                 # A read's index may hold another read, which rewriting the
                 # outer one copies per shard; rewrite the inner one first.
                 nesting = -depth(identifier) if block["opcode"] == "data_itemoflist" else 0
@@ -341,6 +383,18 @@ class _BlockSharder:
             opcode = block["opcode"]
             if opcode == "data_itemoflist":
                 self._rewrite_read(identifier, block, layout)
+            elif opcode == "data_listcontainsitem":
+                # Only a literal search can safely run independently per shard.
+                item_input = block["inputs"]["ITEM"]
+                if item_input[0] != 1 or not isinstance(item_input[1], list):
+                    raise NotImplementedError("sharded membership needs a literal search value")
+                parts = []
+                for shard in layout.shards:
+                    part = self.new_id("contains")
+                    self.blocks[part] = copy.deepcopy(block)
+                    self.blocks[part]["fields"]["LIST"] = [shard.name, shard.identifier]
+                    parts.append(part)
+                self._sum_reporters(identifier, parts, boolean=True)
             elif opcode == "data_lengthoflist":
                 self._rewrite_length(identifier, block, layout)
             elif opcode == "data_deletealloflist":
@@ -355,6 +409,10 @@ class _BlockSharder:
                 raise NotImplementedError(
                     f"sharded tensor list does not support Scratch opcode {opcode}"
                 )
+            if block.get("topLevel"):
+                for key in ("topLevel", "x", "y"):
+                    if key in block:
+                        self.blocks[identifier][key] = block[key]
 
 
 def _piece(contents, start: int, stop: int):

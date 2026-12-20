@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 import statistics
 from collections.abc import Mapping
@@ -174,7 +175,9 @@ def _compare_outputs(
         output_length_match = len(baseline_output) == len(candidate_output)
     if baseline_output and len(baseline_output) == len(candidate_output):
         output_error = max(
-            abs(left - right) for left, right in zip(baseline_output, candidate_output)
+            (0.0 if left == right else abs(left - right)
+             if math.isfinite(left) and math.isfinite(right) else math.inf)
+            for left, right in zip(baseline_output, candidate_output)
         )
     return dict(
         speedup=baseline / candidate if candidate > 0 else None,

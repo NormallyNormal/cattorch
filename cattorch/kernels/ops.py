@@ -62,7 +62,8 @@ def rotary_embedding(
 
 def _topk_shape(value, k, dim):
     shape = list(value.shape)
-    shape[dim] = k
+    if shape:
+        shape[dim] = k
     return shape
 
 
@@ -90,6 +91,8 @@ def _topk_indices(
 
     Ties keep the lower position, which is also what the Scratch kernel does.
     """
+    if value.ndim == 0:
+        return torch.topk(value, k, dim, largest, True).indices
     order = torch.sort(value, dim=dim, descending=largest, stable=True).indices
     return order.narrow(dim, 0, k)
 

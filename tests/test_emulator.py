@@ -72,6 +72,32 @@ def test_mod_by_zero_is_nan():
     assert math.isnan(_reporter("operator_mod", {"NUM1": 5, "NUM2": 0}))
 
 
+@pytest.mark.parametrize(("opcode", "left", "right", "expected"), [
+    ("operator_add", 2**53, 1, 2**53),
+    ("operator_subtract", -(2**53), 1, -(2**53)),
+    ("operator_add", 2**53, 3, 2**53 + 4),
+    ("operator_subtract", 2**53, 1, 2**53 - 1),
+])
+def test_integer_arithmetic_rounds_like_javascript(opcode, left, right, expected):
+    assert _reporter(opcode, {"NUM1": left, "NUM2": right}) == expected
+
+
+def test_change_variable_rounds_each_addition():
+    from cattorch.scratch.dsl import Program, add, append, change_var, set_var, sub, var
+
+    emulator = ScratchEmulator(Program(
+        "round", variables=("x",), lists=("out",),
+        body=(
+            set_var("x", 2**53),
+            append("out", sub(add(var("x"), 1), 2**53)),
+            change_var("x", 1),
+            append("out", var("x")),
+        ),
+    ).compile())
+    emulator.run()
+    assert emulator.lists["out"] == [0, 2**53]
+
+
 def test_empty_string_is_not_equal_to_zero():
     assert _reporter("operator_equals", {"OPERAND1": "", "OPERAND2": 0}) is False
     assert _reporter("operator_equals", {"OPERAND1": "1.0", "OPERAND2": 1}) is True
@@ -350,3 +376,13 @@ def test_for_each_reads_its_count_before_every_iteration():
     emulator.run()
     assert len(emulator.lists["grow"]) == 5
     assert emulator.variables["k"] == 5
+
+
+def test_extreme_js_numbers():
+    from cattorch.scratch.emulator import _js_value, _js_is_int
+    assert _js_value(10 ** 309) == math.inf
+    assert _js_value(-(10 ** 309)) == -math.inf
+    assert ScratchEmulator._scratch_number("0x" + "f" * 256) == math.inf
+    assert ScratchEmulator._scratch_number("0b" + "1" * 1024) == math.inf
+    assert not _js_is_int(1e21)
+    assert ScratchEmulator._to_number("1e+21") == "1e+21"

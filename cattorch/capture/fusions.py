@@ -102,6 +102,8 @@ class _FusionRecord(NamedTuple):
     # QKV reads its absorbed items through view aliases, which its matcher
     # checks itself.
     direct_readers: bool = True
+    # Only dense Linear lowering can consume interleaved weight rows.
+    grouped_linear: bool = False
 
     @property
     def absorbed(self) -> tuple:
@@ -120,7 +122,7 @@ def _fusion_records(fusions, by_name) -> tuple[_FusionRecord, ...]:
         residuals = _tensor_nodes(operand for _, operand in epilogue.epilogue)
         records.append(_FusionRecord(
             "linear", linear, epilogue.final, (linear, *epilogue.chain),
-            (*linear.all_input_nodes, *residuals),
+            (*linear.all_input_nodes, *residuals), grouped_linear=True,
         ))
     for name, entry in fusions.paired_swiglu.items():
         multiply = by_name[name]
@@ -210,6 +212,10 @@ def _check_fusions(records, fused_nodes, aliases) -> None:
     for record in records:
         if record.key.name in keys:
             fail(record, f"compiles at the same node as the {keys[record.key.name].kind} fusion")
+        if record.grouped_linear and str(record.key.target) != "aten.linear.default":
+            fail(record, "requests grouped Linear weights for a different operation")
+        if record.key not in record.covered or record.writes not in record.covered:
+            fail(record, "does not cover both its execution point and its output")
         keys[record.key.name] = record
         for node in record.absorbed:
             if node.name in absorbed:
@@ -300,7 +306,7 @@ def _check_emission_plan(graph, coded, order, shared=frozenset()) -> None:
             fail("the model's output", name)
 
 
-def _match_linear_epilogues(fusions, nodes, node_order, generated_weights):
+def _match_linear_epilogues(fusions, nodes, node_order, generated_weights, dynamic_axes):
     """A linear followed by scalar arithmetic, a residual add or an activation."""
     linear_fusions = fusions.linear
     fused_nodes = fusions.fused_nodes
@@ -350,6 +356,10 @@ def _match_linear_epilogues(fusions, nodes, node_order, generated_weights):
                     or _get_shape(other) != _get_shape(user)
                     # Nor the Linear's output, which the add may broadcast.
                     or _get_shape(current) != _get_shape(user)
+                    # A fixed row matches the one-row trace but must be
+                    # broadcast at runtime. The epilogue reads item for item.
+                    or dynamic_axes.get(other.name) != dynamic_axes.get(user.name)
+                    or dynamic_axes.get(current.name) != dynamic_axes.get(user.name)
                     or node_order.get(other.name, -1) >= node_order[node.name]
                     # The linear kernel reads one residual list.
                     or any(operation == "tensor_add" for operation, _ in epilogue)
@@ -740,8 +750,8 @@ def _match_elementwise_chains(fusions, nodes, row_loops, dynamic_axes=None, node
             ):
                 break
             chain.append(current)
-            # ReLU lowers with a branch on output, so it only ends a chain.
-            if target == "aten.relu.default" or len(current.users) != 1:
+            # ReLU and rsqrt lower with a branch on output, so they only end a chain.
+            if target in {"aten.relu.default", "aten.rsqrt.default"} or len(current.users) != 1:
                 break
             user = next(iter(current.users))
             if current not in user.args or user.args.count(current) != 1:
@@ -961,13 +971,17 @@ def _match_causal_attention(fusions, nodes, aliases, resolve_weight):
                         and str(user.target) == "aten.transpose.int"
                         and len(user.args) >= 3
                         and user.args[0] is node
-                        and sorted(d % rank for d in user.args[1:3]) == [rank - 3, rank - 2]
+                        and _swaps_heads_and_sequence(user, rank)
                         and user.name not in fused_nodes
                         and user.name not in aliases
                         and fusions.allows(node, user)
                     ):
                         fusions.causal_value_transposes[node.name] = user
                         fused_nodes.add(user.name)
+
+
+def _swaps_heads_and_sequence(transpose, rank: int) -> bool:
+    return {d % rank for d in transpose.args[1:3]} == {rank - 3, rank - 2}
 
 
 def _only_used_by(node, consumers, aliases, by_name) -> bool:
@@ -1034,6 +1048,10 @@ def _match_qkv(fusions, nodes, aliases):
             continue
         v = value_matmul.args[1]
         if not hasattr(v, "name") or str(v.target) != "aten.transpose.int":
+            continue
+        # Equal extents can hide a different permutation. The projection
+        # kernel only implements [..., sequence, head, width] -> head-major.
+        if not all(_swaps_heads_and_sequence(t, len(_get_shape(t))) for t in (q, k, v)):
             continue
         v_item = alias_source(v.args[0])
         if (

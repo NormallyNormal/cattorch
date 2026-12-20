@@ -76,9 +76,21 @@ def _merge_slots(primary: dict, secondary: dict) -> tuple[dict, dict[str, str]]:
             base = local_base(name)
             local_counts[base] = local_counts.get(base, 0) + 1
 
+    used = set(by_name)
     for sid, entry in secondary.items():
         display_name = entry[0]
         is_local = display_name.startswith(LOCAL_PREFIX)
+
+        # Distinct IDs can be intentionally coalesced by name later (for
+        # example the initialized flags of a multi-entry program).
+        if is_local and sid in merged:
+            count = local_counts.get(display_name, 1) + 1
+            while f"{display_name}_{count}" in used:
+                count += 1
+            local_counts[display_name] = count
+            display_name = f"{display_name}_{count}"
+            entry = [display_name, entry[1]]
+        used.add(display_name)
 
         if not is_local and display_name in by_name:
             # Shared slot: collapse secondary into primary
@@ -87,11 +99,6 @@ def _merge_slots(primary: dict, secondary: dict) -> tuple[dict, dict[str, str]]:
         elif sid in merged:
             # ID collision — assign a new unique ID
             new_id = f"{sid}_{uuid.uuid4().hex[:8]}"
-            if is_local:
-                # Give a unique display name so Scratch shows it as a separate list
-                count = local_counts.get(display_name, 1) + 1
-                local_counts[display_name] = count
-                entry = [f"{display_name}_{count}", entry[1]]
             merged[new_id] = entry
             remap[sid] = new_id
             if not is_local:

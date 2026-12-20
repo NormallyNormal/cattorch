@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 
 import torch
 
+from cattorch.kernels import numerics
 from cattorch.kernels.common import sigmoid_of, tanh_gelu_inner, tanh_of
-from cattorch.kernels.elementwise import _erfc_statements
+from cattorch.kernels.elementwise import _clamp_statements, _erfc_statements
 from cattorch.scratch.dsl import (
-    add, append, change_var, clear, div, gt, if_, if_else, item, lt, mathop, mod, mul, repeat,
+    add, append, change_var, clear, div, if_else, item, lt, mathop, mod, mul, repeat,
     set_var, sub, var,
 )
 
@@ -274,20 +275,14 @@ def expert_program(family, bank_lists) -> ExpertProgram:
                 )
             if "expert clamp value" not in extra_variables:
                 extra_variables.append("expert clamp value")
-            value = var("expert clamp value")
-            limits = []
-            if low is not None:
-                limits.append(if_(lt(value, low), (set_var("expert clamp value", low),)))
-            if high is not None:
-                limits.append(if_(gt(value, high), (set_var("expert clamp value", high),)))
             statements.extend((
                 set_var("expert index", 1),
                 repeat(math.prod(output_shape), (
                     set_var("expert clamp value", item(
                         materialized(node.args[0]), var("expert index"),
                     )),
-                    *limits,
-                    append(output_name, value),
+                    *_clamp_statements("expert clamp value", low, high),
+                    append(output_name, var("expert clamp value")),
                     change_var("expert index", 1),
                 )),
             ))
@@ -395,6 +390,8 @@ def expert_program(family, bank_lists) -> ExpertProgram:
             statements.extend((
                 set_var("expert index", 1),
                 repeat(math.prod(output_shape), (
+                    if_else(lt(element_value, 0), (append(output_name, numerics.nan()),),
+                            (append(output_name, div(1, power)),)) if exponent == -0.5 else
                     append(output_name, div(1, power) if exponent < 0 else power),
                     change_var("expert index", 1),
                 )),
