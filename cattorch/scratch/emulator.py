@@ -34,6 +34,7 @@ from cattorch.scratch.semantics import (
     JS_WHITESPACE as _JS_WHITESPACE,
     SECONDS_PER_DAY as _SECONDS_PER_DAY,
     js_boolean as _js_boolean,
+    js_is_int as _js_is_int,  # noqa: F401 - kept for emulator unit tests
     js_join as _js_join,
     js_string as _js_string,
     js_value as _js_value,
