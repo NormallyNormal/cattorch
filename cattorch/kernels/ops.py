@@ -288,6 +288,48 @@ def _sequence_row_fake(table, position, axis):
     return table.new_empty(shape)
 
 
+@torch.library.custom_op("cattorch::anchored_rope_pair", mutates_args=())
+def _anchored_rope_pair(
+    anchor_cos: torch.Tensor,
+    anchor_sin: torch.Tensor,
+    position: torch.Tensor,
+    stride: int,
+    layout: int,
+    delta_cos: list[float],
+    delta_sin: list[float],
+) -> torch.Tensor:
+    """Reconstruct a ``(cos, sin)`` RoPE row pair ``[2, 2 * freqs]`` from anchor rows.
+
+    Starts at anchor row ``floor(position / stride)`` and applies
+    ``position mod stride`` exact angle-addition steps in float64 using the
+    per-frequency step vectors ``(delta_cos, delta_sin)``.
+    ``layout == 0`` emits ``half`` layout (``[c, c]``); ``layout == 1`` emits
+    interleaved ``pair`` layout (``[c_0, c_0, c_1, c_1, ...]``).
+    """
+    pos = _step_index(position, anchor_cos.shape[0] * stride, "an anchored RoPE table")
+    anchor_idx, steps = divmod(pos, stride)
+    c = anchor_cos[anchor_idx].double().clone()
+    s = anchor_sin[anchor_idx].double().clone()
+    dc = torch.tensor(delta_cos, dtype=torch.float64, device=anchor_cos.device)
+    ds = torch.tensor(delta_sin, dtype=torch.float64, device=anchor_cos.device)
+    for _ in range(steps):
+        nc = c * dc - s * ds
+        ns = s * dc + c * ds
+        c, s = nc, ns
+    if layout == 0:
+        row_c = torch.cat((c, c), dim=0)
+        row_s = torch.cat((s, s), dim=0)
+    else:
+        row_c = c.repeat_interleave(2)
+        row_s = s.repeat_interleave(2)
+    return torch.stack((row_c, row_s), dim=0).to(anchor_cos.dtype)
+
+
+@_anchored_rope_pair.register_fake
+def _anchored_rope_pair_fake(anchor_cos, anchor_sin, position, stride, layout, delta_cos, delta_sin):
+    return anchor_cos.new_empty((2, anchor_cos.shape[-1] * 2))
+
+
 @torch.library.custom_op("cattorch::cached_attention", mutates_args=("k_cache", "v_cache"))
 def _cached_attention(
     q: torch.Tensor,

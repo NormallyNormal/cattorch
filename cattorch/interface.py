@@ -454,6 +454,7 @@ def item_checks(
     status = status or STATUS_VARIABLE
     index = "_cattorch check index"
     value_name = "_cattorch check value"
+    count_name = "_cattorch check count"
     invalid = (set_var(status, invalid_item(list_name)),)
     statements = []
     for read in lists or (list_name,):
@@ -478,8 +479,10 @@ def item_checks(
             else:
                 low, high = (0, rows) if isinstance(rows, int) else rows
                 checks = _index_checks(value, low, high, invalid)
+        # for_each re-evaluates its count expression every iteration in Scratch.
+        statements.append(set_var(count_name, length(read)))
         statements.append(for_each(
-            index, length(read), (set_var(value_name, item(read, var(index))), *checks),
+            index, var(count_name), (set_var(value_name, item(read, var(index))), *checks),
         ))
     return tuple(statements)
 

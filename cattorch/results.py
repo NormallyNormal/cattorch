@@ -124,6 +124,7 @@ class TranspileResult(ArtifactResult):
     broadcasts: tuple[str, ...]
     quantization: QuantizationReport | None = None
     fallback_operations: tuple[tuple[str, int], ...] = ()
+    size_breakdown: tuple[tuple[str, int], ...] = ()
 
     @property
     def output(self) -> TensorSpec:
@@ -158,6 +159,7 @@ class GenerationResult(ArtifactResult):
     broadcasts: tuple[str, ...]
     quantization: QuantizationReport | None = None
     fallback_operations: tuple[tuple[str, int], ...] = ()
+    size_breakdown: tuple[tuple[str, int], ...] = ()
 
 
 def generation_result(
@@ -212,6 +214,7 @@ def generation_result(
         ),
         quantization=result.quantization,
         fallback_operations=result.fallback_operations,
+        size_breakdown=result.size_breakdown,
     )
 
 
@@ -286,6 +289,7 @@ class ProgramResult(ArtifactResult):
     broadcasts: tuple[str, ...]
     quantization: QuantizationReport | None = None
     fallback_operations: tuple[tuple[str, int], ...] = ()
+    size_breakdown: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -302,6 +306,7 @@ class TokenizerResult(ArtifactResult):
     tokenizer_type: str
     token_count: int
     broadcasts: tuple[str, ...] = ()
+    size_breakdown: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)

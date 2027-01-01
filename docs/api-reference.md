@@ -433,10 +433,10 @@ GPTQ needs at least one calibration example, passed as `transpile`'s
 |---|---:|---|
 | `target_json_bytes` | `4 * 1024 * 1024` | Expanded JSON size that `"auto"` unrolling aims for; a warning is issued above it. `None` turns it off. |
 | `unrolling` | `"auto"` | `"auto"`, `"compact"` (smallest code), or `"speed"` (most unrolling). |
-| `id_namespace` | `None` | Three characters from `A-Z a-z 0-9 - _` included in block IDs. `None` picks a random one. `""` gives shorter IDs for a sprite that is the only generated sprite in its project. |
+| `id_namespace` | `None` | Three characters from `A-Z a-z 0-9 - _` included in block IDs. `None` derives a deterministic namespace from sprite content. `""` gives shorter IDs for a sprite that is the only generated sprite in its project. |
 | `compact_internal_names` | `False` | Shorten internal variable, list, and custom block names. |
 | `compact_schema` | `None` | Deprecated: redundant `"shadow": false` fields are now always omitted. Setting a boolean emits `DeprecationWarning` and stops working in 2.0. |
-| `layer_sharing` | `False` | Share one copy of the code across repeated layers named `blocks.0`, `blocks.1`, ... Sharing is all or nothing: if any layer doesn't fit, or there are no such layers, the model is exported without sharing and a warning says why. |
+| `layer_sharing` | `False` | Share code across matching groups of repeated layers named `blocks.0`, `blocks.1`, ... Layers with the same structure and storage format share a procedure (even when non-contiguous or mixed with other layer types). If nothing can be shared, the model is exported unshared with a warning saying why. |
 
 See [code generation](code-generation.md) before turning on `layer_sharing`.
 
@@ -487,6 +487,7 @@ Fields shared by every sprite result:
 | `broadcasts` | The messages that run the sprite: `NAME init`, `NAME forward`, `NAME prepare for save`. Each call ends by broadcasting its message followed by ` complete`. |
 | `quantization` | A `QuantizationReport`, or `None`. |
 | `fallback_operations` | Operations that have no kernel of their own and ran as PyTorch's decomposition into simpler operations, as `(operation, calls)` pairs such as `("aten.mish.default", 2)`. These usually run slower than a dedicated kernel would, and `warnings` names them too. Calls that depend only on weights are computed at export and aren't listed. |
+| `size_breakdown` | Categorized expanded JSON byte counts as `(category, bytes)` pairs summing to `expanded_json_bytes`: `weights`, `kernel_blocks`, `runtime_blocks`, `tokenizer_tables`, and `other`. |
 
 ### `GenerationResult`
 
@@ -501,13 +502,13 @@ Fields shared by every sprite result:
 | `vocabulary_size` | The number of token IDs the sprite accepts. |
 | `top_k` | The number of largest logits listed, or `None`. |
 | `broadcasts` | `NAME init`, `NAME reset`, `NAME prefill`, `NAME decode` and `NAME prepare for save`. |
-| `quantization`, `fallback_operations` | As for `TranspileResult`. |
+| `quantization`, `fallback_operations`, `size_breakdown` | As for `TranspileResult`. |
 
 ### `ProgramResult`
 
 `ArtifactResult` plus `entrypoints` (an `EntryPointResult` per entry point),
 `states` (a `StateResult` per state), `broadcasts` (the messages that run it: `NAME ENTRY` per entry point, then `NAME init`, `NAME reset` and `NAME prepare for save`), and
-`quantization` and `fallback_operations` as for a
+`quantization`, `fallback_operations`, and `size_breakdown` as for a
 `TranspileResult`, summed over the entry points.
 
 ### `EntryPointResult`
@@ -533,10 +534,10 @@ Fields shared by every sprite result:
 ### `TokenizerResult`
 
 `ArtifactResult` plus `tokenizer_type`, the kind exported (`"char"`,
-`"bpe"` or `"sentencepiece-bpe"`), `token_count`, its vocabulary size, and
-`broadcasts`, the messages that run it: `NAME tokenize` and
-`NAME detokenize`, which read and write the global `NAME text` and
-`NAME token ids`.
+`"bpe"` or `"sentencepiece-bpe"`), `token_count`, its vocabulary size,
+`broadcasts`, the messages that run it: `NAME tokenize` and `NAME detokenize`
+(which read and write the global `NAME text` and `NAME token ids`), and
+`size_breakdown` as for `TranspileResult`.
 
 ### `VerifyResult`
 

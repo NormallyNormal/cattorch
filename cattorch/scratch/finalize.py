@@ -10,10 +10,13 @@ the archive::
 
 import copy
 import hashlib
+import json
 import logging
 import re
 import uuid
 from collections.abc import Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,7 +25,7 @@ from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import warn
 from cattorch.storage.codecs import BASE92_ALPHABET
 from cattorch.projects.templates import costume_file
-from cattorch.scratch.archive import write_archive
+from cattorch.scratch.archive import dumps, write_archive, write_archive_bytes
 from cattorch.scratch.dataflow import check_list_dataflow
 from cattorch.scratch.globals import globalize
 from cattorch.scratch.ids import compact_sprite_ids
@@ -43,6 +46,248 @@ class FinalizedSprite:
     expanded_json_bytes: int
     asset_id: str
     warnings: tuple[str, ...]
+    size_breakdown: tuple[tuple[str, int], ...] = ()
+    sprite: dict | None = None
+    assets: dict[str, bytes] | None = None
+
+
+_CAPTURE_SINK: ContextVar[tuple[list[FinalizedSprite], bool] | None] = ContextVar(
+    "cattorch_capture_sprite_sink", default=None,
+)
+
+
+def is_capturing_sprite_in_memory() -> bool:
+    """Whether finalized sprites are currently being captured in memory."""
+    return _CAPTURE_SINK.get() is not None
+
+
+def last_captured_sprite(sprite_name: str | None = None) -> dict | None:
+    """Return the most recently captured in-memory sprite dict, if any."""
+    sink = _CAPTURE_SINK.get()
+    if sink is None or not sink[0]:
+        return None
+    for item in reversed(sink[0]):
+        if item.sprite is not None and (sprite_name is None or item.sprite.get("name") == sprite_name):
+            return item.sprite
+    return None
+
+
+@contextmanager
+def capture_sprite_in_memory(*, measure_archive: bool = False):
+    """Capture finalized sprites in memory instead of writing ``.sprite3`` files.
+
+    When ``measure_archive`` is true, computes exact compressed zip byte size
+    in memory (for storage benchmarks) without touching disk.
+    """
+    captured: list[FinalizedSprite] = []
+    token = _CAPTURE_SINK.set((captured, measure_archive))
+    try:
+        yield captured
+    finally:
+        _CAPTURE_SINK.reset(token)
+
+
+def _compact_json_bytes(value) -> int:
+    return len(json.dumps(value, separators=(",", ":"), allow_nan=True).encode("utf-8"))
+
+
+def _is_weight_variable(name: str) -> bool:
+    plain = name.lstrip("_")
+    if not plain.startswith("cattorch "):
+        return False
+    return (
+        plain.endswith((" payload", " table", " scales"))
+        or plain.startswith("cattorch storage ")
+    )
+
+
+def _is_weight_list(name: str) -> bool:
+    plain = name.lstrip("_")
+    return (
+        plain.startswith("W_")
+        or plain in {"cattorch f32 powers", "cattorch f16 powers", "cattorch huffman table"}
+    )
+
+
+_TOKENIZER_LIST_EXACT = frozenset({
+    "cattorch tokens", "character ids", "white space", "splitlist",
+    "sp character ids", "sp decoded tokens", "sp split", "sp tokens",
+    "merge keys", "merge ranks", "merge results",
+    "vocab", "merges", "pieces", "token_table", "byte_tokens",
+    "special", "alphabet",
+})
+
+
+def _is_tokenizer_list(name: str) -> bool:
+    plain = name.lstrip("_").lower()
+    if plain.startswith(("w_", "cattorch f32 ", "cattorch f16 ", "cattorch huffman ")):
+        return False
+    return plain in _TOKENIZER_LIST_EXACT or plain.startswith((
+        "added ", "sp ", "merge ", "tokenizer ",
+    ))
+
+
+def _is_runtime_proccode(proccode: str) -> bool:
+    plain = proccode.lstrip("_")
+    # Shared layer bodies hold model/kernel blocks, not runtime overhead.
+    if plain.startswith("cattorch shared transformer layer"):
+        return False
+    return plain.startswith((
+        "cattorch decode",
+        "cattorch unpack",
+        "cattorch interleave",
+        "cattorch init",
+        "cattorch reset",
+        "cattorch prefill",
+        "cattorch prepare for save",
+        "cattorch check",
+        "cattorch epoch",
+        "cattorch select top k",
+        "cattorch tokenize",
+        "cattorch detokenize",
+    )) or "input check" in plain or "shard check" in plain or "guard" in plain
+
+
+def _classify_sprite_entries(sprite: dict) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Classify variable, list, and block IDs while display names & broadcasts are intact."""
+    weight_var_ids: set[str] = set()
+    weight_list_ids: set[str] = set()
+    tokenizer_list_ids: set[str] = set()
+    blocks = sprite.get("blocks", {})
+    is_tokenizer_sprite = any(
+        isinstance(message, str) and message.lstrip("_").endswith(("tokenize", "detokenize"))
+        for message in sprite.get("broadcasts", {}).values()
+    ) or any(
+        isinstance(block, dict)
+        and block.get("opcode") == "event_whenbroadcastreceived"
+        and isinstance(block.get("fields", {}).get("BROADCAST_OPTION"), list)
+        and block["fields"]["BROADCAST_OPTION"]
+        and isinstance(block["fields"]["BROADCAST_OPTION"][0], str)
+        and block["fields"]["BROADCAST_OPTION"][0].lstrip("_").endswith(("tokenize", "detokenize"))
+        for block in blocks.values()
+    )
+    for var_id, entry in sprite.get("variables", {}).items():
+        if isinstance(entry, list) and entry and isinstance(entry[0], str) and _is_weight_variable(entry[0]):
+            weight_var_ids.add(var_id)
+    for list_id, entry in sprite.get("lists", {}).items():
+        if not (isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[0], str)):
+            continue
+        name = entry[0]
+        if _is_weight_list(name):
+            weight_list_ids.add(list_id)
+        elif _is_tokenizer_list(name) or (is_tokenizer_sprite and entry[1]):
+            tokenizer_list_ids.add(list_id)
+
+    runtime_ids: set[str] = set()
+    children: dict[str, list[str]] = {}
+    for bid, block in blocks.items():
+        if isinstance(block, dict):
+            parent = block.get("parent")
+            if isinstance(parent, str):
+                children.setdefault(parent, []).append(bid)
+    stack: list[str] = []
+    for bid, block in blocks.items():
+        if not isinstance(block, dict):
+            continue
+        opcode = block.get("opcode")
+        if opcode in {"event_whenflagclicked", "event_whenbroadcastreceived"}:
+            stack.append(bid)
+            continue
+        if (
+            is_tokenizer_sprite
+            and opcode == "event_broadcastandwait"
+            and block.get("topLevel")
+        ):
+            stack.append(bid)
+            continue
+        if opcode == "procedures_definition":
+            proto_ref = block.get("inputs", {}).get("custom_block")
+            proto = blocks.get(proto_ref[1]) if isinstance(proto_ref, list) and len(proto_ref) >= 2 else None
+            proccode = proto.get("mutation", {}).get("proccode", "") if isinstance(proto, dict) else ""
+            if _is_runtime_proccode(proccode):
+                stack.append(bid)
+    while stack:
+        current = stack.pop()
+        if current in runtime_ids or current not in blocks:
+            continue
+        runtime_ids.add(current)
+        block = blocks[current]
+        if isinstance(block, dict):
+            nxt = block.get("next")
+            if isinstance(nxt, str):
+                stack.append(nxt)
+            stack.extend(children.get(current, ()))
+    return weight_var_ids, weight_list_ids, tokenizer_list_ids, runtime_ids
+
+
+def json_size_breakdown(
+    sprite: dict,
+    *,
+    total_bytes: int | None = None,
+    _classification: tuple[set[str], set[str], set[str], set[str]] | None = None,
+) -> tuple[tuple[str, int], ...]:
+    """Categorize a sprite's expanded JSON bytes.
+
+    Categories sum to ``total_bytes`` (the serialized sprite JSON size):
+    ``weights``, ``kernel_blocks``, ``runtime_blocks``, ``tokenizer_tables``,
+    and ``other`` (costumes, sounds, metadata, remaining data, and JSON
+    punctuation).
+    """
+    if total_bytes is None:
+        total_bytes = _compact_json_bytes(sprite)
+
+    weight_var_ids, weight_list_ids, tokenizer_list_ids, runtime_ids = (
+        _classification if _classification is not None else _classify_sprite_entries(sprite)
+    )
+    weights = sum(
+        _compact_json_bytes({var_id: entry})
+        for var_id, entry in sprite.get("variables", {}).items()
+        if var_id in weight_var_ids
+    ) + sum(
+        _compact_json_bytes({list_id: entry})
+        for list_id, entry in sprite.get("lists", {}).items()
+        if list_id in weight_list_ids
+    )
+    tokenizer_tables = sum(
+        _compact_json_bytes({list_id: entry})
+        for list_id, entry in sprite.get("lists", {}).items()
+        if list_id in tokenizer_list_ids
+    )
+    blocks = sprite.get("blocks", {})
+    runtime_blocks = 0
+    kernel_blocks = 0
+    for bid, block in blocks.items():
+        size = _compact_json_bytes({bid: block})
+        if bid in runtime_ids:
+            runtime_blocks += size
+        else:
+            kernel_blocks += size
+
+    other = max(0, total_bytes - weights - kernel_blocks - runtime_blocks - tokenizer_tables)
+    return (
+        ("weights", weights),
+        ("kernel_blocks", kernel_blocks),
+        ("runtime_blocks", runtime_blocks),
+        ("tokenizer_tables", tokenizer_tables),
+        ("other", other),
+    )
+
+
+def format_size_breakdown(breakdown: tuple[tuple[str, int], ...]) -> str:
+    """Format a categorized size breakdown compactly in MB for warnings."""
+    labels = {
+        "weights": "weights",
+        "kernel_blocks": "kernel blocks",
+        "runtime_blocks": "runtime",
+        "tokenizer_tables": "tokenizer tables",
+        "other": "other",
+    }
+    parts = [
+        f"{labels.get(key, key)}: {size / 1_000_000:.2f} MB"
+        for key, size in breakdown
+        if size > 0
+    ]
+    return ", ".join(parts)
 
 
 def online_json_size_warning(byte_count: int, subject: str) -> str | None:
@@ -217,7 +462,9 @@ def finalize_sprite(
     Metadata for the written .sprite3 file.
     """
     output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    sink = _CAPTURE_SINK.get()
+    if sink is None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
     codegen = codegen or CodegenConfig()
     if not isinstance(codegen, CodegenConfig):
         raise TypeError("codegen must be a CodegenConfig")
@@ -226,6 +473,8 @@ def finalize_sprite(
     sprite = copy.deepcopy(data)
     _ensure_costume_menu_shadows(sprite)
     sprite = compact_sprite_ids(sprite, namespace=codegen.id_namespace)
+    # Classify IDs before display-name compaction and globalize() clear broadcasts.
+    breakdown_classification = _classify_sprite_entries(sprite)
     _mark_internal_names(
         sprite, public_data_names=public_data_names, public_procedures=public_procedures,
     )
@@ -298,36 +547,61 @@ def finalize_sprite(
                 f"which exceeds Scratch's limit of {SCRATCH_LIST_LIMIT:,}"
             )
 
-    text = write_archive(output_path, sprite, {md5ext: source_svg.read_bytes()})
+    assets = {md5ext: source_svg.read_bytes()}
+    if sink is not None:
+        captured, measure_archive = sink
+        if measure_archive:
+            text, archive_data = write_archive_bytes(sprite, assets)
+            file_size = len(archive_data)
+        else:
+            text = dumps(sprite, separators=(",", ":"))
+            file_size = 0
+    else:
+        text = write_archive(output_path, sprite, assets)
+        file_size = output_path.stat().st_size
     raw_json_size = len(text.encode())
+    breakdown = json_size_breakdown(
+        sprite, total_bytes=raw_json_size, _classification=breakdown_classification,
+    )
+    breakdown_text = format_size_breakdown(breakdown)
 
     warning_messages = []
     json_warning = online_json_size_warning(raw_json_size, "Raw sprite JSON")
     if json_warning is not None:
-        warning_messages.append(json_warning)
+        warning_messages.append(
+            f"{json_warning} Breakdown: {breakdown_text}." if breakdown_text else json_warning
+        )
     if (
         codegen.target_json_bytes is not None
         and raw_json_size > codegen.target_json_bytes
     ):
         target_mib = codegen.target_json_bytes / 1024 / 1024
-        warning_messages.append(
+        message = (
             f"Raw sprite JSON exceeds the configured {target_mib:.1f} MiB "
             "code-generation target. Use unrolling='compact' to minimize "
             "generated blocks, or raise the target for archive-based use."
         )
-
-    file_size = output_path.stat().st_size
+        warning_messages.append(
+            f"{message} Breakdown: {breakdown_text}." if breakdown_text else message
+        )
 
     for message in warning_messages:
         warn(message)
-    log.info("Written: %s (asset_id: %s)", output_path, asset_id)
-    return FinalizedSprite(
+    if sink is None:
+        log.info("Written: %s (asset_id: %s, %s)", output_path, asset_id, breakdown_text)
+    finalized = FinalizedSprite(
         path=output_path,
         archive_bytes=file_size,
         expanded_json_bytes=raw_json_size,
         asset_id=asset_id,
         warnings=tuple(warning_messages),
+        size_breakdown=breakdown,
+        sprite=sprite if sink is not None else None,
+        assets=assets if sink is not None else None,
     )
+    if sink is not None:
+        sink[0].append(finalized)
+    return finalized
 
 
 def _ensure_costume_menu_shadows(sprite: dict) -> None:

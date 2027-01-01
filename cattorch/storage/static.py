@@ -295,6 +295,9 @@ def _static_storage_decision(
         return storage.precision, None
     ndim = tensor.ndim if effective_ndim is None else effective_ndim
     if ndim < 2:
+        finite = tensor.detach()[torch.isfinite(tensor.detach())]
+        if finite.numel() and float(finite.abs().max()) > 65504:
+            return "float32", STORED_AS_VECTOR
         return "float16", STORED_AS_VECTOR
     # Quantization leaves matrices below the threshold unquantized.
     reason = STORED_BELOW_MINIMUM
@@ -731,9 +734,10 @@ def _build_interleave_program(
         copy_gap(sub(length(name), end))
         body.extend((
             clear(name),
+            set_var("interleave copy count", length(temporary)),
             for_each(
                 "interleave copy index",
-                length(temporary),
+                var("interleave copy count"),
                 (append(
                     name,
                     item(temporary, var("interleave copy index")),
@@ -745,7 +749,7 @@ def _build_interleave_program(
         "interleave_grouped_weights",
         variables=(
             "interleave group start", "interleave column",
-            "interleave copy index",
+            "interleave copy index", "interleave copy count",
         ),
         lists=(temporary, *(name for name, _ in specs)),
         body=tuple(body),
@@ -985,7 +989,7 @@ def _apply_static_storage(
                 sprite,
                 {
                     "interleave group start", "interleave column",
-                    "interleave copy index",
+                    "interleave copy index", "interleave copy count",
                 },
             )
             # Calls are prepended to init, so add the permutation first and

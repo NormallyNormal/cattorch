@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import math
 import os
@@ -606,6 +607,7 @@ class _GenerationReference:
 
     def __init__(self, model, program, registry, *, quantization, storage, sig_figs):
         self.whole: str | None = None
+        self.registry = registry
         if isinstance(program, GenerationProgram):
             method = resolved_generation_method(model, program)
             require_method(model, method, ", which GenerationProgram(method=...) names")
@@ -655,7 +657,13 @@ class _GenerationReference:
         self.read = 0
 
     def logits(self, tokens: list[int]) -> torch.Tensor:
-        with torch.no_grad(), _reading_stored_uses(self.model):
+        from cattorch.models.experts import _expert_family_context
+
+        with (
+            torch.no_grad(),
+            _reading_stored_uses(self.model),
+            _expert_family_context(self.registry.expert_families),
+        ):
             if self.states is None or self.whole is not None:
                 value = torch.tensor([tokens], dtype=torch.long)
                 run = self.model if self.whole is None else getattr(self.model, self.whole)
@@ -719,11 +727,14 @@ def _verify_generation(
 
     vocabulary = sprite.vocabulary_size if isinstance(sprite, GenerationResult) else None
     if vocabulary is None:
+        from cattorch.models.experts import _expert_family_context
+
         run = (
             reference.model if reference.states is None
             else lambda value: getattr(reference.model, reference.step)(value, *reference.initial)
         )
-        vocabulary = probe_vocabulary(run) or int(reference.logits([0]).numel())
+        with _expert_family_context(registry.expert_families):
+            vocabulary = probe_vocabulary(run) or int(reference.logits([0]).numel())
     if calls is None:
         calls = _generation_calls(vocabulary, reference.max_context)
     tokens: list[int] = []
@@ -948,6 +959,21 @@ def _verify_tensors(
 Sprite = str | Path | TranspileResult | ProgramResult | GenerationResult
 
 
+_IN_MEMORY_SPRITE: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "cattorch_in_memory_sprite", default=None,
+)
+
+
+@contextlib.contextmanager
+def use_in_memory_sprite(sprite: dict):
+    """Supply an in-memory sprite dict to ``verify`` without reading a ``.sprite3``."""
+    token = _IN_MEMORY_SPRITE.set(sprite)
+    try:
+        yield
+    finally:
+        _IN_MEMORY_SPRITE.reset(token)
+
+
 def _sprite_json(sprite, result_type, kind: str) -> dict:
     """The sprite ``verify`` was given: an export's result, or its path.
 
@@ -958,6 +984,9 @@ def _sprite_json(sprite, result_type, kind: str) -> dict:
     read and explained.
     """
     if isinstance(sprite, result_type):
+        cached = _IN_MEMORY_SPRITE.get()
+        if cached is not None and cached.get("name") == sprite.sprite_name:
+            return cached
         return read_json(sprite.path)
     if isinstance(sprite, (str, os.PathLike)) and not isinstance(sprite, bytes):
         path = input_file(sprite, ".sprite3", parameter="sprite")

@@ -18,6 +18,7 @@ from cattorch.kernels.api import Argument
 from cattorch.kernels.row_loop import captured_programs, row_loop
 from cattorch.kernels.tensor import copy_instruction
 from cattorch.scratch.block_combiner import BlockManager, combine
+from cattorch.scratch.dsl import Program, select_unroll_factors
 from cattorch.scratch.tensor_adder import TensorAdder, TensorReplacer
 from cattorch.sprite.procedures import root_blocks
 
@@ -36,7 +37,14 @@ class _Compiler:
     ``resolve_args``, ``argument`` and ``emit``.
     """
 
-    def __init__(self, graph: _GraphInfo, *, storage: StorageConfig):
+    def __init__(
+        self,
+        graph: _GraphInfo,
+        *,
+        storage: StorageConfig,
+        unroll_budget_blocks: int | None = None,
+        unroll_max_factor: int = 8,
+    ):
         self.graph = graph
         self.scope = ScopeManager()
         self.block_manager = BlockManager()
@@ -53,6 +61,9 @@ class _Compiler:
         self.statics = _StaticStore()
         self.weights = _WeightLayout(graph, storage, self.statics)
         self._compiled_output_lists: tuple[str, ...] = ()
+        self._unroll_budget_blocks = unroll_budget_blocks
+        self._unroll_max_factor = unroll_max_factor
+        self._pending_emissions: list[tuple[str | None, Program | None, object, list[str], str]] = []
 
     def _mark_full_slice_aliases(self) -> None:
         """Promote no-op full slices to aliases before lifetime analysis."""
@@ -97,8 +108,17 @@ class _Compiler:
             record = records.get(node.name)
             for consumed in record.covered if record else (node,):
                 self.scope.release_dependencies(consumed)
-        self.node_roots = len(self.emitted_roots)
-        self._materialize_output_if_needed()
+        if self._pending_emissions:
+            node_roots = len(self._pending_emissions)
+            self._materialize_output_if_needed()
+            self._flush_pending_emissions()
+            self.node_roots = node_roots
+        else:
+            node_roots = len(self.emitted_roots)
+            self._materialize_output_if_needed()
+            if self._pending_emissions:
+                self._flush_pending_emissions()
+            self.node_roots = node_roots
         # The output is always materialized into the sprite.
         assert self.sprite is not None
         return self.sprite
@@ -213,17 +233,13 @@ class _Compiler:
             static=name.startswith("W_"),
         )
 
-    def emit(self, instruction, input_lists, target_list, *, output_row=None) -> None:
-        """Generate Scratch blocks for an instruction and merge into sprite.
-
-        ``output_row`` is the items per row the instruction writes under a row
-        loop, when that isn't its node's (one step of a multiway ``cat``).
-        """
-        if self.active_node in self.graph.row_loops:
-            data = self._row_looped(instruction, input_lists, output_row)
-        else:
-            data = instruction.finalize()
-
+    def _merge_compiled(
+        self,
+        data: dict,
+        input_lists: list[str],
+        target_list: str,
+        node_name: str | None,
+    ) -> None:
         self.block_manager.new_context()
         data["blocks"] = self.block_manager.apply_to_blocks(data["blocks"])
         roots = root_blocks(data["blocks"])
@@ -231,7 +247,7 @@ class _Compiler:
             raise ValueError(f"expected one instruction root, got {roots}")
         # Output copies have no graph node, but layer sharing still needs
         # their roots to splice the wrapper before the copies.
-        self.emitted_roots.append((self.active_node or "", roots[0]))
+        self.emitted_roots.append((node_name or "", roots[0]))
 
         tensor_lists = [n for n in input_lists if not n.startswith("C_")]
         all_lists = tensor_lists + [target_list]
@@ -243,6 +259,75 @@ class _Compiler:
             self.sprite = data
         else:
             self.sprite = combine(self.sprite, data, in_place=True)
+
+    def _flush_pending_emissions(self) -> None:
+        assert self._unroll_budget_blocks is not None
+        program_indices = [
+            index for index, (_node, program, _data, _inputs, _target) in enumerate(self._pending_emissions)
+            if program is not None
+        ]
+        if program_indices:
+            used_blocks = sum(
+                len(data.get("blocks", {}))
+                for _node, program, data, _inputs, _target in self._pending_emissions
+                if program is None and isinstance(data, dict)
+            )
+            bodies = [self._pending_emissions[i][1].body for i in program_indices]
+            rewritten = select_unroll_factors(
+                bodies,
+                budget_blocks=max(0, self._unroll_budget_blocks - used_blocks),
+                factor_limit=self._unroll_max_factor,
+            )
+            for idx, new_body in zip(program_indices, rewritten):
+                node_name, program, data, input_lists, target_list = self._pending_emissions[idx]
+                assert program is not None
+                updated = Program(
+                    program.name,
+                    variables=program.variables,
+                    lists=program.lists,
+                    list_values=program.list_values,
+                    variable_values=program.variable_values,
+                    body=new_body,
+                    optimize_loops=program.optimize_loops,
+                    when_flag_clicked=program.when_flag_clicked,
+                )
+                self._pending_emissions[idx] = (
+                    node_name, updated, data, input_lists, target_list,
+                )
+        for node_name, program, data, input_lists, target_list in self._pending_emissions:
+            compiled = program.compile() if program is not None else data
+            self._merge_compiled(compiled, input_lists, target_list, node_name)
+        self._pending_emissions.clear()
+
+    def emit(self, instruction, input_lists, target_list, *, output_row=None) -> None:
+        """Generate Scratch blocks for an instruction and merge into sprite.
+
+        ``output_row`` is the items per row the instruction writes under a row
+        loop, when that isn't its node's (one step of a multiway ``cat``).
+        """
+        if self._unroll_budget_blocks is not None:
+            if self.active_node in self.graph.row_loops:
+                data = self._row_looped(instruction, input_lists, output_row)
+                self._pending_emissions.append(
+                    (self.active_node, None, data, list(input_lists), target_list)
+                )
+            elif hasattr(instruction, "build_program"):
+                program = instruction.build_program()
+                self._pending_emissions.append(
+                    (self.active_node, program, None, list(input_lists), target_list)
+                )
+            else:
+                data = instruction.finalize()
+                self._pending_emissions.append(
+                    (self.active_node, None, data, list(input_lists), target_list)
+                )
+            return
+
+        if self.active_node in self.graph.row_loops:
+            data = self._row_looped(instruction, input_lists, output_row)
+        else:
+            data = instruction.finalize()
+        self._merge_compiled(data, input_lists, target_list, self.active_node)
 
     def _row_looped(self, instruction, input_lists, output_row=None) -> dict:
         """Run a one-row kernel once per row of its runtime-length inputs."""

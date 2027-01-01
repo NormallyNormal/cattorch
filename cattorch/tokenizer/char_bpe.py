@@ -367,7 +367,7 @@ def _build_character_tokenizer_sprite(
     lookup = _CharacterLookup(characters)
     lists = (
         ("tokens", "token_ids", _TOKENIZED, *lookup.lists("_characters"), "_character ids")
-        + (("splitlist", "merge_keys", "merge_ids") if bpe else ())
+        + (("splitlist", "_pair_ranks", "merge_keys", "merge_ids") if bpe else ())
     )
     values: dict[str, Sequence[int | float | str]] = {
         "tokens": tokens, "token_ids": [], _TOKENIZED: [],
@@ -377,6 +377,7 @@ def _build_character_tokenizer_sprite(
         del values["_characters"]
     if bpe:
         values["splitlist"] = []
+        values["_pair_ranks"] = []
         vocab_size = len(tokens)
         values["merge_keys"] = [left * vocab_size + right for left, right, _ in merges]
         values["merge_ids"] = [merged for _, _, merged in merges]
@@ -405,36 +406,60 @@ def _build_character_tokenizer_sprite(
     )
     merge_body: tuple[Statement, ...] = ()
     if bpe:
-        scan = (
-            change_var("idx", 1),
-            set_var(
-                "candidate",
-                index_of(
-                    "merge_keys",
-                    add(
-                        item("splitlist", add(var("idx"), 1)),
-                        mul(item("splitlist", var("idx")), len(tokens)),
-                    ),
+        no_merge = len(merges) + 1
+        vocab_size = len(tokens)
+
+        def pair_rank(pos_expr):
+            return index_of(
+                "merge_keys",
+                add(
+                    item("splitlist", add(pos_expr, 1)),
+                    mul(item("splitlist", pos_expr), vocab_size),
+                ),
+            )
+
+        def store_rank(pos_expr, *, append_mode: bool):
+            target_update = (
+                (lambda val: append("_pair_ranks", val))
+                if append_mode
+                else (lambda val: replace("_pair_ranks", pos_expr, val))
+            )
+            return (
+                set_var("candidate", pair_rank(pos_expr)),
+                if_else(
+                    gt(var("candidate"), 0),
+                    (target_update(var("candidate")),),
+                    (target_update(no_merge),),
+                ),
+            )
+
+        init_ranks = (
+            clear("_pair_ranks"),
+            set_var("idx", 0),
+            repeat(
+                sub(length("splitlist"), 1),
+                (
+                    change_var("idx", 1),
+                    *store_rank(var("idx"), append_mode=True),
                 ),
             ),
+        )
+        scan = (
+            change_var("idx", 1),
+            set_var("candidate", item("_pair_ranks", var("idx"))),
             if_(
-                gt(var("candidate"), 0),
+                lt(var("candidate"), var("best_rank")),
                 (
-                    if_(
-                        lt(var("candidate"), var("best_rank")),
-                        (
-                            set_var("best_rank", var("candidate")),
-                            set_var("best_idx", var("idx")),
-                        ),
-                    ),
+                    set_var("best_rank", var("candidate")),
+                    set_var("best_idx", var("idx")),
                 ),
             ),
         )
         merge_once = (
-            set_var("best_rank", len(merges) + 1),
+            set_var("best_rank", no_merge),
             set_var("best_idx", 0),
             set_var("idx", 0),
-            repeat(sub(length("splitlist"), 1), scan),
+            repeat(length("_pair_ranks"), scan),
             if_else(
                 eq(var("best_idx"), 0),
                 (set_var("merging", 0),),
@@ -445,10 +470,21 @@ def _build_character_tokenizer_sprite(
                         item("merge_ids", var("best_rank")),
                     ),
                     delete("splitlist", add(var("best_idx"), 1)),
+                    delete("_pair_ranks", var("best_idx")),
+                    # Only the two pairs adjacent to the merged token changed.
+                    if_(
+                        gt(var("best_idx"), 1),
+                        store_rank(sub(var("best_idx"), 1), append_mode=False),
+                    ),
+                    if_(
+                        lt(var("best_idx"), length("splitlist")),
+                        store_rank(var("best_idx"), append_mode=False),
+                    ),
                 ),
             ),
         )
         merge_body = (
+            *init_ranks,
             set_var("merging", 1),
             repeat_until(eq(var("merging"), 0), merge_once),
         )

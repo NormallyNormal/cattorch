@@ -236,8 +236,16 @@ def _logical_list_sizes(
         sizes["output"] = sizes.pop(output_name)
 
     if generation is not None:
+        tok_per_shard = graph.generation.cache_tokens_per_shard
         for name, cache_width in graph.generation.cache_widths.items():
-            sizes[name] = generation.max_context * cache_width
+            shards = graph.generation.cache_shard_names.get(name)
+            if tok_per_shard > 0 and shards:
+                for index, shard_name in enumerate(shards):
+                    start = index * tok_per_shard
+                    stop = min(start + tok_per_shard, generation.max_context)
+                    sizes[shard_name] = (stop - start) * cache_width
+            else:
+                sizes[name] = generation.max_context * cache_width
         sizes[interface.PREFILL_BUFFER] = generation.max_context
         if generation.top_k is not None:
             sizes[interface.TOP_K_VALUES] = generation.top_k
@@ -358,7 +366,7 @@ def _add_input_checks(sprite: dict, checks: Sequence[Sequence], lists: Sequence[
     _rename_procedure(sprite, interface.FORWARD, _CHECKED_FORWARD)
     wrapper = Program(
         "checked_forward",
-        variables=(STATUS_VARIABLE, "_cattorch check index", "_cattorch check value", _EPOCH),
+        variables=(STATUS_VARIABLE, "_cattorch check index", "_cattorch check value", "_cattorch check count", _EPOCH),
         lists=tuple(dict.fromkeys(lists)),
         body=(
             set_var(STATUS_VARIABLE, interface.OK),

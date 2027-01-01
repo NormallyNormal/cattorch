@@ -395,7 +395,7 @@ def _add_split_checks(sprite: dict, split_checks, layouts, name_of) -> dict:
                 body.append(if_(ok, items))
         sprite = add_warp_procedure(sprite, procedure, Program(
             f"program_split_check_{position}",
-            variables=(STATUS_VARIABLE, "_cattorch check index", "_cattorch check value"), lists=shards, body=body,
+            variables=(STATUS_VARIABLE, "_cattorch check index", "_cattorch check value", "_cattorch check count"), lists=shards, body=body,
         ), x=2240, y=160 + 160 * position)
     return sprite
 
@@ -491,7 +491,7 @@ def _build_entry_wrapper(
         if kind is not None:
             items = interface.item_checks(display(name), *kind, lists=(name,))
             if items:
-                variables.update(("_cattorch check index", "_cattorch check value"))
+                variables.update(("_cattorch check index", "_cattorch check value", "_cattorch check count"))
                 body.append(if_(ok, items))
 
     temporary_specs = result.outputs
@@ -1206,7 +1206,7 @@ def transpile_program(
         combined, lifecycle_variables | {
             STATUS_VARIABLE, *initialized_variables,
             # Each entry point's checks of its input items use one.
-            "_cattorch check index", "_cattorch check value",
+            "_cattorch check index", "_cattorch check value", "_cattorch check count",
         },
     )
     if _hidden_outputs:
@@ -1390,6 +1390,7 @@ def transpile_program(
         broadcasts=broadcasts,
         quantization=quantization_report,
         fallback_operations=tuple(sorted(fallbacks.items())),
+        size_breakdown=finalized.size_breakdown,
     )
     if _has_lengths(program):
         check_entry_lengths(

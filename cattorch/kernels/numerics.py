@@ -3,6 +3,7 @@ from cattorch.scratch.dsl import (
     add, append, change_var, contains, div, eq, gt, if_, if_else, item, lt, mul,
     not_, repeat, set_var, var,
 )
+from cattorch.scratch.semantics import NAN_TEXT, NEG_INF_TEXT, POS_INF_TEXT
 
 
 def nan():
@@ -11,11 +12,11 @@ def nan():
 
 def is_nan(value):
     # Scratch falls back to a text comparison when one operand is NaN.
-    return eq(value, "NaN")
+    return eq(value, NAN_TEXT)
 
 
 def finite(value):
-    return eq(mul(lt(value, "Infinity"), gt(value, "-Infinity")), 1)
+    return eq(mul(lt(value, POS_INF_TEXT), gt(value, NEG_INF_TEXT)), 1)
 
 
 def smaller(candidate, current):
@@ -28,12 +29,12 @@ def normalized_write(ctx, norm, index, out, writes, *, reject_inf: bool = False)
     any_bad = ctx.temp_var("has nan")
     bad = ctx.temp_var("bad row")
     offset = ctx.temp_var("row offset")
-    has_bad = contains(norm.source.list, "NaN")
+    has_bad = contains(norm.source.list, NAN_TEXT)
     bad_item = (lambda value: not_(finite(value))) if reject_inf else is_nan
     if reject_inf:
         has_bad = gt(add(
             has_bad,
-            add(contains(norm.source.list, "Infinity"), contains(norm.source.list, "-Infinity")),
+            add(contains(norm.source.list, POS_INF_TEXT), contains(norm.source.list, NEG_INF_TEXT)),
         ), 0)
     prefix = set_var(any_bad, has_bad)
     return prefix, (

@@ -37,10 +37,16 @@ class _BlockSharder:
         self.counter = itertools.count(1)
         self.text_tables = {
             key for key, layout in self.by_id.items()
-            if all(isinstance(sprite["lists"][part.identifier][1], list)
-                   and sprite["lists"][part.identifier][1]
-                   and all(isinstance(value, str) for value in sprite["lists"][part.identifier][1])
-                   for part in layout.shards)
+            if any(
+                isinstance(sprite["lists"][part.identifier][1], list)
+                and sprite["lists"][part.identifier][1]
+                for part in layout.shards
+            )
+            and all(
+                isinstance(sprite["lists"][part.identifier][1], list)
+                and all(isinstance(value, str) for value in sprite["lists"][part.identifier][1])
+                for part in layout.shards
+            )
         }
 
     @staticmethod
@@ -331,7 +337,7 @@ class _BlockSharder:
         index = inputs.get("INDEX")
         if not index:
             return
-        literal = index[1][1] if isinstance(index[1], list) else None
+        literal = index[1][1] if index[0] == 1 and isinstance(index[1], list) else None
         if literal == "last":
             root = self._length_reporter(layout.shards[0], identifier)
             self._rewrite_length(root, self.blocks[root], layout)

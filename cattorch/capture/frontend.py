@@ -864,10 +864,10 @@ def _capture_fx(model, example_inputs, example_kwargs=None) -> CapturedGraph:
         value = _resolve_attr(graph_module, str(node.target))
         if isinstance(value, torch.Tensor):
             state_inputs[node.name] = value
-            # PyTorch 2.6 does not attach ``val``/``tensor_meta`` to make_fx
-            # get_attr nodes, while newer releases do. The analyzer only
-            # needs tensor shape/dtype, so normalize the stable information
-            # from the resolved state tensor instead of version-branching.
+            # Some older make_fx paths omit ``val``/``tensor_meta`` on get_attr
+            # nodes. The analyzer only needs tensor shape/dtype, so normalize
+            # the stable information from the resolved state tensor instead of
+            # version-branching.
             node.meta.setdefault("val", value)
 
     output = next((node for node in nodes if node.op == "output"), None)

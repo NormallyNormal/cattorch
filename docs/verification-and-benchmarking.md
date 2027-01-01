@@ -178,10 +178,10 @@ cattorch analyze-benchmark downloaded-project.sb3
 ```
 
 Each `BenchmarkCase` gives the seconds one call of each variant took and the
-speedup. Scratch's timer is coarse (about 0.033-second steps in browser
-runs), so raise `repeats` until each result is many times longer than
-that. Repeat runs, and compare results only from the same browser, machine,
-and Scratch settings.
+speedup. Benchmarks measure elapsed time using Scratch's `days since 2000`
+reporter (millisecond resolution), and you can still raise `repeats` to reduce
+run-to-run noise. Repeat runs, and compare results only from the same browser,
+machine, and Scratch settings.
 
 Related: [benchmark API reference](api-reference.md#benchmark-api) and the
 [repository benchmark guide](../benchmarks/README.md).

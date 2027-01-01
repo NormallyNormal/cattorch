@@ -146,7 +146,7 @@ def _expert_graph_signature(module: nn.Module, example_input: torch.Tensor) -> t
             return tuple(argument(item) for item in value)
         if isinstance(value, dict):
             return tuple(sorted((key, argument(item)) for key, item in value.items()))
-        return ("literal", value)
+        return ("literal", type(value).__qualname__, value)
 
     names = {}
     result = []

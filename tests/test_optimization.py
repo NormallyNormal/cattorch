@@ -683,7 +683,7 @@ def test_benchmark_suite_runs_init_before_timed_repeats_and_analyzes(tmp_path):
     assert opcodes[:5] == [
         "data_deletealloflist",
         "event_broadcastandwait",  # init
-        "sensing_resettimer",
+        "data_setvariableto",      # start timestamp (days since 2000)
         "control_repeat",          # forwards
         "data_addtolist",
     ]

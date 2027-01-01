@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 
 from cattorch.scratch.remap import remap_ids
@@ -53,11 +55,26 @@ def _base64url_uint(value: int, *, width: int = 1) -> str:
     return encoded.rjust(width, ID_ALPHABET[0])
 
 
-def _default_namespace() -> str:
-    # Eighteen random bits are enough for the overwhelmingly common case of a
-    # single cattorch sprite, while retaining collision protection when a few
-    # independently exported sprites are combined.
-    return _base64url_uint(uuid.uuid4().int & ((1 << 18) - 1), width=3)
+def _default_namespace(sprite: dict | None = None) -> str:
+    # Derive three Base64url characters from the sprite's content so repeated
+    # exports match byte for byte by default while distinct models usually get
+    # distinct namespaces.
+    if sprite is None:
+        return _base64url_uint(uuid.uuid4().int & ((1 << 18) - 1), width=3)
+    digest = hashlib.sha256()
+    digest.update(str(sprite.get("name", "")).encode("utf-8"))
+    for section in ("blocks", "variables", "lists", "broadcasts", "comments"):
+        entries = sprite.get(section, {})
+        digest.update(f"\0{section}:{len(entries)}".encode("utf-8"))
+        for key in sorted(entries):
+            value = entries[key]
+            digest.update(key.encode("utf-8"))
+            if isinstance(value, list) and value:
+                digest.update(json.dumps(value[0], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                if len(value) > 1 and isinstance(value[1], list):
+                    digest.update(f":{len(value[1])}".encode("utf-8"))
+    value = int.from_bytes(digest.digest()[:3], "big") & ((1 << 18) - 1)
+    return _base64url_uint(value, width=3)
 
 
 def uniquify_data_ids(sprite: dict) -> None:
@@ -84,7 +101,7 @@ def compact_sprite_ids(sprite: dict, *, namespace: str | None = None) -> dict:
     compilation while reducing expanded project JSON without changing display
     names, values, or block semantics.
     """
-    namespace = _default_namespace() if namespace is None else namespace
+    namespace = _default_namespace(sprite) if namespace is None else namespace
     if namespace and len(namespace) != 3:
         raise ValueError(
             "namespace must contain exactly three Base64url characters, "

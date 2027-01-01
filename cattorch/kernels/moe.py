@@ -68,7 +68,7 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
         "sum", "maximum", "denominator", "route", "best", "selected",
         "hidden row", "gate index", "gate sum", "up sum",
         "feature", "hidden index", "down index", "output index",
-        "selected denominator", "gate expert base", "down expert base", "route weight",
+        "selected denominator", "gate expert base", "down expert base", "gate row start", "down row start", "route weight",
         *(f"v{i}" for i in range(8)),
         *(f"gate sum {offset}" for offset in range(1, 5)),
         *(f"up sum {offset}" for offset in range(1, 5)),
@@ -210,14 +210,12 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
         grouped_hidden = (
             repeat(grouped_hidden_rows // 4, (
                 set_var("left index", var("input start")),
-                set_var("gate index", add(
-                    var("gate expert base"),
-                    add(mul(var("hidden row"), width), 1),
-                )),
+                set_var("gate index", var("gate row start")),
                 *(set_var(f"gate sum {offset}", 0) for offset in range(1, 5)),
                 *(set_var(f"up sum {offset}", 0) for offset in range(1, 5)),
                 *grouped_gate_up_loop,
                 *silu_products,
+                change_var("gate row start", 4 * width),
                 change_var("hidden row", 4),
             )),
         )
@@ -226,10 +224,7 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
         scalar_hidden = (
             repeat(hidden_size - grouped_hidden_rows, (
                 set_var("left index", var("input start")),
-                set_var("gate index", add(
-                    var("gate expert base"),
-                    add(mul(var("hidden row"), width), 1),
-                )),
+                set_var("gate index", var("gate row start")),
                 set_var("gate sum", 0),
                 set_var("up sum", 0),
                 *_static_unrolled_repeat(width, gate_up_dot),
@@ -240,6 +235,7 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
                     ),
                     var("up sum"),
                 )),
+                change_var("gate row start", width),
                 change_var("hidden row", 1),
             )),
         )
@@ -290,15 +286,13 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
         grouped_output = (
             repeat(grouped_output_rows // 4, (
                 set_var("hidden index", 1),
-                set_var("down index", add(
-                    var("down expert base"),
-                    add(mul(var("feature"), hidden_size), 1),
-                )),
+                set_var("down index", var("down row start")),
                 *(set_var(f"down sum {offset}", 0) for offset in range(1, 5)),
                 *grouped_down_loop,
                 *(statement
                   for offset in range(1, 5)
                   for statement in store_output(f"down sum {offset}", offset - 1)),
+                change_var("down row start", 4 * hidden_size),
                 change_var("feature", 4),
             )),
         )
@@ -307,13 +301,11 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
         scalar_output = (
             repeat(output_width - grouped_output_rows, (
                 set_var("hidden index", 1),
-                set_var("down index", add(
-                    var("down expert base"),
-                    add(mul(var("feature"), hidden_size), 1),
-                )),
+                set_var("down index", var("down row start")),
                 set_var("sum", 0),
                 *_static_unrolled_repeat(hidden_size, down_dot),
                 *store_output("sum"),
+                change_var("down row start", hidden_size),
                 change_var("feature", 1),
             )),
         )
@@ -327,10 +319,12 @@ def _emit_stacked_swiglu_moe(ctx: KernelContext):
             "gate expert base",
             mul(var("expert"), hidden_size * width),
         ),
+        set_var("gate row start", add(var("gate expert base"), 1)),
         set_var(
             "down expert base",
             mul(var("expert"), output_width * hidden_size),
         ),
+        set_var("down row start", add(var("down expert base"), 1)),
         clear(hidden),
         set_var("hidden row", 0),
         *grouped_hidden,
@@ -455,7 +449,9 @@ def _selected_routes(ctx, routes, weights, top_k, experts):
             ),
         )
     candidate = var("candidate score")
+    route_base = ctx.temp_var("route base")
     return (
+        set_var(route_base, mul(var("token"), experts)),
         set_var("route", 0),
         repeat(top_k, (
             set_var("expert", 1), set_var("best", "-Infinity"),
@@ -463,7 +459,7 @@ def _selected_routes(ctx, routes, weights, top_k, experts):
             repeat(experts, (
                 if_(eq(index_of(routes, var("expert")), 0), (
                     set_var("candidate score", item(
-                        selection, add(mul(var("token"), experts), var("expert")),
+                        selection, add(var(route_base), var("expert")),
                     )),
                     if_else(
                         eq(var("selected"), 0),
@@ -482,7 +478,7 @@ def _selected_routes(ctx, routes, weights, top_k, experts):
             )),
             append(routes, var("selected")),
             append(weights, item(
-                combination, add(mul(var("token"), experts), var("selected")),
+                combination, add(var(route_base), var("selected")),
             )),
             change_var("route", 1),
         )),

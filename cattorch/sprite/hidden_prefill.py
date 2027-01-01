@@ -41,14 +41,15 @@ def _shared_layer_attention(graph: _GraphInfo) -> str:
 
 
 def _guard_hidden_layer_tail(
-    sprite: dict, graph: _GraphInfo, emitted_roots: list, attention: str,
+    sprite: dict, graph: _GraphInfo, emitted_roots: list, attention: str, *,
+    stop: str | None = None,
 ) -> None:
     """Skip what a hidden prefill token never reads in ``attention``'s layer.
 
     That is the query, which only feeds the attention output, and everything
     after the attention. Its K/V append still runs. In a shared layer, the
     work stops at the end of the layer's code and the gate is the layer tail;
-    otherwise it runs to the end of the step.
+    otherwise it runs to the end of the step (or ``stop``).
     """
     gate = _LAYER_TAIL if graph.generation.banked_caches else PROJECT_OUTPUT
     root_entries = emitted_roots
@@ -57,8 +58,8 @@ def _guard_hidden_layer_tail(
     if attention_position + 1 < len(root_entries):
         following = root_entries[attention_position + 1][1]
         # In a shared layer, a following root of another layer was removed.
-        if following in sprite["blocks"]:
-            _gate_chain(sprite, following, gate)
+        if following in sprite["blocks"] and following != stop:
+            _gate_chain(sprite, following, gate, stop=stop)
     query_only = _query_only_nodes(graph, attention)
     position = 0
     while position < attention_position:

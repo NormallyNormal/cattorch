@@ -389,6 +389,11 @@ once even when it spans several lists: the embedding reads the head's shards.
 When another operation or a custom kernel needs the table in a different
 layout from the head's, it is stored twice and `result.warnings` says so.
 
+> **Note:** On generic sharded lists (those not handled by specialized row or
+> cache tiling), out-of-range shard reads return `""`, which addition turns into
+> `0`. Crossing 200,000 items therefore coerces `-0` and `NaN` to `0`, and
+> non-numeric text to numbers.
+
 ## Project size
 
 cattorch reports `archive_bytes` (the compressed file) and

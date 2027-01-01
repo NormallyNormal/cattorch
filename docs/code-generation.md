@@ -77,13 +77,12 @@ them when:
   unshared. So does an elementwise operation fused with a layer's last
   operation, such as `x * 2` right after the last layer or at the start of
   each layer; a normalization or linear layer there is fine;
-- every layer computes the same operations, with the same shapes and
-  constants, and weights of the same sizes, stored the same way: a layer
-  whose weights are quantized differently (another `QuantizationConfig`
-  override, group size, or none) keeps the model unshared, since one bank
-  holds every layer's weights in one format. Layers with a
-  [mixture of experts](programs-and-moe.md#mixture-of-experts) block aren't
-  shared, since each layer's experts are an expert family of their own;
+- every layer in a shared group computes the same operations, with the same
+  shapes, constants, and weight storage format. Layers that differ (such as
+  alternating sliding-window/full attention, dense/MoE layers, or per-layer
+  quantization overrides) are grouped into separate equivalence classes: each
+  group of two or more layers shares a procedure, and unique layers stay
+  inline;
 - for [cached generation](generation.md#layer-sharing), every attention block
   sits in its own layer and every layer's cache has the same width.
 
@@ -94,11 +93,9 @@ a layer's weight or a tensor with the same values: it reads that layer's
 rows of the bank. The quantization report lists every layer's weights with
 the storage the bank gives them.
 
-Sharing is all or nothing: if any layer doesn't fit, the model is exported
-without sharing. Whenever `layer_sharing=True` shares nothing, the export
-warns once, in `result.warnings` and as a `CattorchWarning`, and the warning
-says why, such as which layer differs from `blocks.0`. A model with no
-`blocks.N` layers warns too, since the option had no effect. In a
+Whenever `layer_sharing=True` shares nothing, the export warns once, in
+`result.warnings` and as a `CattorchWarning`, and the warning says why. A
+model with no `blocks.N` layers warns too, since the option had no effect. In a
 [program](programs-and-moe.md), each entry point is shared on its own: an
 entry point without repeated layers, such as one that resets state, isn't
 reported, an entry point whose layers couldn't be shared is reported by
@@ -106,9 +103,11 @@ name, and a program in which no entry point has repeated layers warns once.
 
 ## Reproducible exports and multiple sprites
 
-Generated block IDs include a random three-character namespace. For
-reproducible exports, set `id_namespace` to three characters from `A-Z`,
-`a-z`, `0-9`, `-`, or `_`:
+Generated block IDs include a three-character namespace derived
+deterministically from the sprite's content, so identical exports match byte
+for byte by default. To pick a specific namespace (for example, to guarantee
+separate IDs across multiple sprites), set `id_namespace` to three characters
+from `A-Z`, `a-z`, `0-9`, `-`, or `_`:
 
 ```python
 CodegenConfig(id_namespace="m01")

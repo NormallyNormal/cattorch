@@ -103,6 +103,10 @@ class _WeightLayout:
         # id(weight) -> (weak reference to it, its storage list cap).
         self._shard_limits: dict[int, tuple[weakref.ref, int]] = {}
         self._tied_weights, self._grouped_tied_weights = self._find_tied_weights()
+        # (tensor_identity, interleaved) -> (shard list names, row counts)
+        self._shared_row_shards: dict[tuple[tuple, bool], tuple[list[str], tuple[int, ...]]] = {}
+        # Tied table list names already split into row shards by embedding_weight.
+        self._sharded_tied_tables: set[str] = set()
 
     def _row_shard_limit(self, weight: torch.Tensor) -> int:
         """The most values in each row shard of an output-major ``weight``.
@@ -293,6 +297,10 @@ class _WeightLayout:
         if not grouped and not oversized:
             return input_lists, (), False
 
+        if table is not None and tied and (identity, grouped) in self._shared_row_shards:
+            names, row_counts = self._shared_row_shards[(identity, grouped)]
+            return [input_lists[0], *names, *input_lists[2:]], row_counts, grouped
+
         interleaved_table = tied and grouped and identity in self._grouped_tied_weights
         if interleaved_table and not oversized:
             # Keep one physical copy of a tied token embedding/output head.
@@ -330,12 +338,58 @@ class _WeightLayout:
             # Plain row shards: the table itself, sharded at their boundaries.
             self.statics.shard_alignments[table] = inner
             self.statics.tied_aliases[table] = tuple(names)
+            self._shared_row_shards[(identity, grouped)] = (names, tuple(row_counts))
         elif tied:
             self.statics.tied_copies[table] = (
                 "a Linear reads it in four-row groups, and another operation "
                 "or a custom kernel reads it in rows"
             )
         return [input_lists[0], *names, *input_lists[2:]], tuple(row_counts), grouped
+
+    def embedding_weight(self, node, input_lists):
+        """Cut an oversized embedding table into whole-row shards so lookup
+        selects one physical shard per token instead of summing every shard.
+
+        When the table is tied to a Linear output head with the same row
+        layout, the shards are cached in ``_shared_row_shards`` so
+        ``linear_weight`` reuses the exact same lists.
+        """
+        weight = self.graph.resolve_weight(node.args[0].name)
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+            return input_lists, (), False
+        table = input_lists[0] if input_lists[0].startswith("W_") else None
+        if table is None:
+            return input_lists, (), False
+        columns, inner = weight.shape
+        identity = _tensor_identity(weight)
+        interleaved = identity in self._grouped_tied_weights
+        if interleaved:
+            plan = self._row_shards(weight)
+            if plan is None or plan[1] >= columns:
+                return input_lists, (), True
+            rows_per_shard = plan[1]
+        else:
+            rows_per_shard = self._row_shard_limit(weight) // inner
+            if rows_per_shard < 1 or rows_per_shard >= columns:
+                return input_lists, (), False
+
+        cached = self._shared_row_shards.get((identity, interleaved))
+        if cached is not None:
+            names, row_counts = cached
+            return [*names, *input_lists[1:2]], row_counts, interleaved
+
+        shards = self._store_row_shards(
+            weight,
+            rows_per_shard,
+            interleaved=interleaved,
+            key=lambda index: f"emb_{node.name}_weight_{index}",
+        )
+        names = [name for name, _ in shards]
+        row_counts = tuple(tensor.shape[0] for _, tensor in shards)
+        self._shared_row_shards[(identity, interleaved)] = (names, row_counts)
+        if identity in self._tied_weights:
+            self._sharded_tied_tables.add(table)
+        return [*names, *input_lists[1:2]], row_counts, interleaved
 
     def _store_paired_swiglu_weights(
         self,

@@ -22,7 +22,7 @@ from cattorch.kernels.registry import (
 )
 from cattorch.interface import input_name, output_name
 from cattorch.capture.op_sets import (
-    _ADVANCE_POSITION, _CACHED_ATTENTION, _NOOP_OPS, _SEQUENCE_ROW, _SPLIT_OPS, _TENSOR_GENERATORS,
+    _ADVANCE_POSITION, _ANCHORED_ROPE_PAIR, _CACHED_ATTENTION, _NOOP_OPS, _SEQUENCE_ROW, _SPLIT_OPS, _TENSOR_GENERATORS,
     _get_shape, _is_value_preserving_cast,
 )
 from cattorch.capture.fusions import (
@@ -75,6 +75,8 @@ def _generation_state_names(nodes, state: dict[str, torch.Tensor]) -> set[str]:
             roles = node.args[3:6]
         elif target == _SEQUENCE_ROW:
             roles = node.args[1:2]
+        elif target == _ANCHORED_ROPE_PAIR:
+            roles = node.args[2:3]
         else:
             continue
         for argument in roles:
@@ -271,6 +273,8 @@ class _GenerationInfo:
     banked_caches: bool = False
     cache_layers: int = 1
     cache_layer_width: int = 0
+    cache_tokens_per_shard: int = 0
+    cache_shard_names: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass

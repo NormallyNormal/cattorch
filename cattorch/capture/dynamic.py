@@ -376,8 +376,11 @@ def check_entry_lengths(
         quantization=quantization, storage=storage, sig_figs=sig_figs,
         gptq_reference=gptq_reference, gptq_report=gptq_report,
     )
+    from cattorch.scratch.finalize import last_captured_sprite
+
     double = float64_copy(reference) if exact else None
-    emulator = ScratchEmulator(read_json(result.path))
+    cached = last_captured_sprite(result.sprite_name)
+    emulator = ScratchEmulator(cached if cached is not None else read_json(result.path))
     states = {state.name: state for state in program.states}
 
     def replayed(model, entry, inputs, overrides, *, in_float64=False):
@@ -673,7 +676,7 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
     in place and returned.
     """
     from cattorch.scratch.dsl import (
-        Program, add, append, call, change_var, clear, copy_list, div, for_each, item, length, mul,
+        Program, append, call, change_var, clear, copy_list, div, for_each, item, length,
         set_var, var,
     )
     ((index, _),) = spec.items()
@@ -693,11 +696,13 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
     rename_lists(sprite, {public_input: private_input, **dict(outputs)})
     body = (
         *(clear(public) for public, _ in outputs),
-        set_var(unit, 0),
-        for_each("_cattorch units", div(length(public_input), input_size), (
+        set_var(unit, 1),
+        set_var("_cattorch units count", div(length(public_input), input_size)),
+        for_each("_cattorch units", var("_cattorch units count"), (
             clear(private_input),
             for_each(position, input_size, (
-                append(private_input, item(public_input, add(mul(var(unit), input_size), var(position)))),
+                append(private_input, item(public_input, var(unit))),
+                change_var(unit, 1),
             )),
             call("_cattorch forward unit"),
             *(
@@ -705,12 +710,11 @@ def run_per_unit(sprite: dict, spec, input_shapes, output_count: int) -> dict:
                 for public, private in outputs
                 for statement in copy_list(private, public, position, clear_first=False)
             ),
-            change_var(unit, 1),
         )),
     )
     program = Program(
         "forward_by_unit",
-        variables=(unit, position, "_cattorch units"),
+        variables=(unit, position, "_cattorch units", "_cattorch units count"),
         lists=(public_input, private_input, *(entry for pair in outputs for entry in pair)),
         body=body,
     )

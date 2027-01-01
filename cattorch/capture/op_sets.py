@@ -64,6 +64,7 @@ def _graph_handled_operations() -> frozenset[str]:
 
 _CACHED_ATTENTION = "cattorch.cached_attention.default"
 _SEQUENCE_ROW = "cattorch.sequence_row.default"
+_ANCHORED_ROPE_PAIR = "cattorch.anchored_rope_pair.default"
 _ADVANCE_POSITION = "cattorch.advance_position.default"
 
 

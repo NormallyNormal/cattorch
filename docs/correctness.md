@@ -29,6 +29,10 @@ Inspect changed documents with `python tests/export_hashes.py --diff NAME`.
 After verifying behavior, record intentional changes with
 `python tests/export_hashes.py --write` and rerun the export checks.
 
+> **Browser math parity:** CI runs `@scratch/scratch-vm` under Node (V8).
+> Firefox and Safari use different math libraries, so last-bit differences on
+> transcendental operations across browsers aren't covered by Node CI.
+
 ## Second audit follow-up
 
 The numbers below refer to the second correctness audit. A direct helper

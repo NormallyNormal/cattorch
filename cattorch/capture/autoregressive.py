@@ -1353,6 +1353,151 @@ def _replace_at(value, path, new):
     return type(value)(items)
 
 
+# Minimum context length before switching RoPE (cos, sin) tables to anchored
+# recurrence (keeps small test fixtures compact and hash-stable).
+_ANCHORED_ROPE_MIN_ROWS = 64
+_ANCHORED_ROPE_TOLERANCE = 1e-5
+
+
+@dataclass(frozen=True)
+class _AnchoredRopeSpec:
+    cos_node: str
+    sin_node: str
+    row_shape: tuple[int, ...]
+    anchor_cos: torch.Tensor
+    anchor_sin: torch.Tensor
+    stride: int
+    layout: int  # 0 = "half", 1 = "pair"
+    delta_cos: tuple[float, ...]
+    delta_sin: tuple[float, ...]
+
+
+def _rope_2d_view(table: SequenceTable) -> torch.Tensor | None:
+    """Return ``[rows, width]`` if ``table`` varies only along ``axis`` and ``-1``."""
+    shape = table.shape
+    axis = table.axis % len(shape)
+    if len(shape) < 2 or axis == len(shape) - 1:
+        return None
+    if not table.dtype.is_floating_point or table.sources is not None:
+        return None
+    width = shape[-1]
+    if width < 2 or width % 2 != 0:
+        return None
+    if any(size != 1 for index, size in enumerate(shape[:-1]) if index != axis):
+        return None
+    return table.value.detach().reshape(shape[axis], width)
+
+
+def _match_rope_pair(
+    first: SequenceTable, second: SequenceTable,
+) -> tuple[_AnchoredRopeSpec, _AnchoredRopeSpec] | None:
+    """Check if ``(first, second)`` obey constant-step anchored RoPE recurrence."""
+    if (
+        first.axis != second.axis
+        or first.shape != second.shape
+        or first.dtype != second.dtype
+    ):
+        return None
+    a = _rope_2d_view(first)
+    b = _rope_2d_view(second)
+    if a is None or b is None:
+        return None
+    rows, width = a.shape
+    if rows < _ANCHORED_ROPE_MIN_ROWS:
+        return None
+    half = width // 2
+
+    # Detect duplicated layout: half ([x..x]) vs pair ([x0, x0, x1, x1, ...]).
+    a_d = a.double()
+    b_d = b.double()
+    if (
+        torch.allclose(a_d[:, :half], a_d[:, half:], atol=_ANCHORED_ROPE_TOLERANCE, rtol=0.0)
+        and torch.allclose(b_d[:, :half], b_d[:, half:], atol=_ANCHORED_ROPE_TOLERANCE, rtol=0.0)
+    ):
+        layout = 0
+        ua, ub = a_d[:, :half], b_d[:, :half]
+    elif (
+        torch.allclose(a_d[:, 0::2], a_d[:, 1::2], atol=_ANCHORED_ROPE_TOLERANCE, rtol=0.0)
+        and torch.allclose(b_d[:, 0::2], b_d[:, 1::2], atol=_ANCHORED_ROPE_TOLERANCE, rtol=0.0)
+    ):
+        layout = 1
+        ua, ub = a_d[:, 0::2], b_d[:, 0::2]
+    else:
+        return None
+
+    # Identify cos vs sin from row 0 (sin(0) == 0, cos(0) == positive scale).
+    if float(ub[0].abs().max()) <= _ANCHORED_ROPE_TOLERANCE and float(ua[0].min()) > 1e-4:
+        cos_table, sin_table = first, second
+        uc, us = ua, ub
+    elif float(ua[0].abs().max()) <= _ANCHORED_ROPE_TOLERANCE and float(ub[0].min()) > 1e-4:
+        cos_table, sin_table = second, first
+        uc, us = ub, ua
+    else:
+        return None
+
+    scale = uc[0]
+    dc = uc[1] / scale
+    ds = us[1] / scale
+    if float((dc * dc + ds * ds - 1.0).abs().max()) > _ANCHORED_ROPE_TOLERANCE:
+        return None
+
+    stride = 32 if rows >= 512 else 16
+    anchor_cos_d = uc[::stride]
+    anchor_sin_d = us[::stride]
+    # Verify exact bounded recurrence across every row in [0, rows).
+    cur_c = anchor_cos_d[0].clone()
+    cur_s = anchor_sin_d[0].clone()
+    for pos in range(rows):
+        if pos % stride == 0:
+            cur_c = anchor_cos_d[pos // stride].clone()
+            cur_s = anchor_sin_d[pos // stride].clone()
+        else:
+            nc = cur_c * dc - cur_s * ds
+            ns = cur_s * dc + cur_c * ds
+            cur_c, cur_s = nc, ns
+        if (
+            float((cur_c - uc[pos]).abs().max()) > _ANCHORED_ROPE_TOLERANCE
+            or float((cur_s - us[pos]).abs().max()) > _ANCHORED_ROPE_TOLERANCE
+        ):
+            return None
+
+    row_shape = list(cos_table.shape)
+    row_shape[cos_table.axis % len(row_shape)] = 1
+    spec = _AnchoredRopeSpec(
+        cos_node=cos_table.node,
+        sin_node=sin_table.node,
+        row_shape=tuple(row_shape),
+        anchor_cos=anchor_cos_d.to(cos_table.dtype).contiguous(),
+        anchor_sin=anchor_sin_d.to(sin_table.dtype).contiguous(),
+        stride=stride,
+        layout=layout,
+        delta_cos=tuple(float(value) for value in dc.tolist()),
+        delta_sin=tuple(float(value) for value in ds.tolist()),
+    )
+    return spec, spec
+
+
+def _plan_anchored_rope(tables: tuple[SequenceTable, ...]) -> dict[str, _AnchoredRopeSpec]:
+    """Match RoPE ``(cos, sin)`` table pairs eligible for anchored recurrence."""
+    matched: dict[str, _AnchoredRopeSpec] = {}
+    used: set[str] = set()
+    for index, first in enumerate(tables):
+        if first.node in used or _rope_2d_view(first) is None:
+            continue
+        for second in tables[index + 1:]:
+            if second.node in used:
+                continue
+            found = _match_rope_pair(first, second)
+            if found is not None:
+                spec, _ = found
+                matched[spec.cos_node] = spec
+                matched[spec.sin_node] = spec
+                used.add(spec.cos_node)
+                used.add(spec.sin_node)
+                break
+    return matched
+
+
 def build_step_module(
     adapted: nn.Module, plan: SequencePlan,
 ) -> SequenceStepModule:
@@ -1401,9 +1546,66 @@ def build_step_module(
         for name in block.internal:
             internal.setdefault(name, block.module_path or f"#{block.index}")
     tables = {table.node: table for table in plan.tables}
+    anchored_rope = _plan_anchored_rope(plan.tables)
+    rope_buffers: list[tuple[_AnchoredRopeSpec, tuple[str, str], tuple[torch.fx.Node, torch.fx.Node]]] = []
     table_buffers: list[tuple[torch.Tensor, str]] = []
     # See ``quantization._storage_sources``.
     storage_sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def rope_pair_nodes(spec: _AnchoredRopeSpec) -> tuple[torch.fx.Node, torch.fx.Node]:
+        for existing, _, outputs in rope_buffers:
+            if (
+                existing.stride == spec.stride
+                and existing.layout == spec.layout
+                and existing.row_shape == spec.row_shape
+                and existing.delta_cos == spec.delta_cos
+                and existing.delta_sin == spec.delta_sin
+                and existing.anchor_cos.dtype == spec.anchor_cos.dtype
+                and existing.anchor_cos.shape == spec.anchor_cos.shape
+                and torch.equal(existing.anchor_cos, spec.anchor_cos)
+                and torch.equal(existing.anchor_sin, spec.anchor_sin)
+            ):
+                return outputs
+        index = len(rope_buffers)
+        cos_name = f"rope_anchor_cos_{index}"
+        sin_name = f"rope_anchor_sin_{index}"
+        root.register_buffer(cos_name, spec.anchor_cos.detach().clone())
+        root.register_buffer(sin_name, spec.anchor_sin.detach().clone())
+        # Emit shared anchored RoPE once right after `position` (outside any
+        # transformer layer) so layer_sharing never sees a layer=None node
+        # interleaved inside layer 0.
+        with graph.inserting_after(position_node):
+            cos_attr = graph.get_attr(cos_name)
+        with graph.inserting_after(cos_attr):
+            sin_attr = graph.get_attr(sin_name)
+        with graph.inserting_after(sin_attr):
+            pair_node = graph.call_function(
+                torch.ops.cattorch.anchored_rope_pair.default,
+                (
+                    cos_attr,
+                    sin_attr,
+                    position_node,
+                    spec.stride,
+                    spec.layout,
+                    list(spec.delta_cos),
+                    list(spec.delta_sin),
+                ),
+            )
+        with graph.inserting_after(pair_node):
+            cos_flat = graph.call_function(torch.ops.aten.select.int, (pair_node, 0, 0))
+        with graph.inserting_after(cos_flat):
+            sin_flat = graph.call_function(torch.ops.aten.select.int, (pair_node, 0, 1))
+        with graph.inserting_after(sin_flat):
+            cos_row = graph.call_function(
+                torch.ops.aten.reshape.default, (cos_flat, list(spec.row_shape)),
+            )
+        with graph.inserting_after(cos_row):
+            sin_row = graph.call_function(
+                torch.ops.aten.reshape.default, (sin_flat, list(spec.row_shape)),
+            )
+        outputs = (cos_row, sin_row)
+        rope_buffers.append((spec, (cos_name, sin_name), outputs))
+        return outputs
 
     def table_buffer(table: SequenceTable) -> str:
         for value, name in table_buffers:
@@ -1478,6 +1680,14 @@ def build_step_module(
             removed[node.name] = internal[node.name]
             continue
         if node.name in tables:
+            if node.name in env:
+                continue
+            rope_spec = anchored_rope.get(node.name)
+            if rope_spec is not None:
+                cos_row, sin_row = rope_pair_nodes(rope_spec)
+                env[rope_spec.cos_node] = cos_row
+                env[rope_spec.sin_node] = sin_row
+                continue
             table = tables[node.name]
             new = graph.call_function(
                 torch.ops.cattorch.sequence_row.default,

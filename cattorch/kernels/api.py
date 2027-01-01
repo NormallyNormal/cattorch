@@ -459,7 +459,7 @@ class _KernelInstruction:
                 if isinstance(value, torch.Tensor):
                     context.inputs[name] = replace(info, value=value)
 
-    def finalize(self):
+    def build_program(self) -> Program:
         context = self.context
         context.options = dict(self.options or {})
         body = tuple(self.kernel.emit(context))
@@ -470,7 +470,10 @@ class _KernelInstruction:
             lists=context.lists,
             list_values=context.list_values,
             body=body,
-        ).compile()
+        )
+
+    def finalize(self):
+        return self.build_program().compile()
 
     @classmethod
     def validate_node(

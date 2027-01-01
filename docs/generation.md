@@ -113,16 +113,14 @@ shared code checks whether it is running as the final layer. Set it to
 
 ## Layer sharing
 
-`CodegenConfig(layer_sharing=True)` shares one block of code across repeated
-layers when the attention blocks sit in consecutive modules named `blocks.0`,
-`blocks.1`, and so on. The caches are then banked into one list per K and V
-(the internal lists `_cattorch K cache` and `_cattorch V cache`). Models with other layer names, such as
-Hugging Face's `model.layers.N`, export without sharing and with one list per
-layer (`_cattorch K cache 1`, `_cattorch V cache 1`, ...). If the layers
-can't be shared, for example because the MLP widths differ, or the model has
-no `blocks.N` layers, cattorch exports without sharing, with a warning in
-`result.warnings` that says why. Sharing makes sprites smaller. See
-[layer sharing](code-generation.md#layer-sharing) for what can be shared.
+`CodegenConfig(layer_sharing=True)` shares code across matching groups of
+repeated layers when the attention blocks sit in modules named `blocks.0`,
+`blocks.1`, and so on (models with other layer names, such as `model.layers.N`,
+export without sharing). Caches for shared layers are banked together; if
+banking pushes a cache past 200,000 items, attention loops split at shard
+boundaries and a warning notes the sharded cache. If no layers can be shared,
+cattorch exports without sharing and warns why. Sharing makes sprites smaller.
+See [layer sharing](code-generation.md#layer-sharing) for details.
 
 ## Quantization
 

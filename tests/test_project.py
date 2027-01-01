@@ -181,10 +181,10 @@ def test_generation_stops_at_the_end_token_and_the_context(generator):
 
 
 def test_sampling_follows_the_softmax(tmp_path):
-    from cattorch.projects.project import _BEST, _INDEX, _PICK, _TOTAL
+    from cattorch.projects.project import _BEST, _BEST_VALUE, _INDEX, _LENGTH, _PICK, _TOTAL
 
     program = Program(
-        "sample", lists=("logits",), variables=(_INDEX, _BEST, _TOTAL, _PICK, "heat"),
+        "sample", lists=("logits",), variables=(_INDEX, _BEST, _BEST_VALUE, _LENGTH, _TOTAL, _PICK, "heat"),
         variable_values={"heat": 0.5}, list_values={"logits": [0.0, 0.5, 1.0]},
         body=_sample("logits", "heat"),
     )

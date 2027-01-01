@@ -1,5 +1,6 @@
 """``CodegenConfig(layer_sharing=True)``: what it shares, and the warning when it can't."""
 
+import re
 import warnings
 
 import pytest
@@ -57,11 +58,18 @@ class Stack(nn.Module):
         return value * 0
 
 
-def shared_procedure(result):
-    return any(
-        block.get("mutation", {}).get("proccode", "").endswith(PROCEDURE)
+def shared_procedures(result):
+    pattern = re.compile(rf"{re.escape(PROCEDURE)}(?: \d+)?$")
+    return [
+        block.get("mutation", {}).get("proccode", "")
         for block in load_sprite(result.path)["blocks"].values()
-    )
+        if block.get("opcode") == "procedures_prototype"
+        and pattern.search(block.get("mutation", {}).get("proccode", ""))
+    ]
+
+
+def shared_procedure(result):
+    return bool(shared_procedures(result))
 
 
 def export(model, inputs, path, codegen=SHARED):
@@ -133,13 +141,25 @@ def test_shared_integer_banks_preserve_exact_values_and_validation(tmp_path, com
 
 
 def test_unshareable_layers_warn_with_the_reason(tmp_path):
-    model = Stack("input", hiddens=(16, 16, 12)).eval()
-    with pytest.warns(CattorchWarning, match=r"`blocks\.2` doesn't compute the same operations"):
+    model = Stack("input", hiddens=(16, 12)).eval()
+    with pytest.warns(CattorchWarning, match=r"`blocks\.1` doesn't compute the same operations"):
         result = transpile(model, torch.randn(1, 4, 8), tmp_path / "mixed", codegen=SHARED)
     (message,) = result.warnings
     assert message.startswith("layer_sharing=True didn't share the model's layers")
     assert message.endswith("it was exported without layer sharing")
     assert not shared_procedure(result)
+
+
+def test_partial_layer_mismatch_shares_matching_class(tmp_path):
+    torch.manual_seed(11)
+    model = Stack("input", hiddens=(16, 16, 12)).eval()
+    value = torch.randn(1, 4, 8)
+    plain, _ = export(model, value, tmp_path / "plain", CodegenConfig())
+    result, emitted = export(model, value, tmp_path / "mixed")
+    assert not result.warnings and not emitted
+    assert len(shared_procedures(result)) == 1
+    assert result.block_count < plain.block_count
+    assert verify(model, value, result).passed
 
 
 def test_a_model_without_repeated_layers_warns_only_when_sharing_was_asked_for(tmp_path):
@@ -268,12 +288,11 @@ class TwoLists(nn.Module):
 
 @pytest.mark.parametrize("model, reason", [
     (Dataflow("pairs"), "more than one tensor of layer `blocks.0` is read outside it"),
-    (Dataflow("embeddings"), "layer `blocks.0` reads different tensors from the other layers"),
     (Dataflow("skip"), "layer `blocks.0`'s output is read after the next layer"),
     (Dataflow("all"), "layer `blocks.0`'s output is read after the next layer"),
     (Between("between"), "code from outside the `blocks.N` layers runs between them"),
     (TwoLists(), "more than one `blocks` list (`decoder.blocks`, `encoder.blocks`)"),
-], ids=["pairs", "embeddings", "skip", "all", "between", "two-lists"])
+], ids=["pairs", "skip", "all", "between", "two-lists"])
 def test_layers_whose_tensors_one_call_cant_carry_are_not_shared(tmp_path, model, reason):
     # Shared, these computed wrong numbers: every call runs layer 0's code on
     # layer 0's lists and carries only one tensor to the next call.
@@ -284,6 +303,18 @@ def test_layers_whose_tensors_one_call_cant_carry_are_not_shared(tmp_path, model
     (message,) = result.warnings
     assert emitted == [message] and reason in message
     assert not shared_procedure(result)
+    assert verify(model, value, result).passed
+
+
+def test_embeddings_pattern_shares_layers_after_first(tmp_path):
+    # Layer 0 reads (value, value) while layers 1 and 2 read (carried, value),
+    # so equivalence classes keep layer 0 in place and share layers 1 and 2.
+    torch.manual_seed(6)
+    model = Dataflow("embeddings").eval()
+    value = torch.randn(1, 4, 8)
+    result, emitted = export(model, value, tmp_path / "shared")
+    assert not result.warnings and not emitted
+    assert len(shared_procedures(result)) == 1
     assert verify(model, value, result).passed
 
 
@@ -463,17 +494,122 @@ def test_layers_quantized_differently_are_not_banked_together(tmp_path, override
     model = MLPStack().eval()
     value = torch.randn(1, 3, 16)
     quantization = QuantizationConfig(bits=4, min_quantized_values=16, overrides=overrides)
+    plain = transpile(
+        model, value, tmp_path / "plain", codegen=CodegenConfig(), quantization=quantization,
+    )
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         result = transpile(
             model, value, tmp_path / "override", codegen=SHARED, quantization=quantization,
         )
     emitted = [str(item.message) for item in caught if issubclass(item.category, CattorchWarning)]
-    assert not shared_procedure(result)
-    assert len(emitted) == 1 and "are stored in different formats" in emitted[0], emitted
+    # The three identically quantized layers share one procedure while the
+    # overridden layer stays in its own singleton with its exact format.
+    assert not emitted
+    assert len(shared_procedures(result)) == 1
+    assert result.block_count < plain.block_count
     # Every layer keeps the storage the configuration asks for.
     assert not any(item.name.endswith("[float16]") for item in result.quantization.tensors)
     assert verify(model, value, result, quantization=quantization).passed
+
+
+def test_quantization_overrides_form_multiple_equivalence_classes(tmp_path):
+    torch.manual_seed(1)
+    model = MLPStack().eval()
+    value = torch.randn(1, 3, 16)
+    # Non-contiguous classes: layers {0, 3} in 8-bit, layers {1, 2} in 4-bit.
+    quantization = QuantizationConfig(
+        bits=4, min_quantized_values=16,
+        overrides={"blocks.0.fc2": 8, "blocks.3.fc2": 8},
+    )
+    plain = transpile(
+        model, value, tmp_path / "plain", codegen=CodegenConfig(), quantization=quantization,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = transpile(
+            model, value, tmp_path / "shared", codegen=SHARED, quantization=quantization,
+        )
+    emitted = [str(item.message) for item in caught if issubclass(item.category, CattorchWarning)]
+    assert not emitted
+    assert len(shared_procedures(result)) == 2
+    assert result.block_count < plain.block_count
+    assert not any(item.name.endswith("[float16]") for item in result.quantization.tensors)
+    assert verify(model, value, result, quantization=quantization).passed
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("kind, expected_procedures", [
+    # Alternating sliding-window (0, 2) and full attention (1, 3).
+    ("gpt_oss", 2),
+    # Layer 0 dense singleton; layers 1, 2, 3 MoE share one procedure.
+    ("deepseek_v3", 1),
+    # Alternating dense (0, 2) and MoE (1, 3) via decoder_sparse_step=2.
+    ("qwen3_moe", 2),
+])
+def test_huggingface_moe_alternating_layers_share_by_equivalence_class(
+    tmp_path, kind, expected_procedures,
+):
+    transformers = pytest.importorskip("transformers")
+    from cattorch import GenerationProgram
+    from cattorch.interface import TOKEN_IDS
+
+    tiny = dict(
+        vocab_size=64, hidden_size=16, intermediate_size=24, num_hidden_layers=4,
+        num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=32,
+    )
+    configs = {
+        "gpt_oss": ("GptOssConfig", dict(
+            num_local_experts=4, num_experts_per_tok=2, head_dim=8, sliding_window=4,
+        )),
+        "deepseek_v3": ("DeepseekV3Config", dict(
+            n_routed_experts=4, num_experts_per_tok=2, n_group=2, topk_group=1,
+            moe_intermediate_size=12, first_k_dense_replace=1, n_shared_experts=1,
+            num_key_value_heads=2, q_lora_rank=8, kv_lora_rank=8,
+            qk_rope_head_dim=4, qk_nope_head_dim=4, v_head_dim=8,
+        )),
+        "qwen3_moe": ("Qwen3MoeConfig", dict(
+            num_experts=4, num_experts_per_tok=2, moe_intermediate_size=12,
+            head_dim=8, decoder_sparse_step=2,
+        )),
+    }
+    config_name, extra = configs[kind]
+    config_class = getattr(transformers, config_name, None)
+    if config_class is None:
+        pytest.skip(f"transformers has no {config_name}")
+    torch.manual_seed(7)
+    model = transformers.AutoModelForCausalLM.from_config(
+        config_class(**{**tiny, **extra}),
+    ).eval()
+    program = GenerationProgram(max_context=8, hidden_prefill=(kind == "gpt_oss"))
+    plain = transpile(model, program, tmp_path / f"{kind}-plain", codegen=CodegenConfig())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = transpile(model, program, tmp_path / f"{kind}-shared", codegen=SHARED)
+    emitted = [str(item.message) for item in caught if issubclass(item.category, CattorchWarning)]
+    assert not emitted
+    assert len(shared_procedures(result)) == expected_procedures
+    assert result.block_count < plain.block_count
+
+    emulator = load_emulator(result.path)
+
+    def assert_logits(prefix):
+        expected = model(torch.tensor([prefix])).logits[0, -1]
+        actual = torch.tensor(emulator.lists["cattorch logits"])
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
+
+    emulator.run_procedure("cattorch init")
+    prefix = [3, 17, 5]
+    emulator.lists[TOKEN_IDS] = list(prefix)
+    emulator.run_procedure("cattorch prefill")
+    assert emulator.variables["cattorch status"] == "ok"
+    assert_logits(prefix)
+    for token in (40, 9):
+        prefix.append(token)
+        emulator.lists[TOKEN_IDS] = [token]
+        emulator.run_procedure("cattorch decode")
+        assert emulator.variables["cattorch status"] == "ok"
+        assert_logits(prefix)
 
 
 def test_a_shared_bank_is_traced_to_every_layer():

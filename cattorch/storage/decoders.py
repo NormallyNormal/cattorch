@@ -667,8 +667,9 @@ def _build_banked_unpack_program(specs: list[EncodedList]) -> Program:
                         set_var("decode byte start", 1),
                         set_var("decode byte length", length(_DECODED_BYTES)),
                         call(f"cattorch decode {scale_precision}"),
+                        set_var("decode copy count", length(_DECODED_VALUES)),
                         for_each(
-                            "decode copy index", length(_DECODED_VALUES),
+                            "decode copy index", var("decode copy count"),
                             (append(
                                 _DECODED_SCALES,
                                 item(_DECODED_VALUES, var("decode copy index")),
@@ -756,7 +757,7 @@ def _build_banked_unpack_program(specs: list[EncodedList]) -> Program:
     return Program(
         "unpack_banked_weights",
         variables=(
-            _ACTIVE_PAYLOAD, "decode copy index", "decode total values",
+            _ACTIVE_PAYLOAD, "decode copy index", "decode copy count", "decode total values",
             "decode group size", "decode byte start", "decode byte length",
             "decode scale start",
             *(("decode byte width",) if uses_uint else ()),

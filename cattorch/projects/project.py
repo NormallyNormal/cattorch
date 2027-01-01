@@ -83,6 +83,8 @@ from cattorch.projects.stage import _claim, _install, _list_messages
 
 _INDEX = "_cattorch demo index"
 _BEST = "_cattorch demo best"
+_BEST_VALUE = "_cattorch demo best value"
+_LENGTH = "_cattorch demo length"
 _TOTAL = "_cattorch demo total"
 _PICK = "_cattorch demo pick"
 _DEMO = "Demo"
@@ -96,9 +98,11 @@ def _argmax(values: str) -> tuple:
     """Set ``_BEST`` to the one-based position of the largest item."""
     return (
         set_var(_BEST, 1),
-        for_each(_INDEX, length(values), (
-            if_(gt(item(values, var(_INDEX)), item(values, var(_BEST))),
-                (set_var(_BEST, var(_INDEX)),)),
+        set_var(_BEST_VALUE, item(values, 1)),
+        set_var(_LENGTH, length(values)),
+        for_each(_INDEX, var(_LENGTH), (
+            if_(gt(item(values, var(_INDEX)), var(_BEST_VALUE)),
+                (set_var(_BEST, var(_INDEX)), set_var(_BEST_VALUE, item(values, var(_INDEX))))),
         )),
     )
 
@@ -116,15 +120,15 @@ def _sample(logits: str, temperature: str) -> tuple:
     return (
         *_argmax(logits),
         if_(gt(var(temperature), 0), (
-            set_var(_PICK, item(logits, var(_BEST))),
+            set_var(_PICK, var(_BEST_VALUE)),
             set_var(_TOTAL, 0),
-            for_each(_INDEX, length(logits), (change_var(_TOTAL, weight(var(_INDEX))),)),
+            for_each(_INDEX, var(_LENGTH), (change_var(_TOTAL, weight(var(_INDEX))),)),
             # ``pick random`` with whole-number bounds returns whole numbers.
             set_var(_TOTAL, mul(var(_TOTAL), div(random(1, 1000000), 1000000))),
             # Walk the cumulative weights to the drawn point. The last
             # position catches rounding that leaves a little weight over.
-            set_var(_BEST, length(logits)),
-            for_each(_INDEX, length(logits), (
+            set_var(_BEST, var(_LENGTH)),
+            for_each(_INDEX, var(_LENGTH), (
                 if_(gt(var(_TOTAL), 0), (
                     change_var(_TOTAL, mul(-1, weight(var(_INDEX)))),
                     if_(not_(gt(var(_TOTAL), 0)), (set_var(_BEST, var(_INDEX)),)),
@@ -418,7 +422,7 @@ def _forward_project(builder, result, example_inputs, labels) -> None:
         builder.receiver(demo, predict, (
             *_argmax(output.list_name),
             set_var(prediction, item(table, var(_BEST))),
-        ), lists=(output.list_name, table), variables=(_INDEX, _BEST, prediction))
+        ), lists=(output.list_name, table), variables=(_INDEX, _BEST, _BEST_VALUE, _LENGTH, prediction))
         builder.monitor(prediction, kind="large", x=5, y=320)
     run: tuple = (broadcast_and_wait(forward),)
     if labels is not None:
@@ -485,7 +489,7 @@ def _generation_project(builder, result, tokenizer, *, max_new_tokens, temperatu
     builder.receiver(demo, sample, (
         *_sample(logits, heat),
         set_var(next_token, sub(var(_BEST), 1)),
-    ), lists=(logits,), variables=(_INDEX, _BEST, _TOTAL, _PICK, next_token, heat))
+    ), lists=(logits,), variables=(_INDEX, _BEST, _BEST_VALUE, _LENGTH, _TOTAL, _PICK, next_token, heat))
 
     text = global_name(tokenizer_name, interface.TEXT)
     ids = global_name(tokenizer_name, interface.TOKEN_IDS)

@@ -29,6 +29,7 @@ from cattorch.kernels.linear import (
     pruned_matmul_kernel, weight_shards,
 )
 from cattorch.kernels.moe import EXPERT_FAMILY_MOE_KERNEL, ROUTED_EXPERTS_KERNEL
+from cattorch.kernels.tensor import EMBEDDING_KERNEL, SHARDED_EMBEDDING_KERNEL
 from cattorch.kernels.registry import MATMUL_OPS
 from cattorch.models.compression import prepare_compressed_matmul_weights
 from cattorch.sprite.hidden_prefill import _LAYER_TAIL
@@ -59,6 +60,20 @@ def lower_instruction(c: _Lowering, node, target_list: str) -> None:
     if library_linear:
         input_lists, weight_shard_rows, interleaved = c.weights.linear_weight(node, input_lists)
         args = linear_arguments(args, input_lists, weight_shard_rows)
+    elif getattr(kernel, "kernel", None) is EMBEDDING_KERNEL:
+        input_lists, emb_shard_rows, interleaved = c.weights.embedding_weight(node, input_lists)
+        if emb_shard_rows:
+            shard_args = weight_shards(input_lists[:-1], emb_shard_rows, args[0].shape[-1])
+            instruction = _kernel_instruction(
+                SHARDED_EMBEDDING_KERNEL,
+                Argument(target_list, _get_shape(node), dtype=_get_dtype(node)),
+                *shard_args,
+                args[1],
+                options={"interleaved_weight": interleaved},
+            )
+            instruction.transform_weights(c.statics.lists)
+            c.emit(instruction, input_lists, target_list)
+            return
 
     compressed_weight = _compressed_matmul_weight(graph, node)
     if compressed_weight is not None:
@@ -197,6 +212,8 @@ def _automatic_bindings(graph: _GraphInfo, node) -> dict[int, str]:
         }
     if target == "cattorch.sequence_row.default":
         return {1: "_none"}
+    if target == "cattorch.anchored_rope_pair.default":
+        return {2: "_none"}
     return {}
 
 
@@ -376,10 +393,16 @@ def _lowering_options(graph: _GraphInfo, node) -> dict[str, object]:
     if str(node.target) != "cattorch.cached_attention.default":
         return {}
     if generation.banked_caches:
+        k_name = generation.score_caches[node.name]
+        v_name = generation.value_caches[node.name]
         options: dict[str, object] = {
-            "cache_stride": generation.cache_widths[generation.score_caches[node.name]],
+            "cache_stride": generation.cache_widths[k_name],
             "cache_base_variable": _LAYER_CACHE_BASE,
         }
+        if generation.cache_tokens_per_shard > 0:
+            options["k_cache_shards"] = generation.cache_shard_names[k_name]
+            options["v_cache_shards"] = generation.cache_shard_names[v_name]
+            options["cache_tokens_per_shard"] = generation.cache_tokens_per_shard
         if generation.hidden_prefill_attention is not None:
             # Every shared layer reads the gate; only the final one sets it
             # to skip work for hidden prefill tokens.

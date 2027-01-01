@@ -22,7 +22,7 @@ from cattorch.sprite.procedures import (
     merge_lists_by_name, merge_variables_by_name, slot_id, used_lists,
 )
 from cattorch.scratch.dsl import (
-    Program, append, broadcast_and_wait, call, change_var, clear, copy_list, eq, for_each, gt, if_,
+    Program, add, append, broadcast_and_wait, call, change_var, clear, copy_list, eq, for_each, gt, if_,
     if_else, item, length, not_, repeat, repeat_until, replace, set_var, sub, var,
 )
 
@@ -82,14 +82,15 @@ def _build_scalar_top_k_program(logits: str = "output"):
     """Select the single top logit in scalar variables without list shifts."""
     return Program(
         "generation_top_k_one",
-        variables=("top k index", "top k current", "top k threshold", "top k id"),
+        variables=("top k index", "top k count", "top k current", "top k threshold", "top k id"),
         lists=(logits, _TOP_K_VALUES, _TOP_K_IDS),
         body=(
             clear(_TOP_K_VALUES),
             clear(_TOP_K_IDS),
             set_var("top k threshold", _TOP_K_EMPTY),
             set_var("top k id", -1),
-            for_each("top k index", length(logits), (
+            set_var("top k count", length(logits)),
+            for_each("top k index", var("top k count"), (
                 set_var("top k current", item(logits, var("top k index"))),
                 if_(
                     gt(var("top k current"), var("top k threshold")),
@@ -112,12 +113,13 @@ def _build_top_k_program(top_k: int, *, logits: str = "output"):
     initialize = _top_k_placeholders(top_k)
     return Program(
         "generation_top_k",
-        variables=("top k index", "top k current", "top k threshold"),
+        variables=("top k index", "top k count", "top k current", "top k threshold"),
         lists=(logits, _TOP_K_VALUES, _TOP_K_IDS),
         body=(
             *initialize,
             set_var("top k threshold", _TOP_K_EMPTY),
-            for_each("top k index", length(logits), (
+            set_var("top k count", length(logits)),
+            for_each("top k index", var("top k count"), (
                 set_var("top k current", item(logits, var("top k index"))),
                 if_(
                     gt(var("top k current"), var("top k threshold")),
@@ -139,14 +141,15 @@ def _build_compact_top_k_program(top_k: int, *, logits: str = "output"):
     return Program(
         "generation_top_k_compact",
         variables=(
-            "top k index", "top k current", "top k threshold", "top k rank",
+            "top k index", "top k count", "top k current", "top k threshold", "top k rank",
             "top k shift",
         ),
         lists=(logits, _TOP_K_VALUES, _TOP_K_IDS),
         body=(
             *initialize,
             set_var("top k threshold", _TOP_K_EMPTY),
-            for_each("top k index", length(logits), (
+            set_var("top k count", length(logits)),
+            for_each("top k index", var("top k count"), (
                 set_var("top k current", item(logits, var("top k index"))),
                 if_(
                     gt(var("top k current"), var("top k threshold")),
@@ -197,29 +200,69 @@ def _build_compact_top_k_program(top_k: int, *, logits: str = "output"):
 _TokenCount = Callable[[dict, str, str], None]
 
 
-def _guard_cache_capacity(first_cache: tuple[str, int]) -> _TokenCount:
+def _guard_cache_capacity(
+    first_cache: tuple[str, int], first_cache_shards: tuple[str, ...] = (),
+) -> _TokenCount:
     """Measure the generation capacity guard in rows of a K/V cache.
 
     The count is the cache's length over its per-token width, so a step whose
     rows are rolled back also gives its token back.
     """
     cache_name, cache_width = first_cache
+    shards = first_cache_shards or (cache_name,)
 
     def report(sprite: dict, identifier: str, parent: str) -> None:
-        cache_id = slot_id(sprite, "lists", cache_name)
-        list_length = f"{identifier}_list_length"
+        if len(shards) == 1:
+            cache_id = slot_id(sprite, "lists", shards[0])
+            list_length = f"{identifier}_list_length"
+            sprite["blocks"][identifier] = {
+                "opcode": "operator_divide", "next": None, "parent": parent,
+                "inputs": {
+                    "NUM1": [3, list_length, [4, 0]],
+                    "NUM2": [1, [4, cache_width]],
+                },
+                "fields": {}, "shadow": False, "topLevel": False,
+            }
+            sprite["blocks"][list_length] = {
+                "opcode": "data_lengthoflist", "next": None, "parent": identifier,
+                "inputs": {}, "fields": {"LIST": [shards[0], cache_id]},
+                "shadow": False, "topLevel": False,
+            }
+            return
+        length_ids = []
+        for pos, shard_name in enumerate(shards):
+            shard_id = slot_id(sprite, "lists", shard_name)
+            len_id = f"{identifier}_list_length_{pos}"
+            sprite["blocks"][len_id] = {
+                "opcode": "data_lengthoflist", "next": None, "parent": identifier,
+                "inputs": {}, "fields": {"LIST": [shard_name, shard_id]},
+                "shadow": False, "topLevel": False,
+            }
+            length_ids.append(len_id)
+        last = len(length_ids) - 2
+        sum_ids = [f"{identifier}_len_sum_{i}" for i in range(last + 1)]
+        for pos in range(last, -1, -1):
+            sid = sum_ids[pos]
+            left_id = length_ids[pos]
+            right_id = length_ids[-1] if pos == last else sum_ids[pos + 1]
+            sprite["blocks"][sid] = {
+                "opcode": "operator_add", "next": None,
+                "parent": identifier if pos == 0 else sum_ids[pos - 1],
+                "inputs": {
+                    "NUM1": [3, left_id, [4, 0]],
+                    "NUM2": [3, right_id, [4, 0]],
+                },
+                "fields": {}, "shadow": False, "topLevel": False,
+            }
+            sprite["blocks"][left_id]["parent"] = sid
+            sprite["blocks"][right_id]["parent"] = sid
         sprite["blocks"][identifier] = {
             "opcode": "operator_divide", "next": None, "parent": parent,
             "inputs": {
-                "NUM1": [3, list_length, [4, 0]],
+                "NUM1": [3, sum_ids[0], [4, 0]],
                 "NUM2": [1, [4, cache_width]],
             },
             "fields": {}, "shadow": False, "topLevel": False,
-        }
-        sprite["blocks"][list_length] = {
-            "opcode": "data_lengthoflist", "next": None, "parent": identifier,
-            "inputs": {}, "fields": {"LIST": [cache_name, cache_id]},
-            "shadow": False, "topLevel": False,
         }
 
     return report
@@ -341,7 +384,7 @@ def _add_generation_blocks(
     decode = Program(
         "generation_decode",
         variables=(
-            *lifecycle_variables, "_cattorch check index", "_cattorch check value",
+            *lifecycle_variables, "_cattorch check index", "_cattorch check value", "_cattorch check count",
             *((interface.PROJECT_OUTPUT,) if hidden_prefill else ()),
         ),
         lists=(tokens, step_tokens, *lifecycle_lists),
@@ -367,23 +410,26 @@ def _add_generation_blocks(
     if hidden_prefill:
         steps: tuple = (
             if_(current, (set_var(interface.PROJECT_OUTPUT, 0),)),
-            for_each("prefill index", sub(length(buffer), 1), (
+            set_var("prefill count", sub(length(buffer), 1)),
+            for_each("prefill index", var("prefill count"), (
                 if_(current, one_step(buffer, var("prefill index"))),
             )),
             if_(current, (
-                set_var(interface.PROJECT_OUTPUT, 1), *one_step(buffer, length(buffer)),
+                set_var(interface.PROJECT_OUTPUT, 1),
+                *one_step(buffer, add(var("prefill count"), 1)),
             )),
         )
     else:
         steps = (
-            for_each("prefill index", length(buffer), (
+            set_var("prefill count", length(buffer)),
+            for_each("prefill index", var("prefill count"), (
                 if_(current, one_step(buffer, var("prefill index"))),
             )),
         )
     prefill = Program(
         "generation_prefill",
         variables=(
-            "prefill index", "_cattorch check index", "_cattorch check value", *lifecycle_variables,
+            "prefill index", "prefill count", "_cattorch check index", "_cattorch check value", "_cattorch check count", *lifecycle_variables,
             *((interface.PROJECT_OUTPUT,) if hidden_prefill else ()),
         ),
         lists=(tokens, buffer, step_tokens, *lifecycle_lists),
@@ -538,6 +584,7 @@ def _wrap_generation_lifecycle(
     top_k: int | None,
     compact_top_k: bool,
     vocabulary: int | None = None,
+    first_cache_shards: tuple[str, ...] = (),
 ) -> dict:
     """Add the generation blocks for K/V-cached generation."""
     return _add_generation_blocks(
@@ -548,7 +595,7 @@ def _wrap_generation_lifecycle(
         top_k=top_k,
         compact_top_k=compact_top_k,
         vocabulary=vocabulary,
-        token_count=_guard_cache_capacity(first_cache),
+        token_count=_guard_cache_capacity(first_cache, first_cache_shards),
         reset=interface.STATE_RESET,
     )
 

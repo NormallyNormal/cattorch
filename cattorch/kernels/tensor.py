@@ -17,6 +17,7 @@ from cattorch.scratch.dsl import (
     if_else,
     item,
     length,
+    lt,
     mathop,
     mod,
     mul,
@@ -79,6 +80,83 @@ def _emit_embedding(ctx: KernelContext):
 
 
 EMBEDDING_KERNEL = Kernel("aten.embedding.default", _emit_embedding, name="embedding_optimized")
+
+
+def _emit_embedding_shard_tree(token_expr, shards, emit_row, row_offset: int = 0):
+    """Balanced binary ``if/else`` tree picking the row shard containing ``token_expr``."""
+    if len(shards) == 1:
+        shard = shards[0]
+        local_token = sub(token_expr, row_offset) if row_offset else token_expr
+        return emit_row(shard.list, local_token)
+    mid = len(shards) // 2
+    split = row_offset + sum(shard.shape[0] for shard in shards[:mid])
+    return (
+        if_else(
+            lt(token_expr, split),
+            _emit_embedding_shard_tree(token_expr, shards[:mid], emit_row, row_offset),
+            _emit_embedding_shard_tree(token_expr, shards[mid:], emit_row, split),
+        ),
+    )
+
+
+def _emit_sharded_embedding(ctx: KernelContext):
+    """Embedding lookup over whole-row shards with binary-tree dispatch per token.
+
+    Arguments are the row shards followed by the token indices tensor.
+    ``ctx.options["interleaved_weight"]`` says each shard uses the four-row
+    interleaved layout shared with a tied grouped output head.
+    """
+    names = ctx.argument_names
+    shards = [ctx.inputs[name] for name in names[:-1]]
+    tokens = ctx.inputs[names[-1]]
+    interleaved = bool(ctx.options.get("interleaved_weight"))
+    width = shards[0].shape[1]
+    token = ctx.temp_var("token")
+    token_id = ctx.temp_var("token_id")
+    weight_index = ctx.temp_var("weight_index")
+    out = ctx.output.list
+    step = 4 if interleaved else 1
+    compact_loop = len(shards) > 4
+
+    def emit_row(shard_list: str, local_token):
+        if compact_loop:
+            row_copy = (
+                repeat(width, (
+                    append(out, item(shard_list, var(weight_index))),
+                    change_var(weight_index, step),
+                )),
+            )
+        else:
+            row_copy = _chunked_index_statements(
+                width,
+                lambda offset: (
+                    append(out, item(
+                        shard_list,
+                        add(var(weight_index), offset * step) if offset else var(weight_index),
+                    )),
+                ),
+                advances=lambda n: (change_var(weight_index, n * step),),
+            )
+        return (
+            set_var(weight_index, _weight_start(local_token, width, interleaved)),
+            *row_copy,
+        )
+
+    dispatch = _emit_embedding_shard_tree(var(token_id), shards, emit_row)
+    return (
+        clear(out),
+        set_var(token, 1),
+        repeat(_token_count(tokens), (
+            set_var(token_id, item(tokens.list, var(token))),
+            *dispatch,
+            change_var(token, 1),
+        )),
+    )
+
+
+SHARDED_EMBEDDING_KERNEL = Kernel(
+    "cattorch.sharded_embedding", _emit_sharded_embedding, name="sharded_embedding_optimized",
+)
 
 
 def _emit_embedding_add(ctx: KernelContext):
@@ -330,9 +408,11 @@ def _emit_getitem(ctx: KernelContext):
     source_index = ctx.temp_var("source_index")
     out = ctx.output.list
     if source.dynamic_axis is not None and rows == 1 and not skip and not offset:
+        count = ctx.temp_var("source count")
         return (
             clear(out),
-            for_each(source_index, length(source.list), (
+            set_var(count, length(source.list)),
+            for_each(source_index, var(count), (
                 append(out, item(source.list, var(source_index))),
             )),
         )
@@ -398,5 +478,6 @@ STRIDED_SLICE_KERNEL = Kernel(
 
 __all__ = [
     "CAT_KERNEL", "CAT_MULTI_KERNEL", "EMBEDDING_ADD_KERNEL", "EMBEDDING_KERNEL",
+    "SHARDED_EMBEDDING_KERNEL",
     "GETITEM_KERNEL", "MASKED_FILL_KERNEL", "STRIDED_SLICE_KERNEL", "TRANSPOSE_KERNELS",
 ]

@@ -410,6 +410,24 @@ def _emit_cached_attention(ctx: KernelContext):
     stride = int(ctx.options.get("cache_stride", 0))
     key_stride = stride or key_row
     value_stride = stride or value_row
+    k_cache_shards = tuple(ctx.options.get("k_cache_shards", ()))
+    v_cache_shards = tuple(ctx.options.get("v_cache_shards", ()))
+    tokens_per_shard = int(ctx.options.get("cache_tokens_per_shard", 0))
+    sharded_cache = tokens_per_shard > 0 and len(k_cache_shards) > 1 and len(v_cache_shards) == len(k_cache_shards)
+    if sharded_cache:
+        k_shard_lists = (k_cache.list, *k_cache_shards[1:])
+        v_shard_lists = (v_cache.list, *v_cache_shards[1:])
+        for extra_list in (*k_cache_shards[1:], *v_cache_shards[1:]):
+            if extra_list not in ctx._lists:
+                ctx._lists.append(extra_list)
+        shard_slices = tuple(
+            (idx * tokens_per_shard, min((idx + 1) * tokens_per_shard, capacity), k_list, v_list)
+            for idx, (k_list, v_list) in enumerate(zip(k_shard_lists, v_shard_lists))
+        )
+    else:
+        k_shard_lists = (k_cache.list,)
+        v_shard_lists = (v_cache.list,)
+        shard_slices = ((0, capacity, k_cache.list, v_cache.list),)
     base_name = ctx.options.get("cache_base_variable")
     base = 0
     if base_name:
@@ -420,6 +438,8 @@ def _emit_cached_attention(ctx: KernelContext):
         "key_head", "value_head", "heads_on_key", "feature", "value_index",
         "score_index", "sum", "denominator", "score", "maximum",
         *(("attend_tokens", "first_token") if window else ()),
+        *(("shard_tok",) if sharded_cache else ()),
+        *(("shard_start", "shard_end") if sharded_cache and window else ()),
         *(("head_number",) if slopes is not None or sinks is not None else ()),
         *(("key_distance",) if slopes is not None else ()),
     ):
@@ -435,6 +455,46 @@ def _emit_cached_attention(ctx: KernelContext):
                 change_var("copy_index", 1),
             )),
         )
+
+    def _for_each_cache_shard(build_body):
+        statements = []
+        for s_start, s_end, k_list, v_list in shard_slices:
+            if window:
+                start_setup = (
+                    set_var("shard_start", s_start),
+                    if_(gt(var("first_token"), s_start), (set_var("shard_start", var("first_token")),)),
+                    set_var("shard_end", s_end),
+                    if_(lt(var("cache_tokens"), s_end), (set_var("shard_end", var("cache_tokens")),)),
+                    set_var("shard_tok", sub(var("shard_end"), var("shard_start"))),
+                )
+                guard = gt(var("shard_tok"), 0)
+                offset_from_shard = lambda expr, st: add(expr, mul(sub(var("shard_start"), s_start), st))
+                statements.extend((
+                    *start_setup,
+                    if_(guard, build_body(k_list, v_list, var("shard_tok"), offset_from_shard)),
+                ))
+            else:
+                tok_setup = (
+                    set_var("shard_tok", s_end - s_start),
+                    if_(lt(var("cache_tokens"), s_end), (set_var("shard_tok", sub(var("cache_tokens"), s_start)),)),
+                )
+                statements.append(if_(
+                    gt(var("cache_tokens"), s_start),
+                    (*tok_setup, *build_body(k_list, v_list, var("shard_tok"), lambda expr, _st: expr)),
+                ))
+        return tuple(statements)
+
+    def _append_dispatch(slices):
+        if len(slices) == 1:
+            _s_start, _s_end, k_list, v_list = slices[0]
+            return (*append_row(k.list, k_list, key_row), *append_row(v.list, v_list, value_row))
+        mid = len(slices) // 2
+        split = slices[mid][0]
+        return (if_else(
+            lt(var(position), split),
+            _append_dispatch(slices[:mid]),
+            _append_dispatch(slices[mid:]),
+        ),)
 
     dot = _unrolled_offset_dot_statements(
         width, left_list=q.list, right_list=k_cache.list, right_offset="key_offset",
@@ -462,15 +522,33 @@ def _emit_cached_attention(ctx: KernelContext):
         change_var("denominator", mathop("e ^", sub(sink, var("maximum")))),
     )
     limit = current_unroll_limit()
-    score_loop = (
-        repeat(tokens, (
-            set_var("sum", 0),
-            set_var("left_index", var("query_start")),
-            *dot,
-            *score_step,
-            change_var("key_offset", key_stride),
-        )),
-    )
+    if sharded_cache:
+        def _build_score_shard(k_list, _v_list, tok_expr, shift_offset):
+            shard_dot = _unrolled_offset_dot_statements(
+                width, left_list=q.list, right_list=k_list, right_offset="key_offset",
+            )
+            return (
+                set_var("key_offset", shift_offset(sub(var("key_head"), var("query_start")), key_stride)),
+                repeat(tok_expr, (
+                    set_var("sum", 0),
+                    set_var("left_index", var("query_start")),
+                    *shard_dot,
+                    *score_step,
+                    change_var("key_offset", key_stride),
+                )),
+            )
+
+        score_loop = _for_each_cache_shard(_build_score_shard)
+    else:
+        score_loop = (
+            repeat(tokens, (
+                set_var("sum", 0),
+                set_var("left_index", var("query_start")),
+                *dot,
+                *score_step,
+                change_var("key_offset", key_stride),
+            )),
+        )
     if limit >= 4:
         for name in ("tokens4", "tokens_rem"):
             ctx.temp_var(name)
@@ -513,56 +591,140 @@ def _emit_cached_attention(ctx: KernelContext):
             *sink_term,
         )
     if limit >= 4:
-        for name in ("tokens4", "tokens_rem"):
+        for name in ("tokens4", "tokens_rem", *(("shard_tokens4", "shard_tokens_rem") if sharded_cache else ())):
             ctx.temp_var(name)
         tokens4 = var("tokens4")
         tokens_rem = var("tokens_rem")
-        single_value_loop = (
-            set_var("sum", 0),
-            set_var("score_index", 1),
-            set_var("value_index", from_first(
-                add(var("value_head"), var("feature")), value_stride,
-            )),
-            repeat(tokens4, (
-                set_var("sum", add(
-                    add(
+        if sharded_cache:
+            shard_tokens4 = var("shard_tokens4")
+            shard_tokens_rem = var("shard_tokens_rem")
+
+            def _build_single_value_shard(_k_list, v_list, tok_expr, shift_offset):
+                return (
+                    set_var("shard_tokens4", mathop("floor", div(tok_expr, 4))),
+                    set_var("shard_tokens_rem", mod(tok_expr, 4)),
+                    set_var("value_index", shift_offset(add(var("value_head"), var("feature")), value_stride)),
+                    repeat(shard_tokens4, (
+                        set_var("sum", add(
+                            add(
+                                add(
+                                    add(
+                                        var("sum"),
+                                        mul(item(scores, var("score_index")), item(v_list, var("value_index"))),
+                                    ),
+                                    mul(item(scores, add(var("score_index"), 1)), item(v_list, add(var("value_index"), value_stride))),
+                                ),
+                                mul(item(scores, add(var("score_index"), 2)), item(v_list, add(var("value_index"), 2 * value_stride))),
+                            ),
+                            mul(item(scores, add(var("score_index"), 3)), item(v_list, add(var("value_index"), 3 * value_stride))),
+                        )),
+                        change_var("score_index", 4),
+                        change_var("value_index", 4 * value_stride),
+                    )),
+                    repeat(shard_tokens_rem, (
+                        change_var("sum", mul(
+                            item(scores, var("score_index")),
+                            item(v_list, var("value_index")),
+                        )),
+                        change_var("score_index", 1),
+                        change_var("value_index", value_stride),
+                    )),
+                )
+
+            single_value_loop = (
+                set_var("sum", 0),
+                set_var("score_index", 1),
+                *_for_each_cache_shard(_build_single_value_shard),
+                append(out, div(var("sum"), var("denominator"))),
+                change_var("feature", 1),
+            )
+        else:
+            single_value_loop = (
+                set_var("sum", 0),
+                set_var("score_index", 1),
+                set_var("value_index", from_first(
+                    add(var("value_head"), var("feature")), value_stride,
+                )),
+                repeat(tokens4, (
+                    set_var("sum", add(
                         add(
                             add(
-                                var("sum"),
-                                mul(item(scores, var("score_index")), item(v_cache.list, var("value_index"))),
+                                add(
+                                    var("sum"),
+                                    mul(item(scores, var("score_index")), item(v_cache.list, var("value_index"))),
+                                ),
+                                mul(item(scores, add(var("score_index"), 1)), item(v_cache.list, add(var("value_index"), value_stride))),
                             ),
-                            mul(item(scores, add(var("score_index"), 1)), item(v_cache.list, add(var("value_index"), value_stride))),
+                            mul(item(scores, add(var("score_index"), 2)), item(v_cache.list, add(var("value_index"), 2 * value_stride))),
                         ),
-                        mul(item(scores, add(var("score_index"), 2)), item(v_cache.list, add(var("value_index"), 2 * value_stride))),
-                    ),
-                    mul(item(scores, add(var("score_index"), 3)), item(v_cache.list, add(var("value_index"), 3 * value_stride))),
+                        mul(item(scores, add(var("score_index"), 3)), item(v_cache.list, add(var("value_index"), 3 * value_stride))),
+                    )),
+                    change_var("score_index", 4),
+                    change_var("value_index", 4 * value_stride),
                 )),
-                change_var("score_index", 4),
-                change_var("value_index", 4 * value_stride),
-            )),
-            repeat(tokens_rem, (
-                change_var("sum", mul(
-                    item(scores, var("score_index")),
-                    item(v_cache.list, var("value_index")),
+                repeat(tokens_rem, (
+                    change_var("sum", mul(
+                        item(scores, var("score_index")),
+                        item(v_cache.list, var("value_index")),
+                    )),
+                    change_var("score_index", 1),
+                    change_var("value_index", value_stride),
                 )),
-                change_var("score_index", 1),
-                change_var("value_index", value_stride),
-            )),
-            append(out, div(var("sum"), var("denominator"))),
-            change_var("feature", 1),
-        )
+                append(out, div(var("sum"), var("denominator"))),
+                change_var("feature", 1),
+            )
         def make_grouped_value(group_width: int):
             sum_names = tuple(f"sum {chr(ord('a') + i)}" for i in range(group_width))
             for name in (*sum_names, "p0", "p1", "p2", "p3"):
                 ctx.temp_var(name)
 
-            def v_expr(svar: str, f_off: int):
+            def v_expr(v_list: str, svar: str, f_off: int):
                 expr = var(svar)
                 for t in range(4):
                     off = t * value_stride + f_off
                     vi = add(var("value_index"), off) if off else var("value_index")
-                    expr = add(expr, mul(var(f"p{t}"), item(v_cache.list, vi)))
+                    expr = add(expr, mul(var(f"p{t}"), item(v_list, vi)))
                 return set_var(svar, expr)
+
+            if sharded_cache:
+                def _build_grouped_shard(_k_list, v_list, tok_expr, shift_offset):
+                    return (
+                        set_var("shard_tokens4", mathop("floor", div(tok_expr, 4))),
+                        set_var("shard_tokens_rem", mod(tok_expr, 4)),
+                        set_var("value_index", shift_offset(add(var("value_head"), var("feature")), value_stride)),
+                        repeat(shard_tokens4, (
+                            *(
+                                set_var(
+                                    f"p{t}",
+                                    item(scores, add(var("score_index"), t) if t else var("score_index")),
+                                )
+                                for t in range(4)
+                            ),
+                            *(v_expr(v_list, sum_names[c], c) for c in range(group_width)),
+                            change_var("score_index", 4),
+                            change_var("value_index", 4 * value_stride),
+                        )),
+                        repeat(shard_tokens_rem, (
+                            set_var("p0", item(scores, var("score_index"))),
+                            *(
+                                change_var(
+                                    sum_names[c],
+                                    mul(var("p0"), item(v_list, add(var("value_index"), c) if c else var("value_index"))),
+                                )
+                                for c in range(group_width)
+                            ),
+                            change_var("score_index", 1),
+                            change_var("value_index", value_stride),
+                        )),
+                    )
+
+                return (
+                    *(set_var(name, 0) for name in sum_names),
+                    set_var("score_index", 1),
+                    *_for_each_cache_shard(_build_grouped_shard),
+                    *(append(out, div(var(name), var("denominator"))) for name in sum_names),
+                    change_var("feature", group_width),
+                )
 
             return (
                 *(set_var(name, 0) for name in sum_names),
@@ -578,7 +740,7 @@ def _emit_cached_attention(ctx: KernelContext):
                         )
                         for t in range(4)
                     ),
-                    *(v_expr(sum_names[c], c) for c in range(group_width)),
+                    *(v_expr(v_cache.list, sum_names[c], c) for c in range(group_width)),
                     change_var("score_index", 4),
                     change_var("value_index", 4 * value_stride),
                 )),
@@ -619,6 +781,27 @@ def _emit_cached_attention(ctx: KernelContext):
         elif remaining > 1:
             value_loop.append(repeat(remaining, single_value_loop))
         value_projection = tuple(value_loop)
+    elif sharded_cache:
+        def _build_compact_value_shard(_k_list, v_list, tok_expr, shift_offset):
+            return (
+                set_var("value_index", shift_offset(add(var("value_head"), var("feature")), value_stride)),
+                repeat(tok_expr, (
+                    change_var("sum", mul(
+                        item(scores, var("score_index")),
+                        item(v_list, var("value_index")),
+                    )),
+                    change_var("score_index", 1),
+                    change_var("value_index", value_stride),
+                )),
+            )
+
+        value_projection = (repeat(value_width, (
+            set_var("sum", 0),
+            set_var("score_index", 1),
+            *_for_each_cache_shard(_build_compact_value_shard),
+            append(out, div(var("sum"), var("denominator"))),
+            change_var("feature", 1),
+        )),)
     else:
         value_projection = (repeat(value_width, (
             set_var("sum", 0),
@@ -695,8 +878,10 @@ def _emit_cached_attention(ctx: KernelContext):
         # hidden prefill token never reads: keep the cache append, skip the rest.
         attend = (if_(eq(var(ctx.temp_var(str(gate))), 1), attend),)
     return (
-        *append_row(k.list, k_cache.list, key_row),
-        *append_row(v.list, v_cache.list, value_row),
+        *(_append_dispatch(shard_slices) if sharded_cache else (
+            *append_row(k.list, k_cache.list, key_row),
+            *append_row(v.list, v_cache.list, value_row),
+        )),
         *attend,
     )
 
@@ -733,6 +918,92 @@ def _emit_sequence_row(ctx: KernelContext):
         clear(out),
         set_var(index, add(mul(var(position), inner), 1)),
         *loop,
+    )
+
+
+def _validate_anchored_rope_pair(ctx: KernelContext) -> str | None:
+    anchor_cos = ctx.inputs["anchor_cos"].shape
+    anchor_sin = ctx.inputs["anchor_sin"].shape
+    if len(anchor_cos) != 2 or anchor_cos != anchor_sin:
+        return "anchored_rope_pair anchors must be matching 2D tables"
+    freqs = anchor_cos[-1]
+    if freqs < 1:
+        return "anchored_rope_pair requires at least one frequency"
+    if int(ctx.scalars["stride"]) < 1:
+        return "anchored_rope_pair stride must be positive"
+    if int(ctx.scalars["layout"]) not in (0, 1):
+        return "anchored_rope_pair layout must be 0 (half) or 1 (pair)"
+    if len(ctx.scalars["delta_cos"]) != freqs or len(ctx.scalars["delta_sin"]) != freqs:
+        return "anchored_rope_pair delta vectors must match the anchor width"
+    return None
+
+
+def _emit_anchored_rope_pair(ctx: KernelContext):
+    """Reconstruct a ``(cos, sin)`` RoPE row pair via bounded angle-addition steps."""
+    anchor_cos = ctx.inputs["anchor_cos"]
+    anchor_sin = ctx.inputs["anchor_sin"]
+    freqs = anchor_cos.shape[-1]
+    stride = int(ctx.scalars["stride"])
+    layout = int(ctx.scalars["layout"])
+    delta_cos = [float(value) for value in ctx.scalars["delta_cos"]]
+    delta_sin = [float(value) for value in ctx.scalars["delta_sin"]]
+    dc_list = ctx.static_list("rope delta cos", delta_cos)
+    ds_list = ctx.static_list("rope delta sin", delta_sin)
+    sin_buf = ctx.temp_list("rope sin row", freqs if layout == 0 else freqs * 2)
+    position = ctx.temp_var(_POSITION)
+    anchor_idx = ctx.temp_var("anchor_index")
+    steps = ctx.temp_var("steps")
+    freq_i = ctx.temp_var("freq")
+    c = ctx.temp_var("cos")
+    s = ctx.temp_var("sin")
+    dc = ctx.temp_var("dc")
+    ds = ctx.temp_var("ds")
+    nc = ctx.temp_var("nc")
+    out = ctx.output.list
+
+    if layout == 0:
+        emit_pair = (
+            append(out, var(c)),
+            append(sin_buf, var(s)),
+        )
+        finish = (
+            for_each(freq_i, freqs, (append(out, item(out, var(freq_i))),)),
+            repeat(2, (
+                for_each(freq_i, freqs, (append(out, item(sin_buf, var(freq_i))),)),
+            )),
+        )
+    else:
+        emit_pair = (
+            append(out, var(c)),
+            append(out, var(c)),
+            append(sin_buf, var(s)),
+            append(sin_buf, var(s)),
+        )
+        finish = (
+            for_each(freq_i, freqs * 2, (append(out, item(sin_buf, var(freq_i))),)),
+        )
+
+    return (
+        clear(out),
+        clear(sin_buf),
+        set_var(anchor_idx, add(mul(mathop("floor", div(var(position), stride)), freqs), 1)),
+        set_var(steps, mod(var(position), stride)),
+        for_each(freq_i, freqs, (
+            set_var(c, item(anchor_cos.list, var(anchor_idx))),
+            set_var(s, item(anchor_sin.list, var(anchor_idx))),
+            set_var(dc, item(dc_list, var(freq_i))),
+            set_var(ds, item(ds_list, var(freq_i))),
+            if_(gt(var(steps), 0), (
+                repeat(var(steps), (
+                    set_var(nc, sub(mul(var(c), var(dc)), mul(var(s), var(ds)))),
+                    set_var(s, add(mul(var(s), var(dc)), mul(var(c), var(ds)))),
+                    set_var(c, var(nc)),
+                )),
+            )),
+            *emit_pair,
+            change_var(anchor_idx, 1),
+        )),
+        *finish,
     )
 
 
@@ -805,12 +1076,14 @@ def _emit_check_index(ctx: KernelContext):
     low, high = int(ctx.scalars["low"]), int(ctx.scalars["high"])
     status = ctx.temp_var(interface.STATUS_VARIABLE)
     position = ctx.temp_var("index")
+    count = ctx.temp_var("index count")
     invalid = interface.invalid_item(interface.input_name(int(ctx.scalars["position"])))
     value = item(index.list, var(position))
     out = ctx.output.list
     return (
         clear(out),
-        for_each(position, length(index.list), (
+        set_var(count, length(index.list)),
+        for_each(position, var(count), (
             *interface._index_checks(value, low, high, (
                 if_(eq(var(status), interface.OK), (set_var(status, invalid),)),
             )),
@@ -1570,6 +1843,12 @@ BUILTIN_KERNELS = (
         _emit_sequence_row,
         name="sequence_row",
         validator=_validate_sequence_row,
+    ),
+    Kernel(
+        "cattorch.anchored_rope_pair.default",
+        _emit_anchored_rope_pair,
+        name="anchored_rope_pair",
+        validator=_validate_anchored_rope_pair,
     ),
     Kernel(
         "cattorch.cached_attention.default",

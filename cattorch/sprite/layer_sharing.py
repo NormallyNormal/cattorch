@@ -23,6 +23,8 @@ from cattorch.sprite.procedures import (
     add_definition, chain_tail, detach_root, merge_variables_by_name, root_blocks, suffix_ids,
 )
 from cattorch.config.storage import StorageConfig
+from cattorch.interface import shard_name as physical_shard_name
+from cattorch.scratch import sharding as _sharding
 from cattorch.scratch.dsl import (
     Program, call, copy_list, set_var, var,
 )
@@ -41,8 +43,17 @@ _LAYER_CACHE_BASE = "cattorch layer cache base"
 # overwritten between layers: a public input, or a value still read after
 # the layers.
 _LAYER_INPUT_COPY = "cattorch shared layer input"
-# The custom block holding layer 0's code, which every layer calls.
+# The custom block holding a shared layer's code (or prefix when multiple
+# equivalence classes are shared as ``<SHARED_LAYER_PROCEDURE> 0``, ...).
 SHARED_LAYER_PROCEDURE = "cattorch shared transformer layer"
+
+
+def is_shared_layer_procedure(proccode: str) -> bool:
+    """Whether ``proccode`` is a procedure created by layer sharing."""
+    return (
+        proccode == SHARED_LAYER_PROCEDURE
+        or proccode.startswith(f"{SHARED_LAYER_PROCEDURE} ")
+    )
 
 # Why a graph's layers weren't shared, when it has nothing to share. A
 # program warns about this only when none of its entry points has layers.
@@ -169,20 +180,31 @@ def _share_repeated_transformer_layers(
     cache_reason: str | None = None,
     recorder=None,
 ) -> str | None:
-    """Factor structurally identical ``blocks.N`` slabs into one warp block.
+    """Factor structurally identical ``blocks.N`` layers into shared warp blocks.
 
-    Scratch cannot pass lists to custom blocks. The shared slab therefore uses
-    the first layer's activation lists, copies only its final hidden state
+    Layers are partitioned into equivalence classes by their operation graph
+    (targets, shapes, baked-in constants), dataflow roles, and per-weight
+    storage/quantization formats. Each equivalence class of size >= 2 becomes
+    its own warp procedure whose weight banks hold only that class's members
+    (which need not be contiguous); singleton layers stay in place in the main
+    script.
+
+    Scratch cannot pass lists to custom blocks. Each shared procedure uses its
+    representative layer's activation lists, copies only its final hidden state
     between calls, and selects concatenated weight banks through scalar bases.
     ``layer_tail`` is ``(gate, final)``: the gate variable is set to 1 before
-    each call, and to the ``final`` variable's value before the last one.
+    each call, and to the ``final`` variable's value before the last layer.
 
-    Returns ``None`` when the layers were shared, and otherwise why not, as
-    a clause for a user-facing warning (``NO_REPEATED_LAYERS`` when there is
-    nothing to share); the sprite is then unchanged. ``cache_reason`` is why
-    a generation step's K/V caches couldn't be banked. ``recorder`` (the
-    quantization report's ``_StaticSourceRecorder``) learns which layers'
-    weights each bank holds.
+    When every layer falls into a single equivalence class, the generated
+    procedure and helper names are unchanged (``SHARED_LAYER_PROCEDURE``,
+    ``_LAYER_INPUT_COPY``, ``cattorch layer weight base {role}``).
+
+    Returns ``None`` when at least one equivalence class was shared, and
+    otherwise why not, as a clause for a user-facing warning
+    (``NO_REPEATED_LAYERS`` when there is nothing to share); the sprite is
+    then unchanged. ``cache_reason`` is why a generation step's K/V caches
+    couldn't be banked. ``recorder`` (the quantization report's
+    ``_StaticSourceRecorder``) learns which layers' weights each bank holds.
     """
     def reject(reason: str) -> str:
         log.info("Shared transformer layer skipped: %s", reason)
@@ -273,6 +295,7 @@ def _share_repeated_transformer_layers(
         [(name, root) for name, root, found in emitted if found == layer]
         for layer in layers
     ]
+
     def literals(value):
         """An argument with tensors blanked out: what the code bakes in."""
         if isinstance(value, torch.fx.Node):
@@ -286,32 +309,52 @@ def _share_repeated_transformer_layers(
         return repr(value)
 
     # Constants such as an attention window or a scale are compiled into each
-    # layer's code, so layers that differ in them can't share it.
+    # layer's code, so only layers with identical signatures share a procedure.
+    # For expert-family ops, replace the per-layer registry handle with the
+    # family's structural signature so identical MoE layers across different
+    # indices can share a procedure.
+    expert_ops = {"cattorch.routed_experts.default", "cattorch.expert_family_moe.default"}
+    family_sig_cache: dict[int, tuple] = {}
+
+    def expert_family_signature(handle: int) -> tuple:
+        if handle not in family_sig_cache:
+            from cattorch.models.experts import _expert_graph_signature
+
+            family = compiler.graph.registry.expert_family(handle)
+            family_sig_cache[handle] = (
+                family._expert_count,
+                family._state_order,
+                tuple(family._bank_names.items()),
+                tuple((str(bank.dtype), tuple(bank.shape)) for bank in family.unique_banks()),
+                _expert_graph_signature(family.template, family._example_input),
+            )
+        return family_sig_cache[handle]
+
+    def node_args_signature(node) -> tuple:
+        target = str(node.target)
+        if target in expert_ops and len(node.args) > 4:
+            return tuple(
+                expert_family_signature(int(item)) if index == 4 else literals(item)
+                for index, item in enumerate(node.args)
+            )
+        return literals(node.args)
+
     # Fused nodes have no root of their own, so compare every node.
     signatures = [
-        [
+        tuple(
             (
                 str(node.target), literals(node.meta.get("val")),
-                literals(node.args), literals(dict(node.kwargs)),
+                node_args_signature(node), literals(dict(node.kwargs)),
             )
             for node in compiler.graph.nodes
             if node.op == "call_function" and _graph_layer(node) == layer
-        ]
+        )
         for layer in layers
     ]
-    for layer, signature in zip(layers[1:], signatures[1:]):
-        if signature != signatures[0]:
-            return reject(
-                f"layer `blocks.{layer}` doesn't compute the same operations as "
-                "`blocks.0` (its shapes, constants or operations differ)"
-            )
 
-    # Every call runs layer zero's code on layer zero's lists, and only one
-    # tensor is carried from call to call. So each layer must read the
-    # previous layer's output (layer zero: its input) and otherwise only
-    # tensors from before the layers, in the same places as every other
-    # layer, and only its output may be read outside it: by the next layer
-    # alone, or, for the last layer, by the rest of the model.
+    # Global inter-layer dataflow: every layer passes exactly one carried
+    # tensor to the next layer (or to the rest of the model for the last
+    # layer), with no skip connections past the next layer.
     graph = compiler.graph
 
     def root(name: str) -> str:
@@ -388,7 +431,7 @@ def _share_repeated_transformer_layers(
             )
         output_nodes.append(output)
 
-    def inputs_read(index: int, carried: str | None) -> list:
+    def inputs_read(index: int, carried: str | None) -> tuple:
         """What each operation of a layer reads, by role."""
         own = {
             node.name: place
@@ -410,57 +453,107 @@ def _share_repeated_transformer_layers(
                     found.append("carried")
                 else:
                     found.append(("before", name))
-        return found
-
-    expected = inputs_read(1, output_nodes[0])
-    first_reads = inputs_read(0, None)
-    entering = {
-        role for role, wanted in zip(first_reads, expected) if wanted == "carried"
-    } if len(first_reads) == len(expected) else set()
-    first_input = None
-    if len(entering) == 1 and isinstance(role := next(iter(entering)), tuple):
-        first_input = role[1]
-    for index, layer in enumerate(layers):
-        carried_in = first_input if index == 0 else output_nodes[index - 1]
-        if carried_in is None or inputs_read(index, carried_in) != expected:
-            return reject(
-                f"layer `blocks.{layer}` reads different tensors from the other "
-                "layers (each layer may read only the previous layer's output, "
-                "and the same tensors from before the layers)"
-            )
-    assert first_input is not None
+        return tuple(found)
 
     def list_of(name: str) -> str | None:
         if name in compiler.scope.assignments:
             return f"T{compiler.scope.assignments[name]}"
         return graph.input_names.get(name)
 
-    for name in (first_input, *(role[1] for role in expected if isinstance(role, tuple))):
-        if list_of(name) is None and isinstance(nodes[name].meta.get("val"), torch.Tensor):
-            return reject(
-                "layer `blocks.0` reads a tensor from before the layers that is "
-                "fused into its code, so the other layers can't share that code"
+    # First group by operation signature and dataflow reads so dataflow
+    # rejections (such as a tensor from before the layers being fused into a
+    # layer's code) are reported ahead of generic structure errors.
+    op_groups: dict[tuple, list[int]] = {}
+    for layer in layers:
+        op_groups.setdefault(signatures[layer], []).append(layer)
+
+    flow_candidates: list[tuple[tuple, list[int]]] = []
+    first_reason: str | None = None
+
+    def note_reason(reason: str) -> None:
+        nonlocal first_reason
+        if first_reason is None:
+            first_reason = reason
+
+    for op_members in op_groups.values():
+        if len(op_members) < 2:
+            continue
+        # Partition by dataflow reads (for layers > 0, carried_in is known).
+        # Layer 0 joins the first group whose non-"carried" reads match and
+        # whose "carried" slots all point to one tensor from before the layers.
+        by_flow: dict[tuple, list[int]] = {}
+        for layer in op_members:
+            if layer == 0:
+                continue
+            flow = inputs_read(layer, output_nodes[layer - 1])
+            by_flow.setdefault(flow, []).append(layer)
+        flow_groups = list(by_flow.items())
+
+        if 0 in op_members:
+            first_reads = inputs_read(0, None)
+            matched_group = None
+            for idx, (expected, members) in enumerate(flow_groups):
+                if len(first_reads) != len(expected):
+                    continue
+                entering = {
+                    role for role, wanted in zip(first_reads, expected) if wanted == "carried"
+                }
+                if len(entering) != 1:
+                    continue
+                entry_role = next(iter(entering))
+                if not isinstance(entry_role, tuple):
+                    continue
+                if all(
+                    (wanted == "carried" and role == entry_role)
+                    or (wanted != "carried" and role == wanted and role != entry_role)
+                    for role, wanted in zip(first_reads, expected)
+                ):
+                    matched_group = idx
+                    break
+            if matched_group is not None:
+                flow_groups[matched_group][1].insert(0, 0)
+            else:
+                note_reason(
+                    f"layer `blocks.{op_members[0]}` reads different tensors from the other "
+                    "layers (each layer may read only the previous layer's output, "
+                    "and the same tensors from before the layers)"
+                )
+
+        for expected, flow_members in flow_groups:
+            if len(flow_members) < 2:
+                continue
+            rep_flow = flow_members[0]
+            if rep_flow == 0:
+                first_reads = inputs_read(0, None)
+                entering = {
+                    role for role, wanted in zip(first_reads, expected) if wanted == "carried"
+                }
+                rep_in_name = next(iter(entering))[1]
+            else:
+                rep_in_name = output_nodes[rep_flow - 1]
+            missing_before = any(
+                list_of(name) is None and isinstance(nodes[name].meta.get("val"), torch.Tensor)
+                for name in (rep_in_name, *(role[1] for role in expected if isinstance(role, tuple)))
             )
-    input_list = list_of(first_input)
-    if input_list is None:
-        return reject("layer `blocks.0`'s input has no list of its own")
-    output_lists = [f"T{compiler.scope.assignments[name]}" for name in output_nodes]
-    output_list = output_lists[0]
-    # The calls copy each layer's output into the first layer's input list.
-    # A public input list must keep the caller's values, and a value read
-    # again after the layers must survive them: the first layer then reads
-    # a private copy instead.
-    first_position = min(position[name] for name in layer_names[0])
-    copy_input = first_input in graph.input_names or any(
-        reader == "" or (reader not in layer_names[0] and position[reader] > first_position)
-        for reader in readers.get(first_input, ())
-    )
+            if missing_before:
+                note_reason(
+                    f"layer `blocks.{rep_flow}` reads a tensor from before the layers that is "
+                    "fused into its code, so the other layers can't share that code"
+                )
+                continue
+            if list_of(rep_in_name) is None:
+                note_reason(f"layer `blocks.{rep_flow}`'s input has no list of its own")
+                continue
+            flow_candidates.append((expected, flow_members))
+
     if structure is not None:
+        if first_reason is not None and not flow_candidates:
+            return reject(first_reason)
         return reject(structure)
     blocks = sprite["blocks"]
     starts = [group[0][1] for group in grouped]
-    emitted_roots = [root for _, root in compiler.emitted_roots]
-    last_position = max(emitted_roots.index(root) for _, root in grouped[-1])
+    emitted_roots = [root_id for _, root_id in compiler.emitted_roots]
+    last_position = max(emitted_roots.index(root_id) for _, root_id in grouped[-1])
     successor = emitted_roots[last_position + 1] if last_position + 1 < len(emitted_roots) else None
     try:
         command_groups = [
@@ -470,7 +563,7 @@ def _share_repeated_transformer_layers(
     except ValueError:
         return reject("code from outside the `blocks.N` layers runs between them")
     # Every root in a layer's stretch of the script is one of that layer's.
-    root_layer = {root: layer for _, root, layer in emitted}
+    root_layer = {root_id: layer for _, root_id, layer in emitted}
     for layer, commands in zip(layers, command_groups):
         if any(root_layer.get(command, layer) != layer for command in commands):
             return reject("code from outside the `blocks.N` layers runs between them")
@@ -486,7 +579,7 @@ def _share_repeated_transformer_layers(
 
     static_names = {f"W_{name}" for name in compiler.statics.lists}
     list_ids = {entry[0]: identifier for identifier, entry in sprite["lists"].items()}
-    role_names = []
+    role_names: list[list[str]] = []
     for owned in owned_groups:
         read: list[str] = []
         for identifier, block in blocks.items():
@@ -496,63 +589,11 @@ def _share_repeated_transformer_layers(
             if field and field[0] in static_names and field[0] not in read:
                 read.append(field[0])
         role_names.append(read)
-    if not role_names[0]:
-        return reject("its layers have no weights")
-    if any(len(names) != len(role_names[0]) for names in role_names):
-        log.info("Repeated layer static roles: %s", role_names)
-        return reject(
-            "its layers don't read the same number of distinct weight tensors "
-            "(weights with identical values are stored once, so a layer whose "
-            "weights repeat each other or another layer's reads fewer)"
-        )
 
-    bank_roles = []
-    for role, names in enumerate(zip(*role_names)):
-        if len(set(names)) == 1:
-            continue
-        entries = [sprite["lists"][list_ids[name]] for name in names]
-        sizes = [len(entry[1]) for entry in entries]
-        if len(set(sizes)) != 1:
-            return reject("a weight tensor's stored size differs between layers")
-        # Logical layer banks may exceed one physical Scratch list. The
-        # ordinary precision-aware sharder runs after this transform and
-        # rewrites indexed reads across row-aligned physical shards.
-        bank_roles.append((role, names, sizes[0]))
-    if not bank_roles:
-        return reject("its layers have identical weights, so they have no per-layer weights to bank")
-    banked = [name for _, names, _ in bank_roles for name in names]
-    if len(set(banked)) != len(banked):
-        # A deduplicated tensor read by only some layers, or in a different
-        # role per layer, can't become one row of a bank.
-        return reject(
-            "a weight tensor with the same values is used by some layers but "
-            "not others, or in a different place in different layers"
-        )
-    log.info("Repeated layer bank roles: %s", bank_roles)
-
-    # In the blocks' own order: the edits below add blocks as they go.
-    layer_zero_owned = [identifier for identifier in blocks if identifier in owned_groups[0]]
-
-    # Finish every fallible structural check before changing the sprite or the
-    # compiler's static tensors.  A rejected candidate must be a true no-op:
-    # leaving a half-built bank behind makes later layers silently read layer
-    # zero's weights even though no shared procedure was installed.
-    for _, names, _ in bank_roles:
-        winner_id = list_ids[names[0]]
-        for identifier in layer_zero_owned:
-            block = blocks.get(identifier)
-            field = block.get("fields", {}).get("LIST") if block else None
-            if field and field[1] == winner_id and block["opcode"] != "data_itemoflist":
-                return reject(
-                    "an operation in the layers uses a weight in a way other than "
-                    "reading it item by item, so it can't read the weight from a "
-                    "per-layer bank"
-                )
-
-    # Storage keeps a bank in one format. If the layers' weights in one role
-    # are stored differently (another quantization override, group size, or
-    # none), no format reproduces them all, and the bank would hold every
-    # layer's weights in float16.
+    # Storage keeps a bank in one format. Including each weight role's size,
+    # dtype class, and storage/quantization format in the equivalence-class
+    # signature puts differently-quantized layers into separate classes
+    # automatically.
     from cattorch.storage.static import _static_storage_group_size, _static_storage_precision
 
     def stored_as(name: str) -> tuple[str, int]:
@@ -567,291 +608,606 @@ def _share_repeated_transformer_layers(
             _static_storage_group_size(tensor, storage, layout),
         )
 
-    for _, names, _ in bank_roles:
-        formats = [stored_as(name) for name in names]
-        # A large integer table and a floating weight can both use the
-        # float32 codec. Mixing them would bypass integer validation.
-        dtypes = {compiler.statics.lists[name.removeprefix("W_")].dtype for name in names}
-        if len(dtypes) > 1 and not all(dtype.is_floating_point for dtype in dtypes):
-            return reject("a non-floating weight has different dtypes across layers")
-        for index, stored in enumerate(formats):
-            if stored != formats[0]:
-                # Either layer's settings may be the odd ones out.
-                return reject(
-                    f"{_weight_label(nodes, names[0], layers[0])} and "
-                    f"{_weight_label(nodes, names[index], layers[index])} are stored "
-                    f"in different formats ({_format_label(formats[0])} and "
-                    f"{_format_label(stored)}), for example because one of them is "
-                    "quantized differently, and one bank of layer weights is stored "
-                    "in one format"
-                )
+    def role_format_sig(names: list[str]) -> tuple:
+        items = []
+        for name in names:
+            key = name.removeprefix("W_")
+            dtype = compiler.statics.lists[key].dtype
+            dtype_key = "float" if dtype.is_floating_point else str(dtype)
+            size = len(sprite["lists"][list_ids[name]][1])
+            items.append((size, dtype_key, stored_as(name)))
+        return tuple(items)
 
-    # Code outside the layers that reads a banked weight (a tied output head,
-    # or a tensor deduplicated with a layer's weight) keeps reading the same
-    # values: item by item from the bank, at that layer's offset, or else
-    # from its own list.
-    all_owned = set().union(*owned_groups)
-    outside_reads: dict[str, list[str]] = {}
-    other_uses: set[str] = set()
+    candidate_classes: list[list[int]] = []
+    for expected, flow_members in flow_candidates:
+        # Now split by weight role count & per-role storage format/size/dtype.
+        by_weights: dict[tuple, list[int]] = {}
+        size_mismatch = False
+        format_diff_note: str | None = None
+        dtype_mismatch = False
+        for layer in flow_members:
+            names = role_names[layer]
+            if not names:
+                note_reason("its layers have no weights")
+                continue
+            count_key = len(names)
+            by_weights.setdefault(count_key, []).append(layer)
+        if len(by_weights) > 1:
+            log.info("Repeated layer static roles: %s", [role_names[l] for l in flow_members])
+            note_reason(
+                "its layers don't read the same number of distinct weight tensors "
+                "(weights with identical values are stored once, so a layer whose "
+                "weights repeat each other or another layer's reads fewer)"
+            )
+        for count_members in by_weights.values():
+            if len(count_members) < 2:
+                continue
+            by_fmt: dict[tuple, list[int]] = {}
+            for layer in count_members:
+                by_fmt.setdefault(role_format_sig(role_names[layer]), []).append(layer)
+            if len(by_fmt) > 1:
+                # Record a descriptive reason in case no group survives.
+                base_layer = count_members[0]
+                base_names = role_names[base_layer]
+                base_sig = role_format_sig(base_names)
+                for other_layer in count_members[1:]:
+                    other_names = role_names[other_layer]
+                    other_sig = role_format_sig(other_names)
+                    if other_sig == base_sig:
+                        continue
+                    for role_i, (bs, os) in enumerate(zip(base_sig, other_sig)):
+                        if bs == os:
+                            continue
+                        if bs[0] != os[0]:
+                            size_mismatch = True
+                        elif bs[1] != os[1]:
+                            dtype_mismatch = True
+                        elif bs[2] != os[2] and format_diff_note is None:
+                            format_diff_note = (
+                                f"{_weight_label(nodes, base_names[role_i], base_layer)} and "
+                                f"{_weight_label(nodes, other_names[role_i], other_layer)} are stored "
+                                f"in different formats ({_format_label(bs[2])} and "
+                                f"{_format_label(os[2])}), for example because one of them is "
+                                "quantized differently, and one bank of layer weights is stored "
+                                "in one format"
+                            )
+                        break
+                    break
+                if size_mismatch:
+                    note_reason("a weight tensor's stored size differs between layers")
+                elif dtype_mismatch:
+                    note_reason("a non-floating weight has different dtypes across layers")
+                elif format_diff_note is not None:
+                    note_reason(format_diff_note)
+            for fmt_members in by_fmt.values():
+                if len(fmt_members) >= 2:
+                    candidate_classes.append(sorted(fmt_members))
 
-    def note_reporters(value):
+    if not candidate_classes:
+        if first_reason is not None:
+            return reject(first_reason)
+        if len(op_groups) > 1:
+            odd = next(layer for layer in layers[1:] if signatures[layer] != signatures[0])
+            return reject(
+                f"layer `blocks.{odd}` doesn't compute the same operations as "
+                "`blocks.0` (its shapes, constants or operations differ)"
+            )
+        return reject(NO_REPEATED_LAYERS)
+
+    # Sort classes by their representative (earliest) layer index for stable output.
+    candidate_classes.sort(key=lambda members: members[0])
+
+    def note_reporters(value, target: set[str]):
         if isinstance(value, list):
             if len(value) >= 3 and value[0] == 13:
-                other_uses.add(value[2])
+                target.add(value[2])
             for part in value:
-                note_reporters(part)
+                note_reporters(part, target)
 
-    for identifier, block in blocks.items():
-        if identifier in all_owned or not isinstance(block, dict):
-            continue
-        field = block.get("fields", {}).get("LIST")
-        if field and len(field) >= 2:
-            if block.get("opcode") == "data_itemoflist":
-                outside_reads.setdefault(field[1], []).append(identifier)
-            else:
-                other_uses.add(field[1])
-        for value in block.get("inputs", {}).values():
-            note_reporters(value)
     from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 
-    standalone: set[str] = set()
-    for _, names, _ in bank_roles:
-        alignments = [compiler.statics.shard_alignments.get(name, 1) for name in names]
-        for name in names:
-            segments = compiler.statics.interleaved_layouts.get(name.removeprefix("W_"), ())
-            alignments.extend(4 * inner for _, _, inner in segments)
-        if math.lcm(*alignments) > SCRATCH_LIST_LIMIT:
-            return reject("the common weight bank alignment exceeds the Scratch list limit")
-        for index, name in enumerate(names):
-            if list_ids[name] not in other_uses:
-                continue
-            if index == 0:
-                return reject(
-                    f"code outside the layers uses "
-                    f"{_weight_label(nodes, name, layers[0])} in a way other than "
-                    "reading it item by item, so it can't read it from a bank"
-                )
-            standalone.add(name)
+    # Collect all "before" tensor lists referenced by any layer or post-layers
+    # code so a class representative's private copy check stays safe under
+    # ScopeManager list reuse across non-contiguous layers.
+    all_before_lists: set[str] = set()
+    for layer in layers:
+        carried_in = None if layer == 0 else output_nodes[layer - 1]
+        for role in inputs_read(layer, carried_in):
+            if isinstance(role, tuple):
+                lname = list_of(role[1])
+                if lname is not None:
+                    all_before_lists.add(lname)
 
-    # Without a predecessor the first layer starts the script, and the calls
-    # take its place there.
+    # Validate each candidate class completely before mutating the sprite or
+    # compiler.statics. A rejected class falls back to singletons; if every
+    # candidate fails, return the first reason with the sprite untouched.
+    output_lists = [f"T{compiler.scope.assignments[name]}" for name in output_nodes]
+    accepted: list[dict] = []
+    claimed_banked: set[str] = set()
+
+    for members in candidate_classes:
+        rep = members[0]
+        class_role_names = [role_names[layer] for layer in members]
+        bank_roles = []
+        for role, names in enumerate(zip(*class_role_names)):
+            if len(set(names)) == 1:
+                continue
+            sizes = [len(sprite["lists"][list_ids[name]][1]) for name in names]
+            bank_roles.append((role, names, sizes[0]))
+        if not bank_roles:
+            note_reason(
+                "its layers have identical weights, so they have no per-layer weights to bank"
+            )
+            continue
+        banked = [name for _, names, _ in bank_roles for name in names]
+        if len(set(banked)) != len(banked) or (claimed_banked & set(banked)):
+            note_reason(
+                "a weight tensor with the same values is used by some layers but "
+                "not others, or in a different place in different layers"
+            )
+            continue
+
+        rep_owned = [identifier for identifier in blocks if identifier in owned_groups[rep]]
+        class_owned = set().union(*(owned_groups[layer] for layer in members))
+        bad_rep_use = False
+        for _, names, _ in bank_roles:
+            winner_id = list_ids[names[0]]
+            for identifier in rep_owned:
+                block = blocks.get(identifier)
+                field = block.get("fields", {}).get("LIST") if block else None
+                if field and field[1] == winner_id and block["opcode"] != "data_itemoflist":
+                    bad_rep_use = True
+                    break
+            if bad_rep_use:
+                break
+        if bad_rep_use:
+            note_reason(
+                "an operation in the layers uses a weight in a way other than "
+                "reading it item by item, so it can't read the weight from a "
+                "per-layer bank"
+            )
+            continue
+
+        outside_reads: dict[str, list[str]] = {}
+        other_uses: set[str] = set()
+        for identifier, block in blocks.items():
+            if identifier in class_owned or not isinstance(block, dict):
+                continue
+            field = block.get("fields", {}).get("LIST")
+            if field and len(field) >= 2:
+                if block.get("opcode") == "data_itemoflist":
+                    outside_reads.setdefault(field[1], []).append(identifier)
+                else:
+                    other_uses.add(field[1])
+            for value in block.get("inputs", {}).values():
+                note_reporters(value, other_uses)
+
+        standalone: set[str] = set()
+        bad_alignment = False
+        bad_outside: str | None = None
+        for _, names, _ in bank_roles:
+            alignments = [compiler.statics.shard_alignments.get(name, 1) for name in names]
+            for name in names:
+                segments = compiler.statics.interleaved_layouts.get(name.removeprefix("W_"), ())
+                alignments.extend(4 * inner for _, _, inner in segments)
+            if math.lcm(*alignments) > SCRATCH_LIST_LIMIT:
+                bad_alignment = True
+                break
+            for index, name in enumerate(names):
+                if list_ids[name] not in other_uses:
+                    continue
+                if index == 0:
+                    bad_outside = (
+                        f"code outside the layers uses "
+                        f"{_weight_label(nodes, name, members[0])} in a way other than "
+                        "reading it item by item, so it can't read it from a bank"
+                    )
+                    break
+                standalone.add(name)
+            if bad_outside is not None:
+                break
+        if bad_alignment:
+            note_reason("the common weight bank alignment exceeds the Scratch list limit")
+            continue
+        if bad_outside is not None:
+            note_reason(bad_outside)
+            continue
+
+        # Identify the representative's input tensor and list.
+        if rep == 0:
+            flow = inputs_read(members[1], output_nodes[members[1] - 1])
+            first_reads = inputs_read(0, None)
+            entering = {
+                role for role, wanted in zip(first_reads, flow) if wanted == "carried"
+            }
+            rep_input_node = next(iter(entering))[1]
+        else:
+            rep_input_node = output_nodes[rep - 1]
+        input_list = list_of(rep_input_node)
+        if input_list is None:
+            note_reason(f"layer `blocks.{rep}`'s input has no list of its own")
+            continue
+        first_position = min(position[name] for name in layer_names[rep])
+        copy_input = (
+            rep_input_node in graph.input_names
+            or input_list in set(graph.input_names.values())
+            or any(
+                reader == "" or (reader not in layer_names[rep] and position[reader] > first_position)
+                for reader in readers.get(rep_input_node, ())
+            )
+            or (rep > 0 and input_list in all_before_lists)
+        )
+        if copy_input and input_list not in list_ids:
+            note_reason(f"layer `blocks.{rep}`'s input list wasn't found")
+            continue
+
+        claimed_banked.update(banked)
+        accepted.append({
+            "members": members,
+            "rep": rep,
+            "rep_input_node": rep_input_node,
+            "input_list": input_list,
+            "output_list": output_lists[rep],
+            "copy_input": copy_input,
+            "bank_roles": bank_roles,
+            "standalone": standalone,
+            "outside_reads": outside_reads,
+            "rep_owned": rep_owned,
+        })
+
+    if not accepted:
+        return reject(first_reason or NO_REPEATED_LAYERS)
+
+    # Map each layer index to its accepted class info (None for singletons).
+    layer_class: dict[int, dict] = {}
+    multi_class = len(accepted) > 1
+    for cls_idx, info in enumerate(accepted):
+        info["cls_idx"] = cls_idx
+        info["procedure_name"] = (
+            f"{SHARED_LAYER_PROCEDURE} {cls_idx}" if multi_class else SHARED_LAYER_PROCEDURE
+        )
+        info["copy_name"] = (
+            f"{_LAYER_INPUT_COPY} {cls_idx}" if multi_class else _LAYER_INPUT_COPY
+        )
+        info["base_prefix"] = (
+            f"cattorch layer weight base {cls_idx} "
+            if multi_class else "cattorch layer weight base "
+        )
+        log.info(
+            "Repeated layer class %d (members=%s) bank roles: %s",
+            cls_idx, info["members"], info["bank_roles"],
+        )
+        for layer in info["members"]:
+            layer_class[layer] = info
+
+    # Pre-check predecessor before mutating blocks.
     predecessor = next(
         (identifier for identifier, block in blocks.items() if block.get("next") == starts[0]),
         None,
     )
-    if copy_input and input_list not in list_ids:
-        return reject("layer `blocks.0`'s input list wasn't found")
-
-    base_variables = []
-    for role, names, size in bank_roles:
-        winner_id = list_ids[names[0]]
-        winner = sprite["lists"][winner_id]
-        parts = [sprite["lists"][list_ids[name]][1] for name in names]
-        if all(isinstance(part, StaticValues) for part in parts):
-            winner[1] = StaticValues(np.concatenate([part.array for part in parts]))
-        else:
-            winner[1] = [value for part in parts for value in part]
-        for name in names[1:]:
-            if name not in standalone:
-                sprite["lists"].pop(list_ids[name], None)
-
-        def take(table: dict, name: str, key, default=None):
-            # A weight that keeps its own list keeps its own storage too.
-            return table.get(key, default) if name in standalone else table.pop(key, default)
-
-        tensors = [take(compiler.statics.lists, name, name.removeprefix("W_")) for name in names]
-        combined_layouts = []
-        layout_offset = 0
-        shard_alignments = []
-        for name, tensor in zip(names, tensors):
-            key = name.removeprefix("W_")
-            shard_alignments.append(take(compiler.statics.shard_alignments, name, name, 1))
-            for start, rows, inner in take(compiler.statics.interleaved_layouts, name, key, ()):
-                combined_layouts.append((layout_offset + start, rows, inner))
-            layout_offset += tensor.numel()
-        all_matrix = all(isinstance(tensor, torch.Tensor) and tensor.ndim >= 2 for tensor in tensors)
-        # Keep integer and boolean banks on the same storage and exactness
-        # checks as the individual tensors. Floating lists may have already
-        # been rounded to the requested significant figures.
-        if not tensors[0].is_floating_point():
-            bank_tensor = torch.cat([tensor.detach().reshape(-1) for tensor in tensors])
-        elif isinstance(winner[1], StaticValues):
-            bank_tensor = torch.tensor(np.asarray(winner[1], dtype=np.float64), dtype=tensors[0].dtype)
-        else:
-            bank_tensor = torch.tensor(winner[1], dtype=tensors[0].dtype)
-        sources = [
-            take(compiler.statics.source_numels, name, name.removeprefix("W_"), 0)
-            for name in names
-        ]
-        if all_matrix and max(size, *sources) >= storage.min_quantized_values:
-            matrix_shapes = {tuple(tensor.shape) for tensor in tensors}
-            if len(matrix_shapes) == 1:
-                bank_tensor = bank_tensor.reshape(len(names), *next(iter(matrix_shapes)))
-            else:
-                bank_tensor = bank_tensor.reshape(len(names), -1)
-        compiler.statics.lists[names[0].removeprefix("W_")] = bank_tensor
-        if recorder is not None:
-            # The report traces the bank to every layer's weight, not layer 0's.
-            recorder.banks[names[0].removeprefix("W_")] = tuple(
-                (name.removeprefix("W_"), tensor) for name, tensor in zip(names, tensors)
-            )
-        if any(sources):
-            # Row shards of weights: kept like those weights.
-            compiler.statics.source_numels[names[0].removeprefix("W_")] = max(
-                bank_tensor.numel(), *sources,
-            )
-        bank_alignment = math.lcm(
-            *shard_alignments,
-            *(4 * inner for _, _, inner in combined_layouts),
-        )
-        if bank_alignment > 1:
-            compiler.statics.shard_alignments[names[0]] = bank_alignment
-        if combined_layouts:
-            compiler.statics.interleaved_layouts[
-                names[0].removeprefix("W_")
-            ] = tuple(combined_layouts)
-
-        base_name = f"cattorch layer weight base {role}"
-        base_id = f"cattorch_layer_weight_base_{role}_{uuid.uuid4().hex[:8]}"
-        sprite["variables"][base_id] = [base_name, 0]
-        base_variables.append((base_name, size))
-        for identifier in list(layer_zero_owned):
-            block = blocks.get(identifier)
-            field = block.get("fields", {}).get("LIST") if block else None
-            if not field or field[1] != winner_id:
-                continue
-            field[0] = winner[0]
-            _offset_index(blocks, identifier, [3, [12, base_name, base_id], [10, ""]])
-        # Outside reads of a later layer's weight read its rows of the bank.
-        for index, name in enumerate(names[1:], 1):
-            if name in standalone:
-                continue
-            for identifier in outside_reads.get(list_ids[name], ()):
-                blocks[identifier]["fields"]["LIST"][0:2] = [winner[0], winner_id]
-                _offset_index(blocks, identifier, [1, [4, str(index * size)]])
-
-    carried = input_list
-    if copy_input:
-        carried = _LAYER_INPUT_COPY
-        source_id = list_ids[input_list]
-        carried_id = f"cattorch_shared_layer_input_{uuid.uuid4().hex[:8]}"
-        sprite["lists"][carried_id] = [carried, []]
-        input_node = nodes.get(first_input)
-        shape = tuple(input_node.meta["val"].shape) if input_node is not None else ()
-        capacity = (
-            compiler.graph.runtime_capacity(first_input, shape)
-            if first_input in compiler.graph.dynamic_axes
-            else math.prod(shape)
-        )
-        compiler.logical_sizes[carried] = max(compiler.logical_sizes.get(carried, 0), capacity)
-
-        def point_at_copy(value):
-            if isinstance(value, list):
-                if len(value) >= 3 and value[0] == 13 and value[2] == source_id:
-                    value[1:3] = [carried, carried_id]
-                for part in value:
-                    point_at_copy(part)
-
-        for identifier in layer_zero_owned:
-            block = blocks.get(identifier)
-            if block is None:
-                continue
-            for field in block.get("fields", {}).values():
-                if isinstance(field, list) and len(field) >= 2 and field[1] == source_id:
-                    field[0:2] = [carried, carried_id]
-            for value in block.get("inputs", {}).values():
-                point_at_copy(value)
-
-    log.info(
-        "Repeated layer activation path: input=%s carried=%s outputs=%s",
-        input_list, carried, output_lists,
-    )
-
-    first_end = command_groups[0][-1]
     first_position_xy = {
         key: blocks[starts[0]][key] for key in ("x", "y") if key in blocks[starts[0]]
     }
-    blocks[first_end]["next"] = None
-    procedure_name = SHARED_LAYER_PROCEDURE
-    definition = f"cattorch_shared_layer_definition_{uuid.uuid4().hex[:8]}"
-    prototype = f"cattorch_shared_layer_prototype_{uuid.uuid4().hex[:8]}"
-    add_definition(blocks, definition, prototype, procedure_name, starts[0], x=640, y=0)
-    detach_root(blocks[starts[0]], definition)
 
-    for owned in owned_groups[1:]:
-        for identifier in owned:
-            blocks.pop(identifier, None)
+    # Build weight banks and rewrite each shared class representative into a
+    # warp procedure.
+    for info in accepted:
+        cls_idx = info["cls_idx"]
+        members = info["members"]
+        rep = info["rep"]
+        bank_roles = info["bank_roles"]
+        standalone = info["standalone"]
+        outside_reads = info["outside_reads"]
+        rep_owned = info["rep_owned"]
+        base_prefix = info["base_prefix"]
+        base_variables: list[tuple[str, int]] = []
 
-    body: list = []
-    copy_index = "cattorch shared layer copy index"
+        for role, names, size in bank_roles:
+            winner_id = list_ids[names[0]]
+            winner = sprite["lists"][winner_id]
+            parts = [sprite["lists"][list_ids[name]][1] for name in names]
+            if all(isinstance(part, StaticValues) for part in parts):
+                winner[1] = StaticValues(np.concatenate([part.array for part in parts]))
+            else:
+                winner[1] = [value for part in parts for value in part]
+            for name in names[1:]:
+                if name not in standalone:
+                    sprite["lists"].pop(list_ids[name], None)
 
-    if carried != input_list:
-        body.extend(copy_list(input_list, carried, copy_index))
+            def take(table: dict, name: str, key, default=None):
+                # A weight that keeps its own list keeps its own storage too.
+                return table.get(key, default) if name in standalone else table.pop(key, default)
+
+            tensors = [take(compiler.statics.lists, name, name.removeprefix("W_")) for name in names]
+            combined_layouts = []
+            layout_offset = 0
+            shard_alignments = []
+            for name, tensor in zip(names, tensors):
+                key = name.removeprefix("W_")
+                shard_alignments.append(take(compiler.statics.shard_alignments, name, name, 1))
+                for start, rows, inner in take(compiler.statics.interleaved_layouts, name, key, ()):
+                    combined_layouts.append((layout_offset + start, rows, inner))
+                layout_offset += tensor.numel()
+            all_matrix = all(isinstance(tensor, torch.Tensor) and tensor.ndim >= 2 for tensor in tensors)
+            # Keep integer and boolean banks on the same storage and exactness
+            # checks as the individual tensors. Floating lists may have already
+            # been rounded to the requested significant figures.
+            if not tensors[0].is_floating_point():
+                bank_tensor = torch.cat([tensor.detach().reshape(-1) for tensor in tensors])
+            elif isinstance(winner[1], StaticValues):
+                bank_tensor = torch.tensor(np.asarray(winner[1], dtype=np.float64), dtype=tensors[0].dtype)
+            else:
+                bank_tensor = torch.tensor(winner[1], dtype=tensors[0].dtype)
+            sources = [
+                take(compiler.statics.source_numels, name, name.removeprefix("W_"), 0)
+                for name in names
+            ]
+            if all_matrix and max(size, *sources) >= storage.min_quantized_values:
+                matrix_shapes = {tuple(tensor.shape) for tensor in tensors}
+                if len(matrix_shapes) == 1:
+                    bank_tensor = bank_tensor.reshape(len(names), *next(iter(matrix_shapes)))
+                else:
+                    bank_tensor = bank_tensor.reshape(len(names), -1)
+            compiler.statics.lists[names[0].removeprefix("W_")] = bank_tensor
+            if recorder is not None:
+                # The report traces the bank to every layer's weight, not just the rep's.
+                recorder.banks[names[0].removeprefix("W_")] = tuple(
+                    (name.removeprefix("W_"), tensor) for name, tensor in zip(names, tensors)
+                )
+            if any(sources):
+                # Row shards of weights: kept like those weights.
+                compiler.statics.source_numels[names[0].removeprefix("W_")] = max(
+                    bank_tensor.numel(), *sources,
+                )
+            bank_alignment = math.lcm(
+                *shard_alignments,
+                *(4 * inner for _, _, inner in combined_layouts),
+            )
+            if bank_alignment > 1:
+                compiler.statics.shard_alignments[names[0]] = bank_alignment
+            if combined_layouts:
+                compiler.statics.interleaved_layouts[
+                    names[0].removeprefix("W_")
+                ] = tuple(combined_layouts)
+
+            base_name = f"{base_prefix}{role}"
+            base_id = f"cattorch_layer_weight_base_{cls_idx}_{role}_{uuid.uuid4().hex[:8]}"
+            sprite["variables"][base_id] = [base_name, 0]
+            base_variables.append((base_name, size))
+            for identifier in list(rep_owned):
+                block = blocks.get(identifier)
+                field = block.get("fields", {}).get("LIST") if block else None
+                if not field or field[1] != winner_id:
+                    continue
+                field[0] = winner[0]
+                _offset_index(blocks, identifier, [3, [12, base_name, base_id], [10, ""]])
+            # Outside reads of a later layer's weight read its rows of the bank.
+            for slot, name in enumerate(names[1:], 1):
+                if name in standalone:
+                    continue
+                for identifier in outside_reads.get(list_ids[name], ()):
+                    blocks[identifier]["fields"]["LIST"][0:2] = [winner[0], winner_id]
+                    _offset_index(blocks, identifier, [1, [4, str(slot * size)]])
+
+        info["base_variables"] = base_variables
+
+        input_list = info["input_list"]
+        carried = input_list
+        if info["copy_input"]:
+            carried = info["copy_name"]
+            source_id = list_ids[input_list]
+            carried_id = f"cattorch_shared_layer_input_{cls_idx}_{uuid.uuid4().hex[:8]}"
+            sprite["lists"][carried_id] = [carried, []]
+            input_node = nodes.get(info["rep_input_node"])
+            shape = tuple(input_node.meta["val"].shape) if input_node is not None else ()
+            capacity = (
+                compiler.graph.runtime_capacity(info["rep_input_node"], shape)
+                if info["rep_input_node"] in compiler.graph.dynamic_axes
+                else math.prod(shape)
+            )
+            compiler.logical_sizes[carried] = max(compiler.logical_sizes.get(carried, 0), capacity)
+
+            def point_at_copy(value):
+                if isinstance(value, list):
+                    if len(value) >= 3 and value[0] == 13 and value[2] == source_id:
+                        value[1:3] = [carried, carried_id]
+                    for part in value:
+                        point_at_copy(part)
+
+            for identifier in rep_owned:
+                block = blocks.get(identifier)
+                if block is None:
+                    continue
+                for field in block.get("fields", {}).values():
+                    if isinstance(field, list) and len(field) >= 2 and field[1] == source_id:
+                        field[0:2] = [carried, carried_id]
+                for value in block.get("inputs", {}).values():
+                    point_at_copy(value)
+            if info["output_list"] == input_list:
+                info["output_list"] = carried
+        info["carried"] = carried
+        info["slot_of"] = {layer: slot for slot, layer in enumerate(members)}
+
+        log.info(
+            "Repeated layer class %d activation path: input=%s carried=%s output=%s",
+            cls_idx, input_list, carried, info["output_list"],
+        )
+
+        rep_end = command_groups[rep][-1]
+        blocks[rep_end]["next"] = None
+        definition = f"cattorch_shared_layer_definition_{cls_idx}_{uuid.uuid4().hex[:8]}"
+        prototype = f"cattorch_shared_layer_prototype_{cls_idx}_{uuid.uuid4().hex[:8]}"
+        add_definition(
+            blocks, definition, prototype, info["procedure_name"], starts[rep],
+            x=640 + cls_idx * 320, y=0,
+        )
+        detach_root(blocks[starts[rep]], definition)
+
+        for layer in members[1:]:
+            for identifier in owned_groups[layer]:
+                blocks.pop(identifier, None)
+
+    # Point hidden prefill's layer-tail guard at the representative of the last
+    # layer (which stays in sprite["blocks"] even when the last layer itself was
+    # absorbed into an earlier member's procedure).
+    if (
+        compiler.graph.generation.banked_caches
+        and compiler.graph.generation.hidden_prefill_attention is not None
+    ):
+        last_layer = layers[-1]
+        last_rep = layer_class[last_layer]["rep"] if last_layer in layer_class else last_layer
+        by_name = {node.name: node for node in graph.nodes}
+        compiler.graph.generation.hidden_prefill_attention = next(
+            name for name in compiler.graph.generation.score_caches
+            if _graph_layer(by_name[name]) == last_rep
+        )
+
+    # Splice the main script as alternating segments: DSL call wrappers for
+    # shared-class layers and the untouched original command chains for
+    # singleton layers.
     cache_base = _LAYER_CACHE_BASE if compiler.graph.generation.banked_caches else None
+    copy_index = "cattorch shared layer copy index"
+    single_full_class = (
+        len(accepted) == 1 and len(accepted[0]["members"]) == len(layers)
+    )
+    segments: list[tuple[str, str]] = []
+    pending_body: list = []
+    pending_vars: list[str] = []
+    pending_lists: list[str] = []
+    current_list: str | None = None
+
+    def flush_pending() -> None:
+        if not pending_body:
+            return
+        wrapper = Program(
+            "shared_layer_calls",
+            variables=tuple(dict.fromkeys(pending_vars)),
+            lists=tuple(dict.fromkeys(pending_lists)),
+            body=tuple(pending_body),
+        )
+        segments.append(_program_stack(sprite, wrapper))
+        pending_body.clear()
+        pending_vars.clear()
+        pending_lists.clear()
+
+    def add_copy(src: str, dst: str) -> None:
+        if src == dst:
+            return
+        pending_vars.append(copy_index)
+        pending_lists.extend((src, dst))
+        pending_body.extend(copy_list(src, dst, copy_index))
+
     for layer in layers:
-        body.extend(set_var(name, layer * size) for name, size in base_variables)
-        if layer_tail is not None:
-            gate, final = layer_tail
-            body.append(set_var(gate, var(final) if layer == layers[-1] else 1))
-        if cache_base is not None:
-            body.append(set_var(
-                cache_base,
-                layer * compiler.graph.generation.cache_layer_width,
-            ))
-        body.append(call(procedure_name))
-        if layer != layers[-1] and carried != output_list:
-            body.extend(copy_list(output_list, carried, copy_index))
+        info = layer_class.get(layer)
+        if info is not None:
+            if layer == 0:
+                current_list = info["input_list"]
+            assert current_list is not None
+            add_copy(current_list, info["carried"])
+            pending_lists.append(info["carried"])
+            slot = info["slot_of"][layer]
+            for name, size in info["base_variables"]:
+                pending_vars.append(name)
+                pending_body.append(set_var(name, slot * size))
+            if layer_tail is not None:
+                gate, final = layer_tail
+                pending_vars.extend((gate, final))
+                pending_body.append(set_var(gate, var(final) if layer == layers[-1] else 1))
+            if cache_base is not None:
+                pending_vars.append(cache_base)
+                pending_body.append(set_var(
+                    cache_base,
+                    layer * compiler.graph.generation.cache_layer_width,
+                ))
+            pending_body.append(call(info["procedure_name"]))
+            pending_lists.append(info["output_list"])
+            current_list = info["output_list"]
+        else:
+            # Singleton layer stays in place; copy into its expected input list
+            # and set banked cache/tail variables before it runs.
+            if layer > 0:
+                expected_in = output_lists[layer - 1]
+                assert current_list is not None
+                add_copy(current_list, expected_in)
+            if layer_tail is not None:
+                gate, final = layer_tail
+                pending_vars.extend((gate, final))
+                pending_body.append(set_var(gate, var(final) if layer == layers[-1] else 1))
+            if cache_base is not None:
+                pending_vars.append(cache_base)
+                pending_body.append(set_var(
+                    cache_base,
+                    layer * compiler.graph.generation.cache_layer_width,
+                ))
+            flush_pending()
+            segments.append((starts[layer], command_groups[layer][-1]))
+            current_list = output_lists[layer]
+
     final_output_list = output_lists[-1]
-    if final_output_list != output_list:
-        body.extend(copy_list(output_list, final_output_list, copy_index))
-    wrapper = Program(
-        "shared_layer_calls",
-        variables=(
+    assert current_list is not None
+    if current_list != final_output_list:
+        add_copy(current_list, final_output_list)
+    if single_full_class:
+        # Preserve exact variable/list order for single-class exports.
+        info = accepted[0]
+        pending_vars[:] = [
             copy_index,
-            *(name for name, _ in base_variables),
+            *(name for name, _ in info["base_variables"]),
             *((cache_base,) if cache_base is not None else ()),
             *(layer_tail or ()),
-        ),
-        lists=tuple(dict.fromkeys((input_list, carried, output_list, final_output_list))),
-        body=tuple(body),
-    )
-    wrapper_root, wrapper_tail = _program_stack(sprite, wrapper)
+        ]
+        pending_lists[:] = [
+            info["input_list"], info["carried"], info["output_list"], final_output_list,
+        ]
+    flush_pending()
+
     # `_program_stack` may replace its temporary block dictionary while
     # remapping data IDs; refresh the shared reference before splicing.
     blocks = sprite["blocks"]
+    first_root = segments[0][0]
     if predecessor is None:
-        # The calls start the script, where the first layer was.
-        blocks[wrapper_root]["parent"] = None
-        blocks[wrapper_root]["topLevel"] = True
-        blocks[wrapper_root].pop("x", None)
-        blocks[wrapper_root].pop("y", None)
-        blocks[wrapper_root].update(first_position_xy)
+        blocks[first_root]["parent"] = None
+        blocks[first_root]["topLevel"] = True
+        blocks[first_root].pop("x", None)
+        blocks[first_root].pop("y", None)
+        blocks[first_root].update(first_position_xy)
     else:
-        blocks[predecessor]["next"] = wrapper_root
-        detach_root(blocks[wrapper_root], predecessor)
-    blocks[wrapper_tail]["next"] = successor
+        blocks[predecessor]["next"] = first_root
+        detach_root(blocks[first_root], predecessor)
+    for (_, tail), (nxt, _) in zip(segments, segments[1:]):
+        blocks[tail]["next"] = nxt
+        detach_root(blocks[nxt], tail)
+    last_tail = segments[-1][1]
+    blocks[last_tail]["next"] = successor
     if successor in blocks:
-        blocks[successor]["parent"] = wrapper_tail
+        blocks[successor]["parent"] = last_tail
 
     log.info(
-        "Shared wrapper splice root=%s parent=%s top=%s",
-        wrapper_root,
-        sprite["blocks"][wrapper_root].get("parent"),
-        sprite["blocks"][wrapper_root].get("topLevel"),
+        "Shared wrapper splice root=%s parent=%s top=%s segments=%d classes=%d",
+        first_root,
+        sprite["blocks"][first_root].get("parent"),
+        sprite["blocks"][first_root].get("topLevel"),
+        len(segments),
+        len(accepted),
     )
+    to_merge = {copy_index} if len(segments) > 1 else set()
     if cache_base is not None:
-        merge_variables_by_name(sprite, {cache_base})
+        to_merge.add(cache_base)
     if layer_tail is not None:
-        merge_variables_by_name(sprite, set(layer_tail))
+        to_merge.update(layer_tail)
+    if to_merge:
+        merge_variables_by_name(sprite, to_merge)
     return None
 
 
-def _bank_generation_caches(graph: _GraphInfo) -> bool:
+def _bank_generation_caches(graph: _GraphInfo, *, max_context: int = 0) -> bool:
     """Interleave layer caches so one shared layer body can address them.
 
     Rows are appended token-major and layer-minor. A shared transformer
     procedure selects its layer with ``_LAYER_CACHE_BASE``; cached attention
-    advances between tokens by the complete per-token bank width.
+    advances between tokens by the complete per-token bank width. When the
+    banked cache exceeds Scratch's list limit, it is partitioned into
+    whole-token shards so cached attention loops run directly over each shard.
     """
     generation = graph.generation
     score_entries = list(generation.score_caches.items())
@@ -875,6 +1231,15 @@ def _bank_generation_caches(graph: _GraphInfo) -> bool:
     generation.banked_caches = True
     generation.cache_layers = layers
     generation.cache_layer_width = layer_width
+    limit = _sharding.SCRATCH_LIST_LIMIT
+    tokens_per_shard = limit // bank_width if bank_width > 0 else 0
+    if max_context > 0 and bank_width * max_context > limit and tokens_per_shard >= 1:
+        shard_count = (max_context + tokens_per_shard - 1) // tokens_per_shard
+        generation.cache_tokens_per_shard = tokens_per_shard
+        generation.cache_shard_names = {
+            key_bank: tuple(physical_shard_name(key_bank, i) for i in range(shard_count)),
+            value_bank: tuple(physical_shard_name(value_bank, i) for i in range(shard_count)),
+        }
     return True
 
 
