@@ -11,6 +11,7 @@ import math
 
 import torch
 
+from cattorch.kernels import numerics
 from cattorch.kernels.api import Kernel, KernelContext
 from cattorch.scratch.dsl import (
     add,
@@ -23,7 +24,6 @@ from cattorch.scratch.dsl import (
     if_,
     if_else,
     item,
-    lt,
     mul,
     not_,
     repeat,
@@ -135,7 +135,7 @@ def _emit_reduction(ctx: KernelContext):
             repeat(reduced, (if_(condition, (set_var(acc, hit),)), *advance, *step)),
         )
     else:
-        compare = gt if kind in {"max", "argmax"} else lt
+        compare = gt if kind in {"max", "argmax"} else numerics.smaller
         # Ties keep the first position, like PyTorch's argmax and argmin.
         update = (set_var(acc, value), set_var(best, sub(var(position), 1)))
         reduce = (
@@ -186,7 +186,7 @@ def index_map(target, input_shape, args, kwargs):
         raise ValueError("the operation does not return one tensor")
     indices = indices.detach().reshape(-1)
     filled = filled.detach().reshape(-1)
-    fill_positions = indices == filled
+    fill_positions = (indices == filled) | (indices.isnan() & filled.isnan())
     moved = indices[~fill_positions]
     if (
         not torch.equal(moved, moved.round())
@@ -195,6 +195,8 @@ def index_map(target, input_shape, args, kwargs):
     ):
         raise ValueError("the operation combines values instead of moving them")
     fill_values = filled[fill_positions].unique()
+    if fill_values.numel() and fill_values.isnan().all():
+        fill_values = fill_values[:1]
     if fill_values.numel() > 1:
         raise ValueError("the operation fills with more than one value")
     fill = float(fill_values[0]) if fill_values.numel() else None
@@ -223,7 +225,7 @@ def _emit_index_map(ctx: KernelContext):
             set_var(mapped, item(table, var(index))),
             if_else(
                 eq(var(mapped), 0),
-                (append(out, fill),),
+                (append(out, numerics.nan() if math.isnan(fill) else fill),),
                 (append(out, item(source.list, var(mapped))),),
             ),
         )

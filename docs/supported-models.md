@@ -147,16 +147,16 @@ broadcasting pattern, or option. The error names the operation that failed.
   such as `x.float()` on integer token IDs, keep the value unchanged, including
   conversions to `float16`. Conversions to an integer dtype truncate toward zero,
   and conversions to `bool` produce 0 or 1.
-- Scratch reads NaN as 0 whenever it does arithmetic or math with it, so
-  values that are NaN in PyTorch, such as `sqrt` of a negative number, can
-  give different results downstream, and `torch.isnan` is always 0.
-  `torch.nan_to_num` works with its default `nan=0`; another replacement value
-  is rejected, since Scratch can't tell NaN from 0. `verify` runs the sprite
-  with Scratch's rules and reports such differences. Known cases where
-  PyTorch gives NaN: a softmax over a row that is all `-inf` gives equal
-  probabilities, `std` or `var` with a correction over one item gives 0, and
-  `atan2` of two infinities gives NaN where PyTorch gives an odd multiple of
-  pi/4.
+- Scratch converts NaN to 0 during arithmetic. A direct domain error such
+  as `log2(-2)` produces NaN, but subsequent arithmetic can lose it.
+  Softmax and log-softmax produce NaNs for a row containing NaN or positive
+  infinity, or consisting entirely of negative infinities. A negative
+  infinity beside a finite maximum remains a valid mask.
+  `torch.isnan` still returns 0. `torch.nan_to_num` supports the default
+  `nan=0` and rejects other replacement values. A single-item `std` or
+  `var` with correction 1 can give 0, and `atan2` of two infinities can
+  give NaN where PyTorch returns an odd multiple of pi/4. Use `verify`
+  to check the final outputs of the exported model.
 - Integer arithmetic doesn't wrap around at the dtype's range: `uint8` 250 + 10
   is 260, not 4. Values are exact up to 2^53, and an integer input takes whole
   numbers from -2^53 to 2^53: a larger one, or `Infinity`, is refused with
@@ -282,16 +282,14 @@ such as `torch.arange(tokens.shape[1])` for positions or a `cumsum`, fails
 that check, as does a write to a fixed item, such as `x[0] = 1`. The error
 says at which length the export's numbers differ from the model's. With lossy storage (`quantization=`, float16 storage, `sig_figs`),
 the sprite is checked against a copy of the model holding the values it
-stores, so the check is as strict as for an exact export; with
-`optimization="fast"`, that copy computes GELU as fast mode's QuickGELU
-does (its other approximations are the same numbers in exact arithmetic).
+stores, so the check is as strict as for an uncompressed export.
 The tolerance grows with the values compared, and with the float32 rounding
 of PyTorch's own result, measured against the same model run in float64.
-Effects the check can't reproduce, fast mode's weight transforms, an
-approximate kernel passed to the export, and GPTQ in `transpile`, are
-allowed ten times the difference at the shortest length, in proportion to
-the length. Language models should use a [`GenerationProgram`](generation.md)
-instead, which handles prompts of any length up to `max_context`.
+Effects the check can't reproduce, `compression=` weight transforms and
+GPTQ in `transpile`, are allowed ten times the difference at the shortest
+length, in proportion to the length. Language models should use a
+[`GenerationProgram`](generation.md) instead, which handles prompts of any
+length up to `max_context`.
 
 Entry points take the same bounds, in the same form, with
 `Input(..., dynamic={1: (1, 32)})`, or

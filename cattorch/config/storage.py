@@ -10,9 +10,9 @@ from typing import Literal
 class StorageConfig:
     """Control serialized numeric tensor storage.
 
-    Compressed storage is the default. ``float16`` is explicitly lossy and is
-    permitted with either exact or fast kernels. For integer formats, pass
-    ``quantization=QuantizationConfig(bits=...)`` to ``transpile``.
+    Compressed storage is the default. ``float16`` is explicitly lossy.
+    For integer formats, pass ``quantization=QuantizationConfig(bits=...)`` to
+    ``transpile``.
     """
 
     compression: bool = True

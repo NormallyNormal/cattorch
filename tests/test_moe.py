@@ -7,11 +7,11 @@ import torch
 import torch.nn as nn
 
 from cattorch import (
-    CodegenConfig, FastConfig, FastLayerConfig, QuantizationConfig, transpile,
+    CodegenConfig, CompressionConfig, LayerCompressionConfig, QuantizationConfig, transpile,
     verify,
 )
 from cattorch.storage.quantization import quantize_model
-from cattorch.models.fast import prepare_fast_model
+from cattorch.models.compression import prepare_compressed_model
 from cattorch.kernels.registry import default_registry
 from cattorch.experimental import (
     ExpertFamily, RoutingScores, SparseMoE, StackedSwiGLUMoE, select_routes,
@@ -270,9 +270,9 @@ def test_generic_expert_rejects_path_scoped_topology_transform(tmp_path):
     ).eval()
     try:
         transpile(
-            model, torch.ones(1, 2), tmp_path / "invalid-fast-moe",
-            optimization="fast", fast_config=FastConfig(overrides={
-                "expert_family": FastLayerConfig(rank=1),
+            model, torch.ones(1, 2), tmp_path / "invalid-compressed-moe",
+            compression=CompressionConfig(overrides={
+                "expert_family": LayerCompressionConfig(rank=1),
             }),
         )
     except ValueError as error:
@@ -454,6 +454,22 @@ def test_generic_exact_gelu_expert_matches_eager_including_the_tail(tmp_path):
 
 
 @torch.no_grad()
+def test_stacked_swiglu_selects_distinct_experts_when_remaining_logits_are_neg_inf(tmp_path):
+    router = torch.tensor([[1.], [-torch.inf], [-torch.inf]])
+    weights = torch.ones(3, 1, 1)
+    model = StackedSwiGLUMoE(
+        router, weights, weights, weights, top_k=3, normalize_selected=True,
+    ).eval()
+    result = transpile(model, torch.ones(1, 1), tmp_path / "moe")
+    emulator = load_emulator(result)
+    emulator.lists["input"] = [1.]
+    emulator.run_procedure("cattorch forward")
+    # The last two routes have zero weight, so the output alone can't tell
+    # whether they selected distinct experts in stable order.
+    assert emulator.lists["_moe route ids"] == [1, 2, 3]
+
+
+@torch.no_grad()
 def test_stacked_swiglu_semantic_module_lowers_to_scratch(tmp_path):
     torch.manual_seed(42)
     model = StackedSwiGLUMoE(
@@ -509,7 +525,7 @@ def test_gptq_observes_selected_expert_banks_and_down_activations():
     assert any(name.startswith("down_weight") for name in names)
 
 
-def test_fast_neuron_pruning_reduces_stacked_swiglu_work():
+def test_neuron_pruning_reduces_stacked_swiglu_work():
     torch.manual_seed(9)
     model = StackedSwiGLUMoE(
         torch.randn(2, 4),
@@ -517,7 +533,7 @@ def test_fast_neuron_pruning_reduces_stacked_swiglu_work():
         torch.randn(2, 8, 4),
         torch.randn(2, 4, 8),
     ).eval()
-    transformed = prepare_fast_model(model, FastConfig(neuron_pruning=0.5))
+    transformed = prepare_compressed_model(model, CompressionConfig(neuron_pruning=0.5))
 
     assert transformed is not model
     assert transformed.gate_weight.shape == (2, 4, 4)
@@ -586,3 +602,13 @@ def test_shared_quantized_moe_banks_keep_groups_aligned_across_shards(
             } <= set(emulator._list_name_to_ids)
 
     torch.testing.assert_close(outputs["auto"], outputs["off"], atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("k", [1, 2])
+def test_all_negative_infinity_routes(tmp_path, k):
+    weights = torch.ones(3, 1, 1)
+    model = StackedSwiGLUMoE(
+        torch.full((3, 1), -torch.inf), weights, weights, weights, top_k=k, normalize_selected=True,
+    ).eval()
+    x = torch.ones(1, 1)
+    assert verify(model, x, transpile(model, x, tmp_path / "router")).passed

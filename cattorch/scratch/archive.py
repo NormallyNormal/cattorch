@@ -6,6 +6,7 @@ each next to the costume and sound files it names.
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import zipfile
@@ -80,6 +81,22 @@ def read_json(path: str | Path, document: str = SPRITE_JSON) -> dict:
         return json.loads(archive.read(document))
 
 
+def write_archive_bytes(
+    data: dict, assets: dict[str, bytes], document: str = SPRITE_JSON,
+) -> tuple[str, bytes]:
+    """Serialize ``data`` and ``assets`` to an in-memory zip archive.
+
+    Returns ``(json_text, archive_bytes)``.
+    """
+    text = dumps(data, separators=(",", ":"))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(document, text)
+        for name, content in assets.items():
+            archive.writestr(name, content)
+    return text, buffer.getvalue()
+
+
 def write_archive(
     path: str | Path, data: dict, assets: dict[str, bytes], document: str = SPRITE_JSON,
 ) -> str:
@@ -97,5 +114,5 @@ def write_archive(
 
 __all__ = [
     "PROJECT_JSON", "SPRITE_JSON", "dumps", "json_safe_numbers", "read_archive", "read_json",
-    "read_user_archive", "write_archive",
+    "read_user_archive", "write_archive", "write_archive_bytes",
 ]

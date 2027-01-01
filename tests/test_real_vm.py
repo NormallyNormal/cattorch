@@ -393,8 +393,9 @@ def test_a_restarted_call_never_reads_an_earlier_status(tmp_path):
             self.layers = nn.ModuleList(nn.Linear(64, 64) for _ in range(6))
 
         def forward(self, x):
-            for layer in self.layers:
-                x = torch.tanh(layer(x))
+            for _ in range(4):
+                for layer in self.layers:
+                    x = torch.tanh(layer(x))
             return x
 
     model = Deep().eval()
@@ -664,6 +665,25 @@ def test_generation_with_its_tokenizer_matches_pytorch(tmp_path, sharing):
     assert "the cat" + text in said
 
 
+def test_internal_nan_survives_decoding_and_activation_branches(tmp_path):
+    class Nonfinite(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("stored", torch.tensor([-math.nan, math.nan, -math.inf]))
+
+        def forward(self, x, y):
+            z = x / y
+            return self.stored, torch.nn.functional.leaky_relu(z), z.clamp(-1., 1.)
+
+    model = Nonfinite().eval()
+    inputs = (torch.tensor([0., 1., -1., -2.]), torch.tensor([0., 0., 0., 1.]))
+    result = transpile(model, inputs, tmp_path / "internal")
+    project = build_project(result, tmp_path / "internal", example_inputs=inputs)
+    stage = run_vm(project, tmp_path)["stage"]
+    for spec, expected in zip(result.outputs, model(*inputs), strict=True):
+        torch.testing.assert_close(values(stage, spec.list_name), expected, equal_nan=True)
+
+
 def test_non_finite_example_values_load_and_round_trip(tmp_path):
     # Bare Infinity and NaN aren't JSON; the VM refused such a project.
     class Scale(nn.Module):
@@ -745,7 +765,7 @@ def test_a_benchmark_suite_runs(tmp_path):
     )
     stage = run_vm(SimpleNamespace(path=path), tmp_path)["stage"]
     results = stage["cattorch benchmark results"]
-    assert [entry.split(":")[0] for entry in results] == ["first exact", "first fast"]
+    assert [entry.split(":")[0] for entry in results] == ["first forward"]
 
 
 def test_a_reset_while_a_prefill_is_paused_stops_the_prefill(tmp_path):
@@ -833,7 +853,7 @@ def test_a_reset_while_a_program_call_is_paused_stops_the_call(tmp_path):
             self.weight = nn.Parameter(torch.randn(64, 64) / 8)
 
         def step(self, x, counter):
-            for _ in range(6):
+            for _ in range(24):
                 x = torch.tanh(x @ self.weight)
             counter = counter + x.mean(0)[:4]
             return counter, counter
@@ -1171,6 +1191,7 @@ def test_the_demo_stops_and_says_a_tokenizer_failure(tmp_path):
 # Kelvin sign), characters outside the BMP, and numbers whose JavaScript
 # string form differs from Python's.
 SEMANTICS_VALUES = [
+    "0x" + "f" * 256, "0b" + "1" * 1024, "1e+21", "last",
     "", " ", "0", "1", "-0", "+5", ".5", "5.", "1e3", "1E3", "1e+3", "1e-3", "1e", "e3",
     "0x10", "0X1f", "-0x10", "0o17", "0b101", "0b2", "0x", "Infinity", "-Infinity",
     "+Infinity", "infinity", "inf", "NaN", "nan", "true", "false", "TRUE", "False",
@@ -1437,3 +1458,60 @@ def test_bool_items_mean_the_same_to_every_operation(tmp_path):
     stage = run_vm(SimpleNamespace(path=path), tmp_path)["stage"]
     assert stage["heard"][0] == interface.OK
     assert [float(value) for value in stage["heard"][1:]] == expected
+
+
+def test_domain_and_row_guards_in_vm(tmp_path):
+    class Guards(nn.Module):
+        def forward(self, x):
+            y = x.sqrt()
+            return (x.rsqrt(), x.log2(), x.asin(), x ** 1.5, y.softmax(-1), y.log_softmax(-1),
+                    y.min(), y.argmin(), torch.nn.functional.layer_norm(y, (3,)))
+
+    model = Guards().eval()
+    x = torch.tensor([[1., -2., 2.], [1., 2., 3.]])
+    result = transpile(model, x, tmp_path / "guards")
+    project = build_project(result, tmp_path / "guards", example_inputs=x)
+    stage = run_vm(project, tmp_path)["stage"]
+    for spec, expected in zip(result.outputs, model(x), strict=True):
+        torch.testing.assert_close(values(stage, spec.list_name), expected.float().flatten(), equal_nan=True)
+
+
+def test_zero_argument_callee_and_signed_zero(tmp_path):
+    from cattorch.scratch.dsl import Program, append, argument, call, div, mod, mul
+    from cattorch.sprite.procedures import add_warp_procedure
+
+    def build(builder):
+        sprite = builder.add_demo_sprite()
+        seen = builder.global_list("seen", [])
+        builder.procedure(sprite, "inner", (
+            append(seen, argument("n")),
+            append(seen, div(1, mul(0, -1))),
+            append(seen, div(1, mod(-5, 5))),
+        ), lists=(seen,))
+        add_warp_procedure(sprite, "outer %s", Program("outer", body=(
+            call("inner"),
+        )), x=0, y=0, arguments=("n",))
+        builder.script(sprite, FLAG, (call("outer %s", n="LEAKED"),))
+
+    project = project_file(tmp_path, build=build)
+    actual = run_vm(project, tmp_path)["stage"]["seen"]
+    emulator = ProjectEmulator(project.path)
+    emulator.green_flag()
+    assert [float(v) for v in actual] == emulator.stage.lists["seen"] == [0, -math.inf, -math.inf]
+
+
+def test_project_creates_missing_globals(tmp_path):
+    from cattorch.scratch.dsl import append
+
+    def build(builder):
+        for i in range(2):
+            sprite = builder.add_demo_sprite()
+            sprite["name"] = f"probe{i}"
+            builder.script(sprite, FLAG, (append("missing", 1),), lists=("missing",))
+            sprite["lists"].clear()
+
+    project = project_file(tmp_path, build=build)
+    stage = run_vm(project, tmp_path)["stage"]
+    emulator = ProjectEmulator(project.path)
+    emulator.green_flag()
+    assert stage["missing"] == emulator.stage.lists["missing"] == [1, 1]

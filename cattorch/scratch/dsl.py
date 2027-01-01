@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Iterable, Mapping, Sequence, cast
+from typing import Callable, Iterable, Mapping, Sequence
 
 
 # Expressions -----------------------------------------------------------------
@@ -47,6 +47,7 @@ class ListLength(Expr):
 class ListIndex(Expr):
     name: str
     value: Expr
+    contains: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,10 @@ def item(name: str, index: Expr | int | float) -> ListItem:
 
 def length(name: str) -> ListLength:
     return ListLength(name)
+
+
+def contains(name: str, expr) -> ListIndex:
+    return ListIndex(name, value(expr), contains=True)
 
 
 def index_of(name: str, expr) -> ListIndex:
@@ -378,6 +383,11 @@ def static_unrolled_repeat(
     )
 
 
+def current_unroll_limit() -> int:
+    """Return the active symbolic loop unroll cap from ``unroll_factor_limit``."""
+    return _UNROLL_FACTOR_LIMIT.get()
+
+
 @contextmanager
 def unroll_factor_limit(factor: int):
     """Temporarily cap all symbolic DSL loops compiled in this context."""
@@ -491,6 +501,7 @@ _BINARY_INPUTS = {
     "operator_equals": ("OPERAND1", "OPERAND2"),
     "operator_lt": ("OPERAND1", "OPERAND2"),
     "operator_gt": ("OPERAND1", "OPERAND2"),
+    "operator_or": ("OPERAND1", "OPERAND2"),
 }
 
 
@@ -769,7 +780,7 @@ class _Lowerer:
             block["fields"]["LIST"] = [expr.name, self.list_ids[expr.name]]
             self.blocks[block_id] = block
         elif isinstance(expr, ListIndex):
-            block = self._base("data_itemnumoflist", parent)
+            block = self._base("data_listcontainsitem" if expr.contains else "data_itemnumoflist", parent)
             block["fields"]["LIST"] = [expr.name, self.list_ids[expr.name]]
             self.blocks[block_id] = block
             block["inputs"]["ITEM"] = self._expr(expr.value, block_id)
@@ -791,8 +802,14 @@ class _Lowerer:
             block = self._base(expr.opcode, parent)
             self.blocks[block_id] = block
             left_name, right_name = _BINARY_INPUTS[expr.opcode]
-            block["inputs"][left_name] = self._expr(expr.left, block_id)
-            block["inputs"][right_name] = self._expr(expr.right, block_id)
+            if expr.opcode == "operator_or":
+                left = self._expr(expr.left, block_id)
+                right = self._expr(expr.right, block_id)
+                block["inputs"][left_name] = [2, left[1]] if isinstance(left[1], str) else left
+                block["inputs"][right_name] = [2, right[1]] if isinstance(right[1], str) else right
+            else:
+                block["inputs"][left_name] = self._expr(expr.left, block_id)
+                block["inputs"][right_name] = self._expr(expr.right, block_id)
         elif isinstance(expr, Not):
             block = self._base("operator_not", parent)
             self.blocks[block_id] = block
@@ -862,6 +879,206 @@ def _expand_static_unrolled_repeat(
     return tuple(result)
 
 
+def _expr_block_cost(expr: Expr) -> int:
+    """Estimate the number of Scratch reporter blocks for ``expr``."""
+    if isinstance(expr, (Literal, Variable)):
+        return 0
+    if isinstance(expr, (ListLength, CostumeNumber, Answer, Argument, Timer, DaysSince2000)):
+        return 1
+    if isinstance(expr, ListItem):
+        return 1 + _expr_block_cost(expr.index)
+    if isinstance(expr, ListIndex):
+        return 1 + _expr_block_cost(expr.value)
+    if isinstance(expr, StringItem):
+        return 1 + _expr_block_cost(expr.string) + _expr_block_cost(expr.index)
+    if isinstance(expr, StringLength):
+        return 1 + _expr_block_cost(expr.string)
+    if isinstance(expr, Join):
+        return 1 + _expr_block_cost(expr.left) + _expr_block_cost(expr.right)
+    if isinstance(expr, Binary):
+        return 1 + _expr_block_cost(expr.left) + _expr_block_cost(expr.right)
+    if isinstance(expr, Not):
+        return 1 + _expr_block_cost(expr.value)
+    if isinstance(expr, (MathOp, Round)):
+        return 1 + _expr_block_cost(expr.value)
+    if isinstance(expr, Random):
+        return 1 + _expr_block_cost(expr.low) + _expr_block_cost(expr.high)
+    raise TypeError(type(expr).__name__)
+
+
+def _statements_block_cost(statements: Iterable[Statement]) -> int:
+    """Estimate the number of Scratch blocks for ``statements``."""
+    total = 0
+    for statement in statements:
+        if isinstance(statement, StaticUnrolledRepeat):
+            total += _statements_block_cost(_expand_static_unrolled_repeat(statement, 1))
+        elif isinstance(statement, SetVariable):
+            total += 1 + _expr_block_cost(statement.value)
+        elif isinstance(statement, ChangeVariable):
+            total += 1 + _expr_block_cost(statement.value)
+        elif isinstance(statement, (ClearList, ResetTimer)):
+            total += 1
+        elif isinstance(statement, (AppendList, DeleteListItem)):
+            expr = statement.value if isinstance(statement, AppendList) else statement.index
+            total += 1 + _expr_block_cost(expr)
+        elif isinstance(statement, ReplaceListItem):
+            total += 1 + _expr_block_cost(statement.index) + _expr_block_cost(statement.value)
+        elif isinstance(statement, (Repeat, ForEach)):
+            total += 1 + _expr_block_cost(statement.times) + _statements_block_cost(statement.body)
+        elif isinstance(statement, RepeatUntil):
+            total += (
+                1 + _expr_block_cost(statement.condition) + _statements_block_cost(statement.body)
+            )
+        elif isinstance(statement, If):
+            total += (
+                1 + _expr_block_cost(statement.condition) + _statements_block_cost(statement.body)
+            )
+        elif isinstance(statement, IfElse):
+            total += (
+                1 + _expr_block_cost(statement.condition)
+                + _statements_block_cost(statement.then_body)
+                + _statements_block_cost(statement.else_body)
+            )
+        elif isinstance(statement, ProcedureCall):
+            total += 1 + sum(_expr_block_cost(value) for _, value in statement.arguments)
+        elif isinstance(statement, SwitchCostume):
+            total += 1 + _expr_block_cost(statement.value)
+        elif isinstance(statement, Ask):
+            total += 1 + _expr_block_cost(statement.question)
+        elif isinstance(statement, Say):
+            total += 1 + _expr_block_cost(statement.message)
+        elif isinstance(statement, BroadcastAndWait):
+            total += 1
+        else:
+            raise TypeError(type(statement).__name__)
+    return total
+
+
+def select_unroll_factors(
+    bodies: Iterable[tuple[Statement, ...]],
+    *,
+    budget_blocks: int,
+    factor_limit: int = 8,
+) -> tuple[tuple[Statement, ...], ...]:
+    """Choose per-node unroll factors for ``StaticUnrolledRepeat`` under a block budget.
+
+    Ranks candidate power-of-two factor upgrades (``1 -> 2 -> 4 -> 8``) by
+    ``priority * saved_dispatches / delta_blocks`` so hot inner loops receive
+    unrolling budget ahead of cold or large-body loops. Free upgrades
+    (``delta_blocks <= 0``) are always applied. Returns the rewritten bodies
+    with every ``StaticUnrolledRepeat`` expanded to its chosen factor.
+    """
+    body_list = tuple(bodies)
+    # (node_id, statement) in deterministic traversal order.
+    nodes: list[StaticUnrolledRepeat] = []
+
+    def collect(statements: tuple[Statement, ...]) -> None:
+        for statement in statements:
+            if isinstance(statement, StaticUnrolledRepeat):
+                nodes.append(statement)
+            elif isinstance(statement, (Repeat, RepeatUntil, ForEach, If)):
+                collect(statement.body)
+            elif isinstance(statement, IfElse):
+                collect(statement.then_body)
+                collect(statement.else_body)
+
+    for body in body_list:
+        collect(body)
+
+    if not nodes:
+        return body_list
+
+    baseline_total = sum(_statements_block_cost(body) for body in body_list)
+    extra_budget = max(0, budget_blocks - baseline_total)
+    chosen = [1] * len(nodes)
+    # Per-node upgrade chains: list of (target_factor, delta_blocks, saved_dispatches).
+    upgrades: list[list[tuple[int, int, float]]] = []
+    for node_id, node in enumerate(nodes):
+        cap = min(node.max_factor, factor_limit, node.count)
+        factors = [f for f in (1, 2, 4, 8) if f <= cap]
+        if len(factors) <= 1:
+            upgrades.append([])
+            continue
+        chain: list[tuple[int, int, float]] = []
+        prev_factor = 1
+        prev_cost = _statements_block_cost(_expand_static_unrolled_repeat(node, 1))
+        for factor in factors[1:]:
+            expanded = _expand_static_unrolled_repeat(node, factor)
+            cost = _statements_block_cost(expanded)
+            delta = cost - prev_cost
+            saved = node.priority * (node.count / prev_factor - node.count / factor)
+            chain.append((factor, delta, saved))
+            prev_factor = factor
+            prev_cost = cost
+        upgrades.append(chain)
+
+    # Apply any non-positive-cost upgrades first.
+    used_extra = 0
+    cursor = [0] * len(nodes)
+    for node_id, chain in enumerate(upgrades):
+        while cursor[node_id] < len(chain) and chain[cursor[node_id]][1] <= 0:
+            factor, delta, _saved = chain[cursor[node_id]]
+            chosen[node_id] = factor
+            used_extra += delta
+            cursor[node_id] += 1
+
+    # Greedily pick the highest benefit/block next step per node.
+    while True:
+        best_choice: tuple[float, int, int, int, int] | None = None
+        for node_id, chain in enumerate(upgrades):
+            idx = cursor[node_id]
+            if idx >= len(chain):
+                continue
+            factor, delta, saved = chain[idx]
+            if saved <= 0 or used_extra + delta > extra_budget:
+                continue
+            score = saved / delta
+            # Negative node_id breaks ties toward earlier emission order
+            # (layer 0 before later layers).
+            candidate = (score, -node_id, node_id, factor, delta)
+            if best_choice is None or candidate > best_choice:
+                best_choice = candidate
+        if best_choice is None:
+            break
+        _score, _tie, node_id, factor, delta = best_choice
+        chosen[node_id] = factor
+        used_extra += delta
+        cursor[node_id] += 1
+
+    next_id = 0
+
+    def rewrite(statements: tuple[Statement, ...]) -> tuple[Statement, ...]:
+        nonlocal next_id
+        resolved: list[Statement] = []
+        for statement in statements:
+            if isinstance(statement, StaticUnrolledRepeat):
+                factor = chosen[next_id]
+                next_id += 1
+                expanded = _expand_static_unrolled_repeat(statement, factor)
+                # Keep nested unbudgeted StaticUnrolledRepeat at factor 1 so
+                # an outer factor never overflows the block budget.
+                resolved.extend(_resolve_static_unrolling(expanded, 1))
+            elif isinstance(statement, Repeat):
+                resolved.append(Repeat(statement.times, rewrite(statement.body)))
+            elif isinstance(statement, RepeatUntil):
+                resolved.append(RepeatUntil(statement.condition, rewrite(statement.body)))
+            elif isinstance(statement, ForEach):
+                resolved.append(ForEach(statement.variable, statement.times, rewrite(statement.body)))
+            elif isinstance(statement, If):
+                resolved.append(If(statement.condition, rewrite(statement.body)))
+            elif isinstance(statement, IfElse):
+                resolved.append(IfElse(
+                    statement.condition,
+                    rewrite(statement.then_body),
+                    rewrite(statement.else_body),
+                ))
+            else:
+                resolved.append(statement)
+        return tuple(resolved)
+
+    return tuple(rewrite(body) for body in body_list)
+
+
 def _resolve_static_unrolling(
     statements: tuple[Statement, ...],
     factor_limit: int,
@@ -906,7 +1123,7 @@ def _resolve_static_unrolling(
 def _expr_uses_variable(expr: Expr, name: str) -> bool:
     if isinstance(expr, Variable):
         return expr.name == name
-    if isinstance(expr, (Literal, ListLength, CostumeNumber, Answer, Argument)):
+    if isinstance(expr, (Literal, ListLength, CostumeNumber, Answer, Argument, Timer, DaysSince2000)):
         return False
     if isinstance(expr, ListItem):
         return _expr_uses_variable(expr.index, name)
@@ -937,19 +1154,18 @@ def _expr_uses_variable(expr: Expr, name: str) -> bool:
     raise TypeError(type(expr).__name__)
 
 
-def _statement_accesses_variable(statement: Statement, name: str) -> bool:
+def _statement_reads_variable(statement: Statement, name: str) -> bool:
     if isinstance(statement, SetVariable):
-        return statement.name == name or _expr_uses_variable(statement.value, name)
+        return _expr_uses_variable(statement.value, name)
     if isinstance(statement, ChangeVariable):
         return statement.name == name or _expr_uses_variable(statement.value, name)
-    if isinstance(statement, ProcedureCall):
-        return any(_expr_uses_variable(expr, name) for _, expr in statement.arguments)
-    if isinstance(statement, (ClearList, BroadcastAndWait)):
+    if isinstance(statement, (ProcedureCall, BroadcastAndWait, Ask)):
+        # The called stack may read any sprite variable.
+        return True
+    if isinstance(statement, (ClearList, ResetTimer)):
         return False
     if isinstance(statement, SwitchCostume):
         return _expr_uses_variable(statement.value, name)
-    if isinstance(statement, Ask):
-        return _expr_uses_variable(statement.question, name)
     if isinstance(statement, Say):
         return _expr_uses_variable(statement.message, name)
     if isinstance(statement, AppendList):
@@ -961,129 +1177,809 @@ def _statement_accesses_variable(statement: Statement, name: str) -> bool:
     if isinstance(statement, DeleteListItem):
         return _expr_uses_variable(statement.index, name)
     if isinstance(statement, (Repeat, ForEach)):
-        return (
-            (isinstance(statement, ForEach) and statement.variable == name)
-            or _expr_uses_variable(statement.times, name)
-            or any(_statement_accesses_variable(item, name) for item in statement.body)
-        )
-    if isinstance(statement, RepeatUntil):
-        return _expr_uses_variable(statement.condition, name) or any(
-            _statement_accesses_variable(item, name) for item in statement.body
-        )
-    if isinstance(statement, If):
-        return _expr_uses_variable(statement.condition, name) or any(
-            _statement_accesses_variable(item, name) for item in statement.body
+        if _expr_uses_variable(statement.times, name):
+            return True
+        if isinstance(statement, ForEach) and statement.variable == name:
+            return False  # Each iteration assigns the index before the body.
+        return not _variable_dead_after(statement.body, 0, name)
+    if isinstance(statement, (RepeatUntil, If)):
+        return _expr_uses_variable(statement.condition, name) or not _variable_dead_after(
+            statement.body, 0, name,
         )
     if isinstance(statement, IfElse):
         return (
             _expr_uses_variable(statement.condition, name)
-            or any(_statement_accesses_variable(item, name) for item in statement.then_body)
-            or any(_statement_accesses_variable(item, name) for item in statement.else_body)
+            or not _variable_dead_after(statement.then_body, 0, name)
+            or not _variable_dead_after(statement.else_body, 0, name)
         )
     raise TypeError(type(statement).__name__)
 
 
-def _statement_writes_variable(statement: Statement, name: str) -> bool:
+def _collect_count_inputs(expr: Expr, variables: set[str], lists: set[str]) -> bool:
+    """Collect dependencies of a known integer count, rejecting volatile reporters."""
+    if isinstance(expr, Literal):
+        return isinstance(expr.value, int)
+    if isinstance(expr, ListLength):
+        lists.add(expr.name)
+        return True
+    if isinstance(expr, StringLength) and isinstance(expr.string, Variable):
+        variables.add(expr.string.name)
+        return True
+    if isinstance(expr, Binary) and expr.opcode in {
+        "operator_add", "operator_subtract", "operator_multiply",
+    }:
+        return _collect_count_inputs(expr.left, variables, lists) and _collect_count_inputs(
+            expr.right, variables, lists,
+        )
+    return False
+
+
+def _changes_loop_state(statement: Statement, variables: set[str], lists: set[str]) -> bool:
+    """Can the body change the index or any input to the count?"""
+    if isinstance(statement, (ProcedureCall, BroadcastAndWait, Ask)):
+        return True
     if isinstance(statement, (SetVariable, ChangeVariable)):
-        return statement.name == name
+        return statement.name in variables
+    if isinstance(statement, (ClearList, AppendList, DeleteListItem)):
+        return statement.name in lists
     if isinstance(statement, (Repeat, ForEach, If, RepeatUntil)):
         return (
-            isinstance(statement, ForEach) and statement.variable == name
-        ) or any(_statement_writes_variable(item, name) for item in statement.body)
+            isinstance(statement, ForEach) and statement.variable in variables
+        ) or any(_changes_loop_state(item, variables, lists) for item in statement.body)
     if isinstance(statement, IfElse):
         return any(
-            _statement_writes_variable(item, name)
+            _changes_loop_state(item, variables, lists)
             for item in (*statement.then_body, *statement.else_body)
         )
     return False
 
 
-def _variable_dead_after(statements: tuple[Statement, ...], start: int, name: str) -> bool:
+def _can_use_for_each(times: Expr, index: str, body: tuple[Statement, ...]) -> bool:
+    # repeat rounds its count and captures it once. for each compares against
+    # the current count on every iteration.
+    variables: set[str] = set()
+    lists: set[str] = set()
+    if not _collect_count_inputs(times, variables, lists) or index in variables:
+        return False
+    variables.add(index)
+    return not any(_changes_loop_state(item, variables, lists) for item in body)
+
+
+def _variable_dead_after(
+    statements: tuple[Statement, ...], start: int, name: str,
+    dead_at_end: Callable[[str], bool] | None = None,
+) -> bool:
     for statement in statements[start:]:
         if isinstance(statement, SetVariable) and statement.name == name:
             return not _expr_uses_variable(statement.value, name)
-        if _statement_accesses_variable(statement, name):
+        if _statement_reads_variable(statement, name):
             return False
-    return True
+    return dead_at_end is None or dead_at_end(name)
 
 
-def _optimize_nested(statement: Statement) -> Statement:
-    if isinstance(statement, Repeat):
-        return Repeat(statement.times, _optimize_index_loops(statement.body))
-    if isinstance(statement, RepeatUntil):
-        return RepeatUntil(
-            statement.condition,
-            _optimize_index_loops(statement.body),
-        )
-    if isinstance(statement, ForEach):
-        return ForEach(
-            statement.variable,
-            statement.times,
-            _optimize_index_loops(statement.body),
-        )
+def _optimize_nested(
+    statement: Statement, dead_after: Callable[[str], bool],
+) -> Statement:
+    if isinstance(statement, (Repeat, RepeatUntil, ForEach)):
+        # The last index can escape into the loop test, the next iteration,
+        # or the statements after the enclosing loop.
+        def dead_at_end(name: str) -> bool:
+            if isinstance(statement, RepeatUntil) and _expr_uses_variable(statement.condition, name):
+                return False
+            if isinstance(statement, ForEach) and _expr_uses_variable(statement.times, name):
+                return False
+            return _variable_dead_after(statement.body, 0, name) and dead_after(name)
+
+        body = _optimize_index_loops(statement.body, dead_at_end)
+        if isinstance(statement, Repeat):
+            return Repeat(statement.times, body)
+        if isinstance(statement, RepeatUntil):
+            return RepeatUntil(statement.condition, body)
+        return ForEach(statement.variable, statement.times, body)
     if isinstance(statement, If):
-        return If(statement.condition, _optimize_index_loops(statement.body))
+        return If(statement.condition, _optimize_index_loops(statement.body, dead_after))
     if isinstance(statement, IfElse):
         return IfElse(
             statement.condition,
-            _optimize_index_loops(statement.then_body),
-            _optimize_index_loops(statement.else_body),
+            _optimize_index_loops(statement.then_body, dead_after),
+            _optimize_index_loops(statement.else_body, dead_after),
         )
     return statement
 
 
 def _optimize_index_loops(
     statements: tuple[Statement, ...],
+    dead_at_end: Callable[[str], bool] | None = None,
 ) -> tuple[Statement, ...]:
     """Use Scratch's official one-based loop when it removes index mutation."""
-    statements = tuple(_optimize_nested(statement) for statement in statements)
+    def nested(index: int, statement: Statement) -> Statement:
+        return _optimize_nested(
+            statement, lambda name: _variable_dead_after(statements, index + 1, name, dead_at_end),
+        )
+
     result: list[Statement] = []
     index = 0
     while index < len(statements):
         initial = statements[index]
-        if (
-            isinstance(initial, SetVariable)
-            and index + 1 < len(statements)
-            and isinstance(statements[index + 1], Repeat)
-            and not _expr_uses_variable(
-                cast(Repeat, statements[index + 1]).times, initial.name,
-            )
-        ):
-            loop = cast(Repeat, statements[index + 1])
-            body = loop.body
-            preincrement = (
-                isinstance(initial.value, Literal)
-                and initial.value.value == 0
-                and body
-                and isinstance(body[0], ChangeVariable)
-                and body[0].name == initial.name
-                and body[0].value == Literal(1)
-                and not any(
-                    _statement_writes_variable(item, initial.name)
-                    for item in body[1:]
-                )
-            )
-            postincrement = (
-                isinstance(initial.value, Literal)
-                and initial.value.value == 1
-                and body
-                and isinstance(body[-1], ChangeVariable)
-                and body[-1].name == initial.name
-                and body[-1].value == Literal(1)
-                and not any(
-                    _statement_writes_variable(item, initial.name)
-                    for item in body[:-1]
-                )
-                and _variable_dead_after(statements, index + 2, initial.name)
-            )
-            if preincrement or postincrement:
-                optimized_body = body[1:] if preincrement else body[:-1]
-                result.append(ForEach(initial.name, loop.times, optimized_body))
-                index += 2
-                continue
-        result.append(initial)
+        loop = statements[index + 1] if index + 1 < len(statements) else None
+        if isinstance(initial, SetVariable) and isinstance(loop, Repeat) and loop.body:
+            increment = ChangeVariable(initial.name, Literal(1))
+            pre = initial.value == Literal(0) and loop.body[0] == increment
+            post = initial.value == Literal(1) and loop.body[-1] == increment
+            if pre or post:
+                body = loop.body[1:] if pre else loop.body[:-1]
+                if _can_use_for_each(loop.times, initial.name, body) and (
+                    # A postincrement ends one past the final index. An empty
+                    # for each doesn't initialize the variable at all.
+                    (pre and isinstance(loop.times, Literal) and int(loop.times.value) > 0)
+                    or _variable_dead_after(statements, index + 2, initial.name, dead_at_end)
+                ):
+                    result.append(nested(index + 1, ForEach(initial.name, loop.times, body)))
+                    index += 2
+                    continue
+        result.append(nested(index, initial))
         index += 1
     return tuple(result)
+
+
+def _shard_offsets(shards: Sequence[tuple[str, int]]) -> tuple[tuple[str, int, int], ...]:
+    offset = 0
+    result = []
+    for name, capacity in shards:
+        result.append((name, offset, capacity))
+        offset += capacity
+    return tuple(result)
+
+
+def _find_shard(
+    shards: Sequence[tuple[str, int, int]], pos0: int,
+) -> tuple[str, int, int]:
+    for shard in shards:
+        if pos0 < shard[1] + shard[2]:
+            return shard
+    return shards[-1]
+
+
+def _sum_exprs(opcode: str, exprs: Sequence[Expr]) -> Expr:
+    result = exprs[-1]
+    for expr in reversed(exprs[:-1]):
+        result = Join(expr, result) if opcode == "operator_join" else Binary(opcode, expr, result)
+    return result
+
+
+def _shift_expr(expr: Expr, offset: int) -> Expr:
+    if offset == 0:
+        return expr
+    if isinstance(expr, Literal) and isinstance(expr.value, (int, float)) and not isinstance(expr.value, bool):
+        return Literal(expr.value - offset)
+    return sub(expr, offset)
+
+
+def _has_side_effect_call(statements: Sequence[Statement]) -> bool:
+    for statement in statements:
+        if isinstance(statement, (ProcedureCall, BroadcastAndWait, Ask)):
+            return True
+        if isinstance(statement, (Repeat, RepeatUntil, ForEach, If)):
+            if _has_side_effect_call(statement.body):
+                return True
+        elif isinstance(statement, IfElse):
+            if _has_side_effect_call(statement.then_body) or _has_side_effect_call(statement.else_body):
+                return True
+    return False
+
+
+def _mutates_var(statements: Sequence[Statement], name: str) -> bool:
+    for statement in statements:
+        if isinstance(statement, (SetVariable, ChangeVariable)) and statement.name == name:
+            return True
+        if isinstance(statement, ForEach) and statement.variable == name:
+            return True
+        if isinstance(statement, (Repeat, RepeatUntil, ForEach, If)):
+            if _mutates_var(statement.body, name):
+                return True
+        elif isinstance(statement, IfElse):
+            if _mutates_var(statement.then_body, name) or _mutates_var(statement.else_body, name):
+                return True
+    return False
+
+
+def _collect_var_sharded_lists(
+    statements: Sequence[Statement],
+    var_name: str,
+    shard_map: Mapping[str, tuple[tuple[str, int, int], ...]],
+) -> set[str]:
+    """Return sharded lists accessed directly via ``Variable(var_name)``."""
+    found: set[str] = set()
+
+    def walk_expr(expr: Expr) -> None:
+        if isinstance(expr, ListItem):
+            if expr.name in shard_map and expr.index == Variable(var_name):
+                found.add(expr.name)
+            else:
+                walk_expr(expr.index)
+        elif isinstance(expr, (StringItem, Join, Binary)):
+            for attr in ("string", "index", "left", "right"):
+                if hasattr(expr, attr):
+                    walk_expr(getattr(expr, attr))
+        elif isinstance(expr, (ListIndex, StringLength, Not, MathOp, Round)):
+            walk_expr(expr.value if hasattr(expr, "value") else expr.string)
+        elif isinstance(expr, Random):
+            walk_expr(expr.low)
+            walk_expr(expr.high)
+
+    def walk_stmts(stmts: Sequence[Statement]) -> None:
+        for statement in stmts:
+            if isinstance(statement, (SetVariable, ChangeVariable, AppendList)):
+                walk_expr(statement.value)
+            elif isinstance(statement, ReplaceListItem):
+                if statement.name in shard_map and statement.index == Variable(var_name):
+                    found.add(statement.name)
+                else:
+                    walk_expr(statement.index)
+                walk_expr(statement.value)
+            elif isinstance(statement, DeleteListItem):
+                walk_expr(statement.index)
+            elif isinstance(statement, (Repeat, ForEach)):
+                walk_expr(statement.times)
+                walk_stmts(statement.body)
+            elif isinstance(statement, RepeatUntil):
+                walk_expr(statement.condition)
+                walk_stmts(statement.body)
+            elif isinstance(statement, If):
+                walk_expr(statement.condition)
+                walk_stmts(statement.body)
+            elif isinstance(statement, IfElse):
+                walk_expr(statement.condition)
+                walk_stmts(statement.then_body)
+                walk_stmts(statement.else_body)
+            elif isinstance(statement, SwitchCostume):
+                walk_expr(statement.value)
+            elif isinstance(statement, Ask):
+                walk_expr(statement.question)
+            elif isinstance(statement, Say):
+                walk_expr(statement.message)
+
+    walk_stmts(statements)
+    return found
+
+
+def _var_only_indexes_sharded(
+    statements: Sequence[Statement],
+    var_name: str,
+    target_lists: set[str],
+) -> bool:
+    """True when every read of ``Variable(var_name)`` is a direct index into ``target_lists``."""
+
+    def walk_expr(expr: Expr) -> bool:
+        if isinstance(expr, Variable):
+            return expr.name != var_name
+        if isinstance(expr, ListItem):
+            if expr.name in target_lists and expr.index == Variable(var_name):
+                return True
+            return walk_expr(expr.index)
+        if isinstance(expr, (StringItem, Join, Binary)):
+            return all(
+                walk_expr(getattr(expr, attr))
+                for attr in ("string", "index", "left", "right")
+                if hasattr(expr, attr)
+            )
+        if isinstance(expr, (ListIndex, StringLength, Not, MathOp, Round)):
+            return walk_expr(expr.value if hasattr(expr, "value") else expr.string)
+        if isinstance(expr, Random):
+            return walk_expr(expr.low) and walk_expr(expr.high)
+        return True
+
+    def walk_stmts(stmts: Sequence[Statement]) -> bool:
+        for statement in stmts:
+            if isinstance(statement, (SetVariable, ChangeVariable, AppendList)):
+                if not walk_expr(statement.value):
+                    return False
+            elif isinstance(statement, ReplaceListItem):
+                if not (statement.name in target_lists and statement.index == Variable(var_name)):
+                    if not walk_expr(statement.index):
+                        return False
+                if not walk_expr(statement.value):
+                    return False
+            elif isinstance(statement, DeleteListItem):
+                if not walk_expr(statement.index):
+                    return False
+            elif isinstance(statement, (Repeat, ForEach)):
+                if not walk_expr(statement.times) or not walk_stmts(statement.body):
+                    return False
+            elif isinstance(statement, RepeatUntil):
+                if not walk_expr(statement.condition) or not walk_stmts(statement.body):
+                    return False
+            elif isinstance(statement, If):
+                if not walk_expr(statement.condition) or not walk_stmts(statement.body):
+                    return False
+            elif isinstance(statement, IfElse):
+                if (
+                    not walk_expr(statement.condition)
+                    or not walk_stmts(statement.then_body)
+                    or not walk_stmts(statement.else_body)
+                ):
+                    return False
+            elif isinstance(statement, SwitchCostume):
+                if not walk_expr(statement.value):
+                    return False
+            elif isinstance(statement, Ask):
+                if not walk_expr(statement.question):
+                    return False
+            elif isinstance(statement, Say):
+                if not walk_expr(statement.message):
+                    return False
+        return True
+
+    return walk_stmts(statements)
+
+
+def _rewrite_tiled_expr(
+    expr: Expr,
+    var_name: str,
+    active: Mapping[str, tuple[str, int]],
+    other_shift: int,
+) -> Expr:
+    if isinstance(expr, Variable):
+        if expr.name == var_name and other_shift:
+            return add(expr, other_shift)
+        return expr
+    if isinstance(expr, ListItem):
+        if expr.name in active and expr.index == Variable(var_name):
+            shard_name, delta = active[expr.name]
+            idx_expr = Variable(var_name) if delta == 0 else add(Variable(var_name), delta)
+            return ListItem(shard_name, idx_expr)
+        return ListItem(expr.name, _rewrite_tiled_expr(expr.index, var_name, active, other_shift))
+    if isinstance(expr, ListIndex):
+        return ListIndex(
+            expr.name,
+            _rewrite_tiled_expr(expr.value, var_name, active, other_shift),
+            contains=expr.contains,
+        )
+    if isinstance(expr, StringItem):
+        return StringItem(
+            _rewrite_tiled_expr(expr.string, var_name, active, other_shift),
+            _rewrite_tiled_expr(expr.index, var_name, active, other_shift),
+        )
+    if isinstance(expr, StringLength):
+        return StringLength(_rewrite_tiled_expr(expr.string, var_name, active, other_shift))
+    if isinstance(expr, Join):
+        return Join(
+            _rewrite_tiled_expr(expr.left, var_name, active, other_shift),
+            _rewrite_tiled_expr(expr.right, var_name, active, other_shift),
+        )
+    if isinstance(expr, Binary):
+        return Binary(
+            expr.opcode,
+            _rewrite_tiled_expr(expr.left, var_name, active, other_shift),
+            _rewrite_tiled_expr(expr.right, var_name, active, other_shift),
+        )
+    if isinstance(expr, Not):
+        return Not(_rewrite_tiled_expr(expr.value, var_name, active, other_shift))
+    if isinstance(expr, MathOp):
+        return MathOp(expr.operator, _rewrite_tiled_expr(expr.value, var_name, active, other_shift))
+    if isinstance(expr, Round):
+        return Round(_rewrite_tiled_expr(expr.value, var_name, active, other_shift))
+    if isinstance(expr, Random):
+        return Random(
+            _rewrite_tiled_expr(expr.low, var_name, active, other_shift),
+            _rewrite_tiled_expr(expr.high, var_name, active, other_shift),
+        )
+    return expr
+
+
+def _rewrite_tiled_stmts(
+    statements: Sequence[Statement],
+    var_name: str,
+    active: Mapping[str, tuple[str, int]],
+    other_shift: int,
+) -> tuple[Statement, ...]:
+    out: list[Statement] = []
+    for statement in statements:
+        if isinstance(statement, SetVariable):
+            out.append(SetVariable(
+                statement.name,
+                _rewrite_tiled_expr(statement.value, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, ChangeVariable):
+            out.append(ChangeVariable(
+                statement.name,
+                _rewrite_tiled_expr(statement.value, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, AppendList):
+            out.append(AppendList(
+                statement.name,
+                _rewrite_tiled_expr(statement.value, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, ReplaceListItem):
+            if statement.name in active and statement.index == Variable(var_name):
+                shard_name, delta = active[statement.name]
+                idx_expr = Variable(var_name) if delta == 0 else add(Variable(var_name), delta)
+                out.append(ReplaceListItem(
+                    shard_name,
+                    idx_expr,
+                    _rewrite_tiled_expr(statement.value, var_name, active, other_shift),
+                ))
+            else:
+                out.append(ReplaceListItem(
+                    statement.name,
+                    _rewrite_tiled_expr(statement.index, var_name, active, other_shift),
+                    _rewrite_tiled_expr(statement.value, var_name, active, other_shift),
+                ))
+        elif isinstance(statement, DeleteListItem):
+            out.append(DeleteListItem(
+                statement.name,
+                _rewrite_tiled_expr(statement.index, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, Repeat):
+            out.append(Repeat(
+                _rewrite_tiled_expr(statement.times, var_name, active, other_shift),
+                _rewrite_tiled_stmts(statement.body, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, ForEach):
+            out.append(ForEach(
+                statement.variable,
+                _rewrite_tiled_expr(statement.times, var_name, active, other_shift),
+                _rewrite_tiled_stmts(statement.body, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, RepeatUntil):
+            out.append(RepeatUntil(
+                _rewrite_tiled_expr(statement.condition, var_name, active, other_shift),
+                _rewrite_tiled_stmts(statement.body, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, If):
+            out.append(If(
+                _rewrite_tiled_expr(statement.condition, var_name, active, other_shift),
+                _rewrite_tiled_stmts(statement.body, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, IfElse):
+            out.append(IfElse(
+                _rewrite_tiled_expr(statement.condition, var_name, active, other_shift),
+                _rewrite_tiled_stmts(statement.then_body, var_name, active, other_shift),
+                _rewrite_tiled_stmts(statement.else_body, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, SwitchCostume):
+            out.append(SwitchCostume(
+                _rewrite_tiled_expr(statement.value, var_name, active, other_shift),
+            ))
+        elif isinstance(statement, Ask):
+            out.append(Ask(_rewrite_tiled_expr(statement.question, var_name, active, other_shift)))
+        elif isinstance(statement, Say):
+            out.append(Say(_rewrite_tiled_expr(statement.message, var_name, active, other_shift)))
+        else:
+            out.append(statement)
+    return tuple(out)
+
+
+def _split_intervals(
+    start: int,
+    count: int,
+    target_lists: set[str],
+    shard_map: Mapping[str, tuple[tuple[str, int, int], ...]],
+) -> list[tuple[int, int]]:
+    end = start + count
+    points = {start, end}
+    for name in target_lists:
+        for _shard_name, offset, _cap in shard_map[name]:
+            if start < offset < end:
+                points.add(offset)
+    ordered = sorted(points)
+    return [(ordered[i], ordered[i + 1]) for i in range(len(ordered) - 1)]
+
+
+def shard_program(
+    program: Program,
+    list_shards: Mapping[str, Sequence[tuple[str, int]]],
+    *,
+    text_lists: Iterable[str] = (),
+) -> Program:
+    """Lower sharded lists on the typed DSL tree before JSON serialization.
+
+    Exploits loop structure that block JSON has already discarded:
+    - Splits static-count ``ForEach(i, N, body)`` loops whose accesses to a
+      sharded list index by ``Variable(i)`` at static shard boundaries,
+      turning each shard access into a direct ``ListItem``/``ReplaceListItem``.
+    - Splits ``SetVariable(i, start) + Repeat(N, [..., ChangeVariable(i, 1)])``
+      affine index loops at static shard boundaries with zero per-item dispatch.
+    - Hoists non-trivial shard index expressions into temporary variables once
+      before the enclosing statement so fallback S-way sums never clone or
+      re-evaluate reporter trees ``S`` times.
+    - Lowers remaining sharded list operations as typed DSL AST nodes.
+    """
+    shard_map = {
+        name: _shard_offsets(shards)
+        for name, shards in list_shards.items()
+        if len(shards) > 1
+    }
+    if not shard_map:
+        return program
+    text_set = frozenset(text_lists)
+    extra_vars: list[str] = []
+    existing_vars = set(program.variables)
+    temp_counter = 0
+
+    def fresh_var(prefix: str = "_cattorch shard idx") -> str:
+        nonlocal temp_counter
+        while True:
+            temp_counter += 1
+            candidate = f"{prefix} {temp_counter}"
+            if candidate not in existing_vars:
+                existing_vars.add(candidate)
+                extra_vars.append(candidate)
+                return candidate
+
+    def lower_expr(expr: Expr, hoist: list[Statement]) -> Expr:
+        if isinstance(expr, ListLength) and expr.name in shard_map:
+            return _sum_exprs(
+                "operator_add",
+                [ListLength(shard_name) for shard_name, _off, _cap in shard_map[expr.name]],
+            )
+        if isinstance(expr, ListItem):
+            inner = lower_expr(expr.index, hoist)
+            if expr.name not in shard_map:
+                return ListItem(expr.name, inner)
+            if not isinstance(inner, (Literal, Variable)):
+                tmp = fresh_var()
+                hoist.append(SetVariable(tmp, inner))
+                inner = Variable(tmp)
+            opcode = "operator_join" if expr.name in text_set else "operator_add"
+            return _sum_exprs(
+                opcode,
+                [
+                    ListItem(shard_name, _shift_expr(inner, offset))
+                    for shard_name, offset, _cap in shard_map[expr.name]
+                ],
+            )
+        if isinstance(expr, ListIndex):
+            inner = lower_expr(expr.value, hoist)
+            if expr.name not in shard_map:
+                return ListIndex(expr.name, inner, contains=expr.contains)
+            if not expr.contains or not isinstance(inner, Literal):
+                raise NotImplementedError("sharded membership needs a literal search value")
+            return _sum_exprs(
+                "operator_or",
+                [
+                    ListIndex(shard_name, inner, contains=True)
+                    for shard_name, _off, _cap in shard_map[expr.name]
+                ],
+            )
+        if isinstance(expr, StringItem):
+            return StringItem(lower_expr(expr.string, hoist), lower_expr(expr.index, hoist))
+        if isinstance(expr, StringLength):
+            return StringLength(lower_expr(expr.string, hoist))
+        if isinstance(expr, Join):
+            return Join(lower_expr(expr.left, hoist), lower_expr(expr.right, hoist))
+        if isinstance(expr, Binary):
+            return Binary(expr.opcode, lower_expr(expr.left, hoist), lower_expr(expr.right, hoist))
+        if isinstance(expr, Not):
+            return Not(lower_expr(expr.value, hoist))
+        if isinstance(expr, MathOp):
+            return MathOp(expr.operator, lower_expr(expr.value, hoist))
+        if isinstance(expr, Round):
+            return Round(lower_expr(expr.value, hoist))
+        if isinstance(expr, Random):
+            return Random(lower_expr(expr.low, hoist), lower_expr(expr.high, hoist))
+        return expr
+
+    def lower_append(list_name: str, val: Expr) -> Statement:
+        shards = shard_map[list_name]
+
+        def build(position: int) -> Statement:
+            shard_name, _off, cap = shards[position]
+            if position == len(shards) - 1:
+                return AppendList(shard_name, val)
+            return IfElse(
+                lt(ListLength(shard_name), cap),
+                (AppendList(shard_name, val),),
+                (build(position + 1),),
+            )
+
+        return build(0)
+
+    def try_tile_foreach(stmt: ForEach) -> tuple[Statement, ...] | None:
+        if not (
+            isinstance(stmt.times, Literal)
+            and isinstance(stmt.times.value, int)
+            and not isinstance(stmt.times.value, bool)
+            and stmt.times.value > 0
+        ):
+            return None
+        if _mutates_var(stmt.body, stmt.variable) or _has_side_effect_call(stmt.body):
+            return None
+        targets = _collect_var_sharded_lists(stmt.body, stmt.variable, shard_map)
+        if not targets:
+            return None
+        count = stmt.times.value
+        intervals = _split_intervals(0, count, targets, shard_map)
+        only_sharded = _var_only_indexes_sharded(stmt.body, stmt.variable, targets)
+        result: list[Statement] = []
+        for start, end in intervals:
+            active: dict[str, tuple[str, int]] = {}
+            for name in targets:
+                shard_name, offset, _cap = _find_shard(shard_map[name], start)
+                active[name] = (shard_name, start - offset)
+            other_shift = 0 if only_sharded else start
+            tiled_body = _rewrite_tiled_stmts(stmt.body, stmt.variable, active, other_shift)
+            result.append(ForEach(stmt.variable, Literal(end - start), lower_stmts(tiled_body)))
+        if len(intervals) > 1:
+            result.append(SetVariable(stmt.variable, Literal(count)))
+        return tuple(result)
+
+    def try_tile_repeat(
+        init_stmt: SetVariable, loop: Repeat,
+    ) -> tuple[Statement, ...] | None:
+        if not (
+            isinstance(init_stmt.value, Literal)
+            and isinstance(init_stmt.value.value, int)
+            and not isinstance(init_stmt.value.value, bool)
+            and init_stmt.value.value >= 1
+            and isinstance(loop.times, Literal)
+            and isinstance(loop.times.value, int)
+            and not isinstance(loop.times.value, bool)
+            and loop.times.value > 0
+            and loop.body
+            and loop.body[-1] == ChangeVariable(init_stmt.name, Literal(1))
+        ):
+            return None
+        inner_body = loop.body[:-1]
+        if _mutates_var(inner_body, init_stmt.name) or _has_side_effect_call(inner_body):
+            return None
+        targets = _collect_var_sharded_lists(inner_body, init_stmt.name, shard_map)
+        if not targets:
+            return None
+        start0 = init_stmt.value.value - 1
+        count = loop.times.value
+        intervals = _split_intervals(start0, count, targets, shard_map)
+        only_sharded = _var_only_indexes_sharded(inner_body, init_stmt.name, targets)
+        result: list[Statement] = []
+        for s0, e0 in intervals:
+            offsets = {name: _find_shard(shard_map[name], s0) for name in targets}
+            unique_offsets = {off for _sname, off, _cap in offsets.values()}
+            if only_sharded and len(unique_offsets) == 1:
+                base_off = next(iter(unique_offsets))
+                active = {name: (sname, 0) for name, (sname, _off, _cap) in offsets.items()}
+                result.append(SetVariable(init_stmt.name, Literal(s0 - base_off + 1)))
+                tiled_body = _rewrite_tiled_stmts(inner_body, init_stmt.name, active, 0)
+            else:
+                active = {name: (sname, -off) for name, (sname, off, _cap) in offsets.items()}
+                result.append(SetVariable(init_stmt.name, Literal(s0 + 1)))
+                tiled_body = _rewrite_tiled_stmts(inner_body, init_stmt.name, active, 0)
+            result.append(Repeat(
+                Literal(e0 - s0),
+                (*lower_stmts(tiled_body), ChangeVariable(init_stmt.name, Literal(1))),
+            ))
+        result.append(SetVariable(init_stmt.name, Literal(start0 + count + 1)))
+        return tuple(result)
+
+    def lower_stmts(statements: Sequence[Statement]) -> tuple[Statement, ...]:
+        result: list[Statement] = []
+        index = 0
+        while index < len(statements):
+            stmt = statements[index]
+            nxt = statements[index + 1] if index + 1 < len(statements) else None
+            if isinstance(stmt, SetVariable) and isinstance(nxt, Repeat):
+                tiled = try_tile_repeat(stmt, nxt)
+                if tiled is not None:
+                    result.extend(tiled)
+                    index += 2
+                    continue
+            if isinstance(stmt, ForEach):
+                tiled = try_tile_foreach(stmt)
+                if tiled is not None:
+                    result.extend(tiled)
+                    index += 1
+                    continue
+            hoist: list[Statement] = []
+            if isinstance(stmt, SetVariable):
+                val = lower_expr(stmt.value, hoist)
+                result.extend((*hoist, SetVariable(stmt.name, val)))
+            elif isinstance(stmt, ChangeVariable):
+                val = lower_expr(stmt.value, hoist)
+                result.extend((*hoist, ChangeVariable(stmt.name, val)))
+            elif isinstance(stmt, ClearList):
+                if stmt.name in shard_map:
+                    result.extend(ClearList(sn) for sn, _off, _cap in shard_map[stmt.name])
+                else:
+                    result.append(stmt)
+            elif isinstance(stmt, AppendList):
+                val = lower_expr(stmt.value, hoist)
+                if stmt.name in shard_map:
+                    result.extend((*hoist, lower_append(stmt.name, val)))
+                else:
+                    result.extend((*hoist, AppendList(stmt.name, val)))
+            elif isinstance(stmt, ReplaceListItem):
+                idx = lower_expr(stmt.index, hoist)
+                if stmt.name in shard_map:
+                    if not isinstance(idx, (Literal, Variable)):
+                        tmp = fresh_var()
+                        hoist.append(SetVariable(tmp, idx))
+                        idx = Variable(tmp)
+                    val = lower_expr(stmt.value, hoist)
+                    if not isinstance(val, (Literal, Variable)):
+                        tmp_val = fresh_var("_cattorch shard val")
+                        hoist.append(SetVariable(tmp_val, val))
+                        val = Variable(tmp_val)
+                    result.extend(hoist)
+                    result.extend(
+                        ReplaceListItem(sn, _shift_expr(idx, off), val)
+                        for sn, off, _cap in shard_map[stmt.name]
+                    )
+                else:
+                    val = lower_expr(stmt.value, hoist)
+                    result.extend((*hoist, ReplaceListItem(stmt.name, idx, val)))
+            elif isinstance(stmt, DeleteListItem):
+                if stmt.name in shard_map:
+                    if not (isinstance(stmt.index, ListLength) and stmt.index.name == stmt.name):
+                        raise NotImplementedError("sharded tensor lists only support tail deletion")
+                    total_len = lower_expr(stmt.index, hoist)
+                    tmp = fresh_var()
+                    result.extend(hoist)
+                    result.append(SetVariable(tmp, total_len))
+                    result.extend(
+                        DeleteListItem(sn, _shift_expr(Variable(tmp), off))
+                        for sn, off, _cap in shard_map[stmt.name]
+                    )
+                else:
+                    idx = lower_expr(stmt.index, hoist)
+                    result.extend((*hoist, DeleteListItem(stmt.name, idx)))
+            elif isinstance(stmt, Repeat):
+                times = lower_expr(stmt.times, hoist)
+                result.extend((*hoist, Repeat(times, lower_stmts(stmt.body))))
+            elif isinstance(stmt, RepeatUntil):
+                cond_hoist: list[Statement] = []
+                cond = lower_expr(stmt.condition, cond_hoist)
+                body = (*lower_stmts(stmt.body), *cond_hoist)
+                result.extend((*cond_hoist, RepeatUntil(cond, body)))
+            elif isinstance(stmt, ForEach):
+                times = lower_expr(stmt.times, hoist)
+                result.extend((*hoist, ForEach(stmt.variable, times, lower_stmts(stmt.body))))
+            elif isinstance(stmt, If):
+                cond = lower_expr(stmt.condition, hoist)
+                result.extend((*hoist, If(cond, lower_stmts(stmt.body))))
+            elif isinstance(stmt, IfElse):
+                cond = lower_expr(stmt.condition, hoist)
+                result.extend((*hoist, IfElse(cond, lower_stmts(stmt.then_body), lower_stmts(stmt.else_body))))
+            elif isinstance(stmt, ProcedureCall):
+                args = tuple((k, lower_expr(v, hoist)) for k, v in stmt.arguments)
+                result.extend((*hoist, ProcedureCall(stmt.name, args)))
+            elif isinstance(stmt, SwitchCostume):
+                val = lower_expr(stmt.value, hoist)
+                result.extend((*hoist, SwitchCostume(val)))
+            elif isinstance(stmt, Ask):
+                q = lower_expr(stmt.question, hoist)
+                result.extend((*hoist, Ask(q)))
+            elif isinstance(stmt, Say):
+                msg = lower_expr(stmt.message, hoist)
+                result.extend((*hoist, Say(msg)))
+            else:
+                result.append(stmt)
+            index += 1
+        return tuple(result)
+
+    new_body = lower_stmts(program.body)
+    new_lists: list[str] = []
+    new_list_values: dict[str, list[int | float | str]] = {}
+    for list_name in program.lists:
+        if list_name in shard_map:
+            contents = program.list_values.get(list_name)
+            for shard_name, offset, cap in shard_map[list_name]:
+                new_lists.append(shard_name)
+                if contents is not None:
+                    new_list_values[shard_name] = list(contents[offset:offset + cap])
+        else:
+            new_lists.append(list_name)
+            if list_name in program.list_values:
+                new_list_values[list_name] = list(program.list_values[list_name])
+
+    return Program(
+        program.name,
+        variables=(*program.variables, *extra_vars),
+        lists=new_lists,
+        list_values=new_list_values,
+        variable_values=program.variable_values,
+        body=new_body,
+        optimize_loops=program.optimize_loops,
+        when_flag_clicked=program.when_flag_clicked,
+    )
 
 
 def _render_expr(expr: Expr) -> str:
@@ -1096,7 +1992,8 @@ def _render_expr(expr: Expr) -> str:
     if isinstance(expr, ListLength):
         return f"length({expr.name})"
     if isinstance(expr, ListIndex):
-        return f"index_of({_render_expr(expr.value)}, {expr.name})"
+        op = "contains" if expr.contains else "index_of"
+        return f"{op}({_render_expr(expr.value)}, {expr.name})"
     if isinstance(expr, StringItem):
         return f"letter({_render_expr(expr.index)}, {_render_expr(expr.string)})"
     if isinstance(expr, StringLength):
@@ -1109,6 +2006,7 @@ def _render_expr(expr: Expr) -> str:
             "operator_multiply": "*", "operator_divide": "/",
             "operator_mod": "%",
             "operator_equals": "==", "operator_lt": "<", "operator_gt": ">",
+            "operator_or": "or",
         }[expr.opcode]
         return f"({_render_expr(expr.left)} {symbol} {_render_expr(expr.right)})"
     if isinstance(expr, Not):

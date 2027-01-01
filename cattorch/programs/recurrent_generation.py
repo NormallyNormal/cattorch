@@ -13,7 +13,6 @@ import math
 from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
 
 import torch
 from torch import nn
@@ -25,7 +24,7 @@ from cattorch.capture.generation_vocabulary import (
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import UnsupportedModelError
 from cattorch.util.validation import require_method
-from cattorch.config.fast import FastConfig
+from cattorch.config.compression import CompressionConfig
 from cattorch.capture.frontend import capture_model, tensor_output_leaves
 from cattorch.models.huggingface_recurrent import (
     adapt_recurrent_model, find_recurrent_model, version_hint,
@@ -303,8 +302,7 @@ def transpile_recurrent_generation(
     sig_figs: int | None,
     *,
     name: str | None,
-    optimization: Literal["exact", "fast"],
-    fast_config: FastConfig | None,
+    compression: CompressionConfig | None,
     storage: StorageConfig | None,
     quantization: QuantizationConfig | None,
     calibration_sequences: Iterable[torch.Tensor | tuple[torch.Tensor, ...]] | None,
@@ -366,7 +364,7 @@ def transpile_recurrent_generation(
     codegen = codegen or CodegenConfig()
     result = transpile_program(
         model, export, output_path, sig_figs,
-        name=name, optimization=optimization, fast_config=fast_config, storage=storage,
+        name=name, compression=compression, storage=storage,
         quantization=quantization, calibration_calls=calls, codegen=codegen,
         adapters=adapters, kernels=kernels,
         _edit_program=_generation_interface(

@@ -186,8 +186,9 @@ def test_a_differently_quantized_layer_keeps_its_storage_unshared(tmp_path, kind
     model = _Layered().eval()
     config = QuantizationConfig(bits=4, min_quantized_values=512, overrides={"blocks.2.down": 8})
     result, check, emitted = _export(kind, model, tmp_path / "sprite", config)
-    assert not _shared(result)
-    assert any("are stored in different formats" in message for message in emitted), emitted
+    # Equivalence-class sharing keeps blocks.0 and blocks.1 shared (4-bit) while
+    # leaving the overridden blocks.2 unshared (8-bit).
+    assert _shared(result), emitted
     entries = _check_invariants(result, check, model, 4)
     assert entries["blocks.2.down.weight"][0].bits == 8
     assert entries["blocks.1.down.weight"][0].bits == 4

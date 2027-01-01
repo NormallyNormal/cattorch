@@ -45,6 +45,26 @@ def test_a_variable_batch_has_a_bounded_interface(tmp_path):
     assert result.output.max_numel == 48
 
 
+@pytest.mark.parametrize("dynamic_input", [0, 1])
+def test_linear_residual_broadcasts_one_fixed_row(tmp_path, dynamic_input):
+    class Residual(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(8, 8)
+
+        def forward(self, value, residual):
+            return self.linear(value) * 0.5 + residual
+
+    model = Residual().eval()
+    inputs = [torch.randn(1, 8), torch.full((1, 8), 2.)]
+    result = transpile(
+        model, tuple(inputs), tmp_path / "residual", dynamic={dynamic_input: (1, 8)},
+    )
+    for size in (1, 2, 8):
+        inputs[dynamic_input] = torch.randn(size, 8)
+        assert verify(model, tuple(inputs), result).passed
+
+
 def _written(value, write):
     result = value * 1.0
     write(result)

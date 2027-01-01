@@ -1,3 +1,76 @@
+# 1.1.0 - 2026-12-31
+
+## Performance
+
+Measured head-to-head against `1.0.1` in headless `@scratch/scratch-vm`
+(Node/V8, Turbo Mode, alternating AB/BA pairs, float32 compressed storage):
+
+| Model | Params | `1.0.1` | `1.1.0` | Speedup | Sprite JSON | Blocks |
+|---|---:|---:|---:|---:|---:|---:|
+| CNN (3× Conv2d, 2×2) | 0.91M | 6,710 ms | 3,062 ms | **2.19×** | 4.75 → 4.65 MB | 1,285 → 899 |
+| Transformer encoder (4L) | 1.23M | 16,021 ms | 11,366 ms | **1.41×** | 6.45 → 6.31 MB | 1,788 → 1,301 |
+| GRU LM decode (2L, h=256) | 1.05M | 1,119 ms | 793 ms | **1.41×** | 5.54 → 5.41 MB | 1,646 → 1,098 |
+| Sharded embedding (8k×128) | 1.06M | 136 ms | 106 ms | **1.28×** | 5.39 → 5.34 MB | 759 → 621 |
+| Qwen3-MoE decode (4L hybrid, `layer_sharing=True`) | 0.49M | 273 ms | 255 ms | **1.07×** | 3.79 → 3.38 MB | 6,911 → 5,277 |
+| MLP (1024→512×3) | 1.05M | 555 ms | 532 ms | **1.04×** | 5.57 → 5.35 MB | 1,882 → 898 |
+| Llama decode (6L, ctx=288, `layer_sharing=False`) | 1.41M | 1,106 ms | 1,102 ms | **1.00×** | 7.82 → 7.86 MB | 3,921 → 4,562 |
+| Llama decode (6L, ctx=288, `layer_sharing=True`)¹ | 1.41M | 956 ms | 1,464 ms | 0.65× | 7.82 → 7.35 MB | 3,921 → 1,666 |
+
+¹ `1.0.1` did not share `model.layers.N` (exported unshared); `1.1.0` shares all
+6 layers into one procedure, trading decode speed for 58% fewer blocks and
+0.47 MB smaller JSON.
+
+- Sharded embedding lookups pick a single shard per token instead of summing
+  across all shards.
+- Banked KV caches in layer-shared generation exports split attention loops at
+  static shard boundaries instead of summing across shards per element, and
+  warn when banking pushes a cache past 200,000 items.
+- `BPETokenizer` caches adjacent pair merge ranks and only recomputes the two
+  neighboring pairs after each merge.
+- Loop unrolling allocates budget to the highest-priority loops under
+  `target_json_bytes` instead of applying one global cap.
+- Long-context RoPE models (`max_context >= 64`) use anchored recurrence tables
+  to cut stored RoPE table size by 30×–63× while staying accurate across anchor
+  boundaries.
+- Hoisted non-literal loop counts and strength-reduced inner loops in MoE,
+  dynamic, top-k, and storage-decode paths.
+
+## Added
+
+- Layer sharing (`CodegenConfig(layer_sharing=True)`) now groups matching
+  layers into equivalence classes instead of being all-or-nothing, enabling
+  sharing for alternating/hybrid models (such as GPT-OSS, DeepSeek-V3, and
+  Qwen3-MoE) and models with per-layer quantization overrides.
+- Export results (`TranspileResult`, `GenerationResult`, `ProgramResult`,
+  `TokenizerResult`) now include `size_breakdown` (categorized expanded JSON
+  bytes across weights, kernel blocks, runtime, tokenizer tables, and other),
+  also summarized in JSON size warnings.
+- `cattorch.experimental.analyze()` now supports `GenerationProgram`,
+  `RecurrentGenerationProgram`, and optional read-only `quantization=`
+  planning, reporting predicted shard counts, peak activation values, and
+  rough per-call block-evaluation estimates.
+- Exports are now reproducible by default: `id_namespace=None` derives a
+  deterministic three-character namespace from sprite content.
+
+## Fixes
+
+- Benchmarks now time with `days since 2000` (millisecond resolution instead
+  of frame-quantized `timer`) and interleave storage-benchmark `init` repeats.
+- Fixed `verify()` failing on Hugging Face routed-MoE generation models
+  (`Qwen3-MoE`, `DeepSeek-V3`, `GPT-OSS`).
+- Fixed float16 overflow corrupting small banked weight matrices with values
+  above 65,504 under quantization.
+- Fixed `hidden_prefill=True` tail gating when the final layer ends at
+  attention without a following op.
+- Fixed anchored RoPE placement so `layer_sharing=True` works on Hugging Face
+  Llama at `max_context >= 64`.
+- Fixed `build_generation_benchmark_suite()` rejecting `head_bits` on its
+  stateless baseline export and crashing on empty prompts.
+- Fixed sharding when a variable is named `last`, `any`, or `random`, or when
+  a trailing text shard is empty.
+- Documented fallback multi-shard value coercion (`docs/storage.md`) and
+  browser math-library parity (`docs/correctness.md`).
+
 # 1.0.1 - 2026-12-07
 
 ## Fixes

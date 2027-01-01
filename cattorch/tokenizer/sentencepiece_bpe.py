@@ -253,7 +253,7 @@ class SentencePieceBPETokenizer(_TokenizerBase):
         ]
         # A case-folding model is looked up case-insensitively, as Scratch
         # compares; any other model's characters are told apart exactly.
-        fold = str.casefold if self.scratch_casefold else str
+        fold = str.lower if self.scratch_casefold else str
         normal_pieces = {
             fold(piece.replace("▁", " "))
             for token_id, piece in enumerate(raw_pieces)
@@ -323,12 +323,12 @@ class SentencePieceBPETokenizer(_TokenizerBase):
                 characters.append(piece)
                 character_ids.append(token_id)
                 continue
-            comparison_key = piece.casefold()
+            comparison_key = piece.lower()
             if comparison_key in seen_characters:
                 if piece == comparison_key:
                     # The model case-folds its input, so the folded form,
                     # such as the byte for "q" rather than "Q", is the match.
-                    earlier = [character.casefold() for character in characters].index(
+                    earlier = [character.lower() for character in characters].index(
                         comparison_key,
                     )
                     characters[earlier], character_ids[earlier] = piece, token_id
@@ -344,11 +344,14 @@ class SentencePieceBPETokenizer(_TokenizerBase):
         # A case-folding model's pieces are matched as Scratch compares them.
         # Otherwise they match exactly, and byte tokens, which SentencePiece
         # only emits for characters outside the vocabulary, never merge.
-        fold = str.casefold if self.scratch_casefold else str
+        fold = str.lower if self.scratch_casefold else str
         piece_ids: dict[str, int] = {}
         for token_id, piece in enumerate(pieces):
             if self.scratch_casefold or not self.processor.is_byte(token_id):
                 piece_ids.setdefault(fold(piece), token_id)
+        if self.scratch_casefold:
+            # Use the very IDs the character scanner emits, even for byte pieces.
+            piece_ids.update((fold(char), token) for char, token in zip(characters, character_ids))
         vocab_size = len(pieces)
         merge_entries: list[tuple[float, int, int]] = []
         for merged_id, piece in enumerate(pieces):
@@ -396,7 +399,6 @@ class SentencePieceBPETokenizer(_TokenizerBase):
             "_sp token id",
         )
         lists = (
-            "tokens",
             "token_ids",
             _TOKENIZED,
             "_sp split",
@@ -407,7 +409,6 @@ class SentencePieceBPETokenizer(_TokenizerBase):
             "_sp merge ids",
         )
         list_values = {
-            "tokens": pieces,
             "token_ids": [],
             _TOKENIZED: [],
             "_sp split": [],

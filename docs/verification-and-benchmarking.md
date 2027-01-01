@@ -99,13 +99,19 @@ with its tokenizer. To check your own project the same way, use
 
 Every builder takes `repeats`, the timed calls per variant, `warmups`,
 untimed calls first, and `transpile`'s export options (`storage`,
-`quantization`, `fast_config`, `sig_figs`, `codegen`, `adapters`, ...).
-Compare exact and fast mode for one model:
+`quantization`, `compression`, `sig_figs`, `codegen`, `adapters`, ...).
+Compare a baseline model with a compressed export:
 
 ```python
-from cattorch import build_paired_benchmark
+from cattorch import CompressionConfig, LayerCompressionConfig, build_paired_benchmark
 
-build_paired_benchmark(model, example, "model_benchmark.sb3", repeats=7)
+build_paired_benchmark(
+    model,
+    example,
+    "model_benchmark.sb3",
+    compression=CompressionConfig(layers=LayerCompressionConfig(block_pruning=0.5)),
+    repeats=7,
+)
 ```
 
 Time several models in one project. Each result is added to a list shown on
@@ -172,10 +178,10 @@ cattorch analyze-benchmark downloaded-project.sb3
 ```
 
 Each `BenchmarkCase` gives the seconds one call of each variant took and the
-speedup. Scratch's timer is coarse (about 0.033-second steps in browser
-runs), so raise `repeats` until each result is many times longer than
-that. Repeat runs, and compare results only from the same browser, machine,
-and Scratch settings.
+speedup. Benchmarks measure elapsed time using Scratch's `days since 2000`
+reporter (millisecond resolution), and you can still raise `repeats` to reduce
+run-to-run noise. Repeat runs, and compare results only from the same browser,
+machine, and Scratch settings.
 
 Related: [benchmark API reference](api-reference.md#benchmark-api) and the
 [repository benchmark guide](../benchmarks/README.md).

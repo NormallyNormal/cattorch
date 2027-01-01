@@ -17,7 +17,7 @@ from cattorch.tokenizer import (
     SentencePieceBPETokenizer,
     transpile_tokenizer,
 )
-from cattorch.config.fast import FastConfig, FastLayerConfig
+from cattorch.config.compression import CompressionConfig, LayerCompressionConfig
 from cattorch.config.storage import StorageConfig
 from cattorch.config.quantization import (
     QuantizationConfig, QuantizationOverride, QuantizationReport, TensorQuantizationReport,
@@ -71,7 +71,7 @@ def __getattr__(name):
 __all__ = [
     "transpile", "transpile_tokenizer", "CharTokenizer", "BPETokenizer",
     "SentencePieceBPETokenizer",
-    "FastConfig", "FastLayerConfig", "GenerationProgram", "RecurrentGenerationProgram",
+    "CompressionConfig", "LayerCompressionConfig", "GenerationProgram", "RecurrentGenerationProgram",
     "BoundedDimension",
     "StorageConfig", "QuantizationConfig", "QuantizationOverride", "QuantizationReport",
     "TensorQuantizationReport",

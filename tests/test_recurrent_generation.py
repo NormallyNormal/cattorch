@@ -618,8 +618,8 @@ def test_gptq_resets_the_states_between_sequences(monkeypatch, tmp_path):
 
 
 class NormedGRULM(GRULM):
-    """A GRU language model with a LayerNorm and GELU feed-forward before its head,
-    operations fast mode approximates, and mish, which runs as a decomposition."""
+    """A GRU language model with a LayerNorm and GELU feed-forward before its head
+    and mish, which runs as a decomposition."""
 
     def __init__(self, vocab=16, width=8):
         super().__init__(vocab, width)
@@ -640,22 +640,15 @@ class NormedGRULM(GRULM):
         return self.project(output), hidden
 
 
-def test_fast_mode_reports_its_approximations(tmp_path):
+def test_recurrent_generation_reports_fallbacks(tmp_path):
     torch.manual_seed(6)
     model = NormedGRULM().eval()
     tokens = [1, 2, 3, 4, 5, 6]
-    errors = {}
-    approximated = {
-        "exact": (), "fast": (("aten.gelu.default", 1), ("aten.layer_norm.default", 1)),
-    }
-    for optimization in ("exact", "fast"):
-        emulator, result = export(model, tmp_path / optimization, optimization=optimization)
-        errors[optimization], scale = max_error(emulator, model, tokens)
-        assert result.approximate_operations == approximated[optimization]
-        assert result.fallback_operations == (("aten.mish.default", 1),)
-        assert any("aten.mish.default (1 call)" in warning for warning in result.warnings)
-    # QuickGELU moves the logits measurably, but stays close.
-    assert errors["exact"] < TOLERANCE < errors["fast"] < 0.02 * scale
+    emulator, result = export(model, tmp_path / "exact")
+    error, _ = max_error(emulator, model, tokens)
+    assert result.fallback_operations == (("aten.mish.default", 1),)
+    assert any("aten.mish.default (1 call)" in warning for warning in result.warnings)
+    assert error < TOLERANCE
 
 
 class Memory(nn.Module):

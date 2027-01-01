@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from cattorch import (
-    CattorchWarning, CodegenConfig, FastConfig, GenerationProgram, QuantizationConfig,
+    CattorchWarning, CodegenConfig, GenerationProgram, QuantizationConfig,
     UnsupportedModelError, transpile,
 )
 
@@ -398,21 +398,6 @@ def test_caches_and_position_are_not_static_weights(exported):
     assert not any("position" in name for name in names if name.startswith("_W_"))
 
 
-def test_fast_softmax_kernel_skips_the_maximum_pass(tmp_path):
-    model = nano()
-    only_softmax = FastConfig(activations=False, layer_norm=False, softmax=True)
-    fast = transpile(
-        model, GenerationProgram(max_context=8), tmp_path / "fast",
-        optimization="fast", fast_config=only_softmax,
-    )
-    exact = transpile(model, GenerationProgram(max_context=8), tmp_path / "exact")
-    names = lambda result: {e[0] for e in load_sprite(result.path)["variables"].values()}
-    assert "_maximum" in names(exact) and "_maximum" not in names(fast)
-    assert fast.block_count < exact.block_count
-    emulator = SpriteEmulator(load_sprite(fast.path))
-    prefill_and_decode(emulator, model, [1, 2, 3], [4, 5])
-
-
 def test_layer_sharing_banks_the_caches(tmp_path):
     torch.manual_seed(8)
     model = CachedLM(context=8, layers=3).eval()
@@ -431,18 +416,31 @@ def test_layer_sharing_banks_the_caches(tmp_path):
     prefill_and_decode(emulator, model, [1, 3, 5], [2, 4])
 
 
+@pytest.mark.parametrize("arch", ["gpt2", "llama", "qwen2"])
+def test_layer_sharing_supports_huggingface_layer_names(tmp_path, arch):
+    hf = tiny_decoder(arch).eval()
+    result = transpile(
+        hf, GenerationProgram(max_context=8), tmp_path / arch,
+        codegen=CodegenConfig(layer_sharing=True, unrolling="compact"),
+    )
+    assert result.warnings == ()
+    emulator = SpriteEmulator(load_sprite(result.path))
+    assert "_cattorch shared transformer layer" in emulator._procedures
+    assert "_cattorch K cache" in emulator.lists
+    prefill_and_decode(emulator, hf, [1, 2, 3], [4])
+
+
 def test_layer_sharing_falls_back_for_models_without_block_layers(tmp_path):
-    # Hugging Face layers live in `model.layers`, not `blocks.N`.
-    hf = tiny_decoder("gpt2").eval()
+    single = CachedLM(context=8, layers=1).eval()
     with pytest.warns(CattorchWarning, match="no repeated layers to share"):
         result = transpile(
-            hf, GenerationProgram(max_context=8), tmp_path / "hf",
+            single, GenerationProgram(max_context=8), tmp_path / "single",
             codegen=CodegenConfig(layer_sharing=True),
         )
     assert any("`blocks.0`" in item for item in result.warnings)
     emulator = SpriteEmulator(load_sprite(result.path))
     assert "_cattorch shared transformer layer" not in emulator._procedures
-    prefill_and_decode(emulator, hf, [1, 2, 3], [4])
+    prefill_and_decode(emulator, single, [1, 2, 3], [4])
 
 
 def test_unfactorable_layers_retry_without_layer_sharing(tmp_path):

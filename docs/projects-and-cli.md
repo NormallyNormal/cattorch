@@ -220,7 +220,6 @@ take:
 | `-o PATH` | Output path, with or without `.sprite3` or `.sb3`. The sprite is `PATH.sprite3` and `generate`'s tokenizer `PATH_tokenizer.sprite3`. Defaults to the model's name, lowercased: `name` in `file.py:name` or `module:name`, the `.pt` file's stem, or the last part of the `--hf` repo. |
 | `--name NAME` | The sprite's name in Scratch, `transpile(name=...)`. Defaults to the file's name. |
 | `--project` | Also write `PATH.sb3` with `build_project`. |
-| `--optimization {exact,fast}` | `fast` uses [approximate kernels](optimization.md). |
 | `--precision {float32,float16}` | How stored weights are kept, `StorageConfig(precision=...)`: `float32` (the default) exactly, `float16` at half precision. |
 | `--quantize {4,6,8}` | [Quantize](storage.md) matrix weights to that many bits, `QuantizationConfig(bits=...)`. |
 | `--quantize-method {symmetric,gptq}` | How `--quantize` quantizes; `symmetric` by default. `gptq` needs `--calibration`. |
@@ -229,10 +228,10 @@ take:
 
 `export` verifies against a copy of the model holding the values the sprite
 stores, so float16, symmetric quantization and `--sig-figs` are checked with
-`atol=1e-3, rtol=1e-4`, and an exact float32 export with `atol=1e-4,
-rtol=1e-5`. A `fast` export is checked with `atol=0.05, rtol=0.05`, and so
-is a GPTQ export, which can't be reproduced and is compared with the model
-itself. It also takes `--labels` for its project and
+`atol=1e-3, rtol=1e-4`, and a float32 export with `atol=1e-4,
+rtol=1e-5`. A GPTQ export, which can't be reproduced and is compared with the
+model itself, is checked with `atol=0.05, rtol=0.05`. It also takes `--labels`
+for its project and
 `--no-verify`. `generate` takes `--max-new-tokens` (default 40),
 `--temperature` (default 0.8), and `--eos-token-id` (defaulting to the
 tokenizer's end token) for its project's demo, as `build_project` does. A
@@ -260,9 +259,9 @@ their defaults.
 
 The JSON summary uses the result's field names: `path`, `sprite_name`,
 `archive_bytes`, `expanded_json_bytes`, `block_count`, `list_count`,
-`sharded_lists`, `warnings`, `fallback_operations`,
-`approximate_operations` and `broadcasts` (the messages that run the
-sprite, such as `net forward`), and for `generate` also `max_context`,
+`sharded_lists`, `warnings`, `fallback_operations`, and `broadcasts` (the
+messages that run the sprite, such as `net forward`), and for `generate` also
+`max_context`,
 `vocabulary_size` and `top_k`. `lists` names the global lists a project
 uses the sprite through, such as `net input` and `net output`. `export` adds `verify`, with `passed` and
 `max_abs_error`, the largest error over every output (and, for a model with

@@ -446,8 +446,6 @@ def test_other_flags_reject_values_that_are_only_truthy():
 
     with pytest.raises(TypeError, match="normalize must be True or False"):
         moe(router="router", experts="experts", top_k=1, normalize="yes")
-    with pytest.raises(TypeError, match="approximate must be True or False"):
-        Kernel(torch.ops.aten.mish.default, lambda ctx: (), approximate=1)
 
 
 def test_tokenizer_text_is_global_and_a_project_starts_it_empty(tmp_path):
@@ -478,13 +476,13 @@ def test_gptq_settings_are_rejected_for_symmetric_quantization(field):
 
 @pytest.mark.parametrize("policy", [{"rank": 4}, {"rank": 9}, {"rank_ratio": 1.0}])
 def test_a_rank_that_changes_nothing_warns(tmp_path, policy):
-    from cattorch import FastConfig, FastLayerConfig
+    from cattorch import CompressionConfig, LayerCompressionConfig
 
     model = nn.Sequential(nn.Linear(4, 6), nn.ReLU(), nn.Linear(6, 4)).eval()
-    config = FastConfig(layers=FastLayerConfig(**policy))
+    config = CompressionConfig(layers=LayerCompressionConfig(**policy))
     with pytest.warns(CattorchWarning, match="without its low-rank factorization"):
         result = transpile(
-            model, torch.randn(1, 4), tmp_path / "m", optimization="fast", fast_config=config,
+            model, torch.randn(1, 4), tmp_path / "m", compression=config,
         )
     assert any("low-rank factorization" in message for message in result.warnings)
 

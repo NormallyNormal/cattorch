@@ -7,7 +7,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from cattorch import FastConfig, FastLayerConfig, transpile, verify
+from cattorch import CompressionConfig, LayerCompressionConfig, transpile, verify
+from cattorch.capture.graph import _prepare_graph
 from cattorch.experimental import ExpertFamily, SparseMoE
 
 
@@ -52,6 +53,56 @@ def test_combined_qkv_attention_with_batches_or_other_readers(tmp_path, extra, b
     _check(CombinedQKV(extra), torch.randn(batch, 16, 16), tmp_path / "attention")
 
 
+@pytest.mark.parametrize("misordered", [0, 1, 2, None], ids=["query", "key", "value", "canonical"])
+def test_qkv_fusion_requires_head_sequence_swap(tmp_path, misordered):
+    class Attention(CombinedQKV):
+        def forward(self, x):
+            # Both views produce [1, 16, 16, 2] after the transpose.
+            q, k, v = (
+                part.view(1, 16, 2, 16).transpose(2, 3) if i == misordered
+                else part.view(1, 16, 16, 2).transpose(-2, -3)
+                for i, part in enumerate(self.c_attn(x).split(32, dim=2))
+            )
+            scores = (q @ k.transpose(-2, -1)).masked_fill(self.mask, float("-inf"))
+            return scores.softmax(-1) @ v
+
+    torch.manual_seed(0)
+    model = Attention(width=32, heads=16).eval()
+    x = torch.randn(1, 16, 32)
+    graph = _prepare_graph(model, (x,))
+    assert bool(graph.qkv_linear_fusions) == (misordered is None)
+    _check(model, x, tmp_path / "attention")
+
+
+@pytest.mark.parametrize("branch", ["gate", "value", "packed"])
+def test_embedding_tied_to_swiglu_projection(tmp_path, monkeypatch, branch):
+    # Exercise grouped storage with a small table.
+    monkeypatch.setattr("cattorch.kernels.linear.GROUPED_MIN_MACS", 1)
+
+    class TiedSwiGLU(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embedding = nn.Embedding(16, 8)
+            self.gate = nn.Linear(8, 16)
+            self.value = nn.Linear(8, 16)
+            self.packed = nn.Linear(8, 16)
+            getattr(self, branch).weight = self.embedding.weight
+
+        def forward(self, tokens):
+            x = self.embedding(tokens)
+            if branch == "packed":
+                gate, value = self.packed(x).chunk(2, dim=-1)
+            else:
+                gate, value = self.gate(x), self.value(x)
+            return F.silu(gate) * value
+
+    torch.manual_seed(0)
+    model = TiedSwiGLU().eval()
+    tokens = torch.tensor([3, 7])
+    assert _prepare_graph(model, (tokens,)).paired_swiglu_fusions
+    _check(model, tokens, tmp_path / "tied_swiglu")
+
+
 class Tied(nn.Module):
     def __init__(self, vocabulary=256, width=192, index=False):
         super().__init__()
@@ -70,13 +121,13 @@ def test_tied_table_read_by_a_third_operation(tmp_path):
     _check(Tied(index=True), torch.tensor([[7, 3]]), tmp_path / "tied")
 
 
-def test_tied_table_with_fast_weights_that_change_nothing(tmp_path):
+def test_tied_table_with_compression_that_changes_nothing(tmp_path):
     torch.manual_seed(0)
-    fast = FastConfig(layers=FastLayerConfig(rank=100_000))
-    _check(Tied(), torch.tensor([[7, 3]]), tmp_path / "tied", optimization="fast", fast_config=fast)
+    compression = CompressionConfig(layers=LayerCompressionConfig(rank=100_000))
+    _check(Tied(), torch.tensor([[7, 3]]), tmp_path / "tied", compression=compression)
 
 
-def test_fast_pruning_of_a_matmul_leaves_other_readers_alone(tmp_path):
+def test_pruning_of_a_matmul_leaves_other_readers_alone(tmp_path):
     class Shared(nn.Module):
         def __init__(self):
             super().__init__()
@@ -88,8 +139,8 @@ def test_fast_pruning_of_a_matmul_leaves_other_readers_alone(tmp_path):
     torch.manual_seed(0)
     model = Shared().eval()
     inputs = (torch.tensor([1, 5]), torch.randn(2, 32))
-    fast = FastConfig(layers=FastLayerConfig(block_pruning=0.5))
-    result = transpile(model, inputs, tmp_path / "shared", optimization="fast", fast_config=fast)
+    compression = CompressionConfig(layers=LayerCompressionConfig(block_pruning=0.5))
+    result = transpile(model, inputs, tmp_path / "shared", compression=compression)
     report = verify(model, inputs, result)
     assert report.outputs[1].max_abs_error == 0
 
@@ -260,14 +311,6 @@ def test_a_fusion_never_skips_a_passed_kernel(tmp_path, case):
     assert not verify(model, inputs, result).passed
 
 
-@pytest.mark.parametrize("target", ["aten.gelu.default", "aten.layer_norm.default"])
-def test_an_exact_kernel_replaces_the_approximate_one_in_fast_mode(tmp_path, target):
-    model = nn.Sequential(nn.LayerNorm(4), nn.GELU()).eval()
-    calls = []
-    transpile(model, _X, tmp_path / "fast", optimization="fast", kernels=[_sevens(target, calls)])
-    assert calls
-
-
 def _plain_linear(ctx):
     """``x @ weight.T``, reading the weight in PyTorch's row order."""
     from cattorch.scratch import add, change_var, item, mul, set_var, var
@@ -307,9 +350,7 @@ def test_a_correct_kernel_on_a_tied_table(tmp_path, target):
 
     if target == "embedding":
         # The built-in kernel, passed as the user's own.
-        builtin = default_registry().kernel(
-            "aten.embedding.default", fast=False, config=FastConfig(),
-        ).kernel
+        builtin = default_registry().kernel("aten.embedding.default").kernel
         kernel = Kernel(torch.ops.aten.embedding.default, builtin.emit)
     else:
         kernel = Kernel(torch.ops.aten.linear.default, _plain_linear)
@@ -433,6 +474,33 @@ def test_softmax_of_a_scalar_and_mean_over_every_dimension(tmp_path, function):
     _check(Lambda(lambda parts, x: function(x)), torch.randn(2, 3), tmp_path / "reduce")
 
 
+@pytest.mark.filterwarnings("ignore:var.*degrees of freedom:UserWarning")
+def test_empty_reductions_preserve_folded_nan(tmp_path):
+    model = Lambda(lambda parts, x: (x.mean(0), x.var(0), x.mean(), x.var(correction=0)))
+    _check(model, torch.empty(0, 3), tmp_path / "empty")
+
+
+@pytest.mark.parametrize("slope", [0.01, 0.0, -0.5, 1.0, 2.0, math.nan, math.inf])
+def test_leaky_relu_preserves_internal_nan_and_infinities(tmp_path, slope):
+    model = Lambda(lambda parts, x, y: F.leaky_relu(x / y, slope))
+    x = torch.tensor([0., 1., -1., -2., 2., 0.])
+    y = torch.tensor([0., 0., 0., 1., 1., 1.])
+    _check(model, (x, y), tmp_path / "leaky")
+
+
+def test_clamps_preserve_internal_nan_and_bound_infinities(tmp_path):
+    def clamps(parts, x, y):
+        value = x / y
+        return (
+            value.clamp(-1, 1), value.clamp_min(-1), value.clamp_max(-0.5),
+            F.hardtanh(value), F.relu6(value), value.clamp(2, 1), value.clamp(0, math.nan),
+        )
+
+    x = torch.tensor([0., 1., -1., -2., 2., 0.])
+    y = torch.tensor([0., 0., 0., 1., 1., 1.])
+    _check(Lambda(clamps), (x, y), tmp_path / "clamps")
+
+
 def test_a_model_that_cannot_run_on_one_item(tmp_path):
     from cattorch import UnsupportedModelError
 
@@ -452,9 +520,10 @@ def test_fast_low_rank_matmul_with_a_variable_length_input(tmp_path):
 
     torch.manual_seed(0)
     model, value = Product().eval(), torch.randn(3, 32)
-    fast = FastConfig(layers=FastLayerConfig(rank=4))
-    result = transpile(model, value, tmp_path / "low_rank", optimization="fast",
-                       fast_config=fast, dynamic={0: (1, 8)})
+    compression = CompressionConfig(layers=LayerCompressionConfig(rank=4))
+    result = transpile(
+        model, value, tmp_path / "low_rank", compression=compression, dynamic={0: (1, 8)},
+    )
     report = verify(model, value, result, atol=1e-3)
     assert report.passed, report
 
@@ -493,14 +562,6 @@ def test_low_rank_experts(tmp_path, expert):
     torch.manual_seed(0)
     family = ExpertFamily.from_modules([GeluExpert() for _ in range(3)], example_input=torch.ones(1, 4))
     _check(SparseMoE(Fixed(expert), family, top_k=1), torch.randn(3, 4), tmp_path / "moe")
-
-
-def test_fast_mode_reports_approximations_inside_experts(tmp_path):
-    torch.manual_seed(0)
-    family = ExpertFamily.from_modules([GeluExpert() for _ in range(3)], example_input=torch.ones(1, 4))
-    model = SparseMoE(Fixed(1), family, top_k=1).eval()
-    result = transpile(model, torch.randn(3, 4), tmp_path / "moe", optimization="fast")
-    assert ("aten.gelu.default", 1) in result.approximate_operations
 
 
 def test_nan_to_num_replaces_nan_and_infinities(tmp_path):

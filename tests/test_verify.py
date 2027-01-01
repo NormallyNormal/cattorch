@@ -85,3 +85,49 @@ def test_verify_empty_output_and_sharded_later_output(tmp_path):
     assert result.outputs[0].values_compared == 0
     assert result.outputs[0].worst_index is None
     assert result.outputs[1].values_compared == value.numel()
+
+
+@pytest.mark.parametrize("bad", [torch.ones(3), torch.tensor([1., float("nan")])])
+def test_failed_execution_cannot_match_empty_output(tmp_path, bad):
+    model = Outputs(lambda x: x[:0])
+    artifact = transpile(model, torch.ones(2), tmp_path / "empty")
+    assert verify(model, torch.ones(2), artifact).passed
+    assert not verify(model, bad, artifact).passed
+
+
+@pytest.mark.parametrize("ids", [[], [0, 0], [-1, 1], [0.5, 1], [0, 3], ["abc", 1], ["", 1], [True, 1]])
+def test_corrupt_top_k_ids_fail_even_with_nan_ties(ids):
+    from cattorch.verify import _check_top_ids
+    logits = torch.full((3,), float("nan"))
+    assert not _check_top_ids(logits, logits[:2], ids, 0, 0).passed
+    assert _check_top_ids(logits, logits[:2], [2, 0], 0, 0).passed
+
+
+def test_output_types_and_invalid_token():
+    from cattorch.verify import _compare_values, _expected_generation_status
+    for dtype in (torch.bool, torch.float32):
+        result = _compare_values(torch.ones(1, dtype=dtype), [True], atol=0, rtol=0)
+        assert result.passed == (dtype == torch.bool)
+    assert _expected_generation_status("tokens", "decode", ["abc"], 0, 3, 4) == "invalid item: tokens"
+    assert _expected_generation_status("tokens", "decode", [True], 0, 3, 4) == "invalid item: tokens"
+
+
+def test_path_verification_requires_exact_top_k(tmp_path, monkeypatch):
+    from cattorch import GenerationProgram, ProgramCall, interface
+    from cattorch.scratch.emulator import ScratchEmulator
+    from shared_models import nano
+
+    model = nano()
+    program = GenerationProgram(max_context=16, top_k=2)
+    export = transpile(model, program, tmp_path / "top")
+    calls = (ProgramCall("prefill", (torch.tensor([[1, 2]]),)),)
+    assert verify(model, program, export.path, calls=calls).passed
+    original = ScratchEmulator.read_public_list
+
+    def truncated(self, name):
+        if name in (interface.TOP_K_IDS, interface.TOP_K_VALUES):
+            return []
+        return original(self, name)
+
+    monkeypatch.setattr(ScratchEmulator, "read_public_list", truncated)
+    assert not verify(model, program, export.path, calls=calls).passed

@@ -213,3 +213,23 @@ def test_embedding_sums_reading_one_lookup_twice_are_exact(tmp_path, kind):
         assert first is not second
     result = transpile(model, index, tmp_path / kind.replace(" ", "_"))
     assert verify(model, index, result).passed
+
+
+def test_lifetime_accounting_skips_aliases_and_prevents_double_release():
+    from cattorch.compiler.scope import ScopeManager
+
+    graph = torch.fx.Graph()
+    source = graph.placeholder("x")
+    alias = graph.call_function(torch.transpose, (source, 0, 1))
+    consumer = graph.call_function(torch.add, (source, alias))
+    graph.output(consumer)
+    scope = ScopeManager()
+    scope.analyze_lifetimes(graph.nodes, skip={alias.name}, aliases={alias.name: source.name})
+    scope.get_list_for_node(source)
+    scope.release_dependencies(alias)
+    assert scope.ref_counts[source.name] == 2
+    scope.release_dependencies(consumer)
+    assert scope.ref_counts[source.name] == 0
+    assert scope.free_pool == [1]
+    with pytest.raises(RuntimeError, match="already released"):
+        scope.release_dependencies(consumer)

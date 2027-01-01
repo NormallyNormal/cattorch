@@ -213,7 +213,6 @@ def _export_options(args) -> dict:
     from cattorch import StorageConfig
 
     options: dict = {
-        "optimization": args.optimization,
         "storage": StorageConfig(precision=args.precision),
         "quantization": _quantization(args),
         "calibration": _calibration(args.calibration),
@@ -261,7 +260,7 @@ def _summary(result) -> dict:
     fields = [
         "path", "sprite_name", "archive_bytes", "expanded_json_bytes", "block_count",
         "list_count", "sharded_lists", "warnings", "max_context", "vocabulary_size", "top_k",
-        "tokenizer_type", "token_count", "fallback_operations", "approximate_operations",
+        "tokenizer_type", "token_count", "fallback_operations",
         "broadcasts",
     ]
     report = {}
@@ -331,14 +330,14 @@ def _export(args) -> int:
     passed = True
     if not args.no_verify:
         # PyTorch runs with the values the sprite stores, so lossy storage
-        # is checked tightly; approximate kernels need a looser tolerance.
+        # is checked tightly.
         quantization = options["quantization"]
         # GPTQ can't be reproduced, so it is checked against the float model.
         gptq = quantization is not None and quantization.method == "gptq"
         stored: dict = {} if gptq else dict(
             quantization=quantization, storage=options["storage"], sig_figs=options["sig_figs"],
         )
-        if args.optimization == "fast" or gptq:
+        if gptq:
             atol, rtol = 0.05, 0.05
         elif quantization is not None or args.precision != "float32" or args.sig_figs:
             # Long sums over stored values accumulate float32 rounding.
@@ -577,10 +576,6 @@ def _parser() -> argparse.ArgumentParser:
         )
         command.add_argument(
             "--name", help="the sprite's name in Scratch (default: the output file's name)",
-        )
-        command.add_argument(
-            "--optimization", choices=("exact", "fast"), default="exact",
-            help="fast uses approximate kernels",
         )
         command.add_argument(
             "--precision", choices=("float32", "float16"), default="float32",

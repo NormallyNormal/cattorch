@@ -52,11 +52,11 @@ assert verify(model, example, result).passed
 
 `kernels=` applies to one export, including `GenerationProgram` and
 `ExportProgram` exports and `analyze`. A kernel for an operation cattorch
-already lowers replaces the built-in kernel for that export only, in fast
-mode too unless you also pass an approximate one. cattorch then compiles every
-call of that operation with your kernel: it doesn't fuse the operation into a
-neighbor, as it otherwise does with a Linear and the activation after it,
-attention, or a chain of arithmetic, so a replaced operation may run slower.
+already lowers replaces the built-in kernel for that export only. cattorch
+then compiles every call of that operation with your kernel: it doesn't fuse
+the operation into a neighbor, as it otherwise does with a Linear and the
+activation after it, attention, or a chain of arithmetic, so a replaced
+operation may run slower.
 Name the target as one overload, such as `torch.ops.aten.add.Tensor`; a name
 like `torch.ops.aten.add` with no tensor `default` is rejected. If the model
 never calls the operation, the export warns that the kernel went unused.
@@ -101,18 +101,12 @@ Scratch lists are indexed from 1, its trigonometry uses degrees, and
 `mathop` takes Scratch's names: `abs`, `floor`, `ceiling`, `sqrt`, `sin`,
 `cos`, `tan`, `asin`, `acos`, `atan`, `ln`, `log`, `e ^`, and `10 ^`.
 
-### Validators and approximate kernels
+### Validators
 
 `Kernel(validator=...)` receives the same context, before any code is
 generated, and returns `None` to
 accept the call or a reason to reject it. The reason is raised as
 `UnsupportedOperationError`, so a kernel can refuse shapes it doesn't handle.
-
-`Kernel(approximate=True)` marks a kernel that trades accuracy for speed. It
-is used only with `optimization="fast"`; exact exports keep the built-in
-lowering. `TranspileResult.approximate_operations` lists the operations that
-used an approximate kernel, built-in or yours, and `verify` repeats the list
-in its result.
 
 ## Declare an operation
 
@@ -146,7 +140,7 @@ def emit_squash(ctx):
 Call `squash` in your model like the original function. The function is the
 reference `verify` compares against. A kernel attached with
 `@squash.kernel` is used in every export, without `kernels=`; it takes the
-same `name`, `validator`, and `approximate` options as `Kernel`. Without a
+same `name` and `validator` options as `Kernel`. Without a
 kernel, the operation exports through its function, like any other
 decomposed operation.
 

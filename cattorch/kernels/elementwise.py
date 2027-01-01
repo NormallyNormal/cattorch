@@ -4,12 +4,14 @@ import math
 
 import torch
 
+from cattorch.kernels import numerics
 from cattorch.kernels.api import Kernel, KernelContext, TensorInfo
 from cattorch.scratch.dsl import (
     add,
     append,
     change_var,
     clear,
+    current_unroll_limit,
     div,
     eq,
     gt,
@@ -20,6 +22,7 @@ from cattorch.scratch.dsl import (
     lt,
     mathop,
     mul,
+    not_,
     for_each,
     repeat,
     round_,
@@ -31,9 +34,9 @@ from cattorch.scratch.dsl import (
 
 from cattorch.kernels.common import (
     _broadcast_index,
+    _chunked_index_statements,
     _static_unrolled_repeat,
     argument_at,
-    quick_gelu_of,
     sigmoid_of,
     tanh_gelu_inner,
     tanh_of,
@@ -186,6 +189,23 @@ _CLAMP = frozenset({
 })
 
 
+def _clamp_statements(name, low, high):
+    """Clamp a cached value in place, leaving NaN unchanged."""
+    if any(isinstance(bound, float) and math.isnan(bound) for bound in (low, high)):
+        return (set_var(name, div(0, 0)),)
+    cached = var(name)
+    limits = []
+    if low is not None:
+        limits.append(if_(lt(cached, low), (set_var(name, low),)))
+    if high is not None:
+        # Scratch compares NaN as text, which sorts above every number.
+        # Only check for it when the upper bound would replace the value.
+        limits.append(if_(gt(cached, high), (
+            if_(not_(eq(cached, "NaN")), (set_var(name, high),)),
+        )))
+    return tuple(limits)
+
+
 class _Elementwise:
     """One-based, shape-specialized elementwise lowering.
 
@@ -212,99 +232,119 @@ class _Elementwise:
             self.size = length(dynamic[0].list)
             if per_value != 1:
                 self.size = mul(self.size, per_value)
+        self._declared_maps: set[str] = set()
 
     def _is_nary(self):
         return self.op in _WHERE or (
             (self.op in _BINARY or self.op in _SELECT) and _is_tensor(self.args[1])
         )
 
-    def operand(self, position, map_name):
-        """Expression for argument ``position`` at the current output index."""
+    def operand(self, position, map_name, *, index=None):
+        """Expression for argument ``position`` at ``index``."""
         argument = self.args[position]
         if not _is_tensor(argument):
             return argument
+        idx = var("index") if index is None else index
         if argument.dynamic_axis is not None and tuple(argument.shape) == tuple(self.output_shape):
             # One item may trace as one value; the list grows with the length.
-            return item(argument.list, var("index"))
-        index, values = _broadcast_index(argument.shape, self.output_shape, map_name)
-        if values is not None:
+            return item(argument.list, idx)
+        mapped, values = _broadcast_index(argument.shape, self.output_shape, map_name, index=idx)
+        if values is not None and map_name not in self._declared_maps:
             self.ctx.static_list(map_name, values)
-        return item(argument.list, index)
+            self._declared_maps.add(map_name)
+        return item(argument.list, mapped)
 
-    def emit(self, *, fast: bool = False):
+    def emit(self):
         ctx, op = self.ctx, self.op
+        out = ctx.output.list
         if op in _BINARY:
             ctx.temp_var("index")
-            expression = self._binary()
-            out = ctx.output.list
-            iteration = (append(out, expression), change_var("index", 1))
+            def step_at(idx):
+                return (append(out, self._binary(idx)),)
         else:
             for name in ("index", "value", "inner"):
                 ctx.temp_var(name)
-            if op in _SELECT:
-                setup, output = self._select()
-            elif op in _WHERE:
-                setup, output = self._where()
-            elif fast and op == "aten.gelu.default":
-                setup, output = (), append(
-                    ctx.output.list, quick_gelu_of(item(self.args[0].list, var("index"))),
-                )
-            else:
-                setup, output = self._unary()
-            out = ctx.output.list
-            iteration = (*setup, output, change_var("index", 1))
+            def step_at(idx):
+                if op in _SELECT:
+                    setup, output = self._select(idx)
+                elif op in _WHERE:
+                    setup, output = self._where(idx)
+                else:
+                    setup, output = self._unary(idx)
+                return (*setup, output)
 
-        if not isinstance(self.size, int):
-            traversal = (set_var("index", 1), repeat(self.size, iteration))
-        elif op in {"aten.gelu.default", "aten.erf.default", "aten.lgamma.default"}:
-            # GELU's large reporter tree regressed when unrolled, but the
-            # palette-hidden official loop still removes one index mutation.
-            traversal = (for_each("index", self.size, iteration[:-1]),)
+        heavy_for_each = (
+            isinstance(self.size, int)
+            and op in {"aten.gelu.default", "aten.erf.default", "aten.lgamma.default"}
+        )
+        if heavy_for_each:
+            # GELU/erf/lgamma's large reporter trees regressed when unrolled,
+            # while the palette-hidden loop removes one index mutation.
+            traversal = (for_each("index", self.size, step_at(var("index"))),)
         else:
             lightweight = op in _BINARY or op in {
                 "aten.neg.default", "aten.relu.default", "aten.leaky_relu.default",
             }
             traversal = (
                 set_var("index", 1),
-                *_static_unrolled_repeat(self.size, iteration, factor=8 if lightweight else 4),
+                *_chunked_index_statements(
+                    self.size,
+                    lambda offset: step_at(add(var("index"), offset) if offset else var("index")),
+                    advances=lambda step: (change_var("index", step),),
+                    factor=8 if lightweight else 4,
+                ),
             )
         return (clear(out), *traversal)
 
-    def _select(self):
+    def _select(self, index=None):
         condition, if_true, if_false = _SELECT[self.op]
-        left = self.operand(0, "_left_broadcast_map")
-        right = self.operand(1, "_right_broadcast_map")
+        left = self.operand(0, "_left_broadcast_map", index=index)
+        right = self.operand(1, "_right_broadcast_map", index=index)
         choices = {"left": left, "right": right}
         out = self.ctx.output.list
-        return (), if_else(
+        if self.op == "aten.minimum.default":
+            condition = numerics.smaller
+        branch = if_else(
             condition(left, right),
             (append(out, choices.get(if_true, if_true)),),
             (append(out, choices.get(if_false, if_false)),),
         )
 
-    def _where(self):
-        condition = self.operand(0, "_condition_broadcast_map")
-        left = self.operand(1, "_left_broadcast_map")
-        right = self.operand(2, "_right_broadcast_map")
+        if isinstance(if_true, int):
+            unordered = 1 if self.op.startswith("aten.ne.") else 0
+            # Scratch orders NaN above all numbers. Only a NaN on the
+            # greater side can falsely win. For equality both must be NaN.
+            value = right if self.op.split(".")[1] in {"lt", "le"} else left
+            if not isinstance(value, (float, int)) or math.isnan(value):
+                branch = if_else(numerics.is_nan(value), (append(out, unordered),), (branch,))
+        return (), branch
+
+    def _where(self, index=None):
+        condition = self.operand(0, "_condition_broadcast_map", index=index)
+        left = self.operand(1, "_left_broadcast_map", index=index)
+        right = self.operand(2, "_right_broadcast_map", index=index)
         out = self.ctx.output.list
         return (), if_else(eq(condition, 0), (append(out, right),), (append(out, left),))
 
-    def _binary(self):
+    def _binary(self, index=None):
         operation = _BINARY[self.op]
         left, right = self.args[0], self.args[1]
+        idx = var("index") if index is None else index
         if not _is_tensor(right):
-            return operation(item(left.list, var("index")), right)
+            return operation(item(left.list, idx), right)
         if not _is_tensor(left):
             # A constant left operand, as in ``1 - x``.
-            return operation(left, self.operand(1, "_right_broadcast_map"))
+            return operation(left, self.operand(1, "_right_broadcast_map", index=idx))
         return operation(
-            self.operand(0, "_left_broadcast_map"), self.operand(1, "_right_broadcast_map"),
+            self.operand(0, "_left_broadcast_map", index=idx),
+            self.operand(1, "_right_broadcast_map", index=idx),
         )
 
-    def _unary(self):
+    def _unary(self, index=None):
         op = self.op
         out = self.ctx.output.list
-        direct = item(self.args[0].list, var("index"))
+        idx = var("index") if index is None else index
+        direct = item(self.args[0].list, idx)
         cached = var("value")
         setup = ()
         output = None
@@ -317,7 +357,7 @@ class _Elementwise:
         elif op == "aten.sigmoid.default":
             result = sigmoid_of(direct)
         elif op == "aten.rsqrt.default":
-            result = div(1, mathop("sqrt", direct))
+            output = choose(lt(direct, 0), numerics.nan(), div(1, mathop("sqrt", direct)))
         elif op == "aten.tanh.default":
             result = tanh_of(direct)
         elif op == "aten.relu.default":
@@ -344,7 +384,13 @@ class _Elementwise:
             )
             result = mul(mul(0.5, cached), add(1, tanh_of(var("inner"))))
         elif op == "aten.leaky_relu.default":
-            output = choose(gt(direct, 0), direct, mul(direct, argument_at(self.ctx, 1, 0.01)))
+            slope = argument_at(self.ctx, 1, 0.01)
+            # Scratch orders NaN above 0, so it passes through unchanged.
+            # Scaling only the nonpositive branch avoids inf - inf.
+            scaled = (
+                div(0, 0) if isinstance(slope, float) and math.isnan(slope) else mul(direct, slope)
+            )
+            output = choose(gt(direct, 0), direct, scaled)
         elif op == "aten.elu.default":
             # scale * x, or scale * alpha * (exp(input_scale * x) - 1); SELU
             # and CELU use the scale arguments.
@@ -367,15 +413,18 @@ class _Elementwise:
         elif op in {"aten.asin.default", "aten.acos.default", "aten.atan.default"}:
             # ... and returns them.
             result = mul(mathop(op.split(".")[1], direct), 0.017453292519943295)
+            if op != "aten.atan.default":
+                output = choose(gt(mathop("abs", direct), 1), numerics.nan(), result)
         elif op == "aten.exp2.default":
             result = mathop("e ^", mul(direct, 0.6931471805599453))
         elif op == "aten.log2.default":
-            result = mul(mathop("ln", direct), 1.4426950408889634)
+            output = choose(lt(direct, 0), numerics.nan(), mul(mathop("ln", direct), 1.4426950408889634))
         elif op == "aten.lgamma.default":
             for name in _LGAMMA_VARIABLES:
                 self.ctx.temp_var(name)
             *statements, output = _lgamma_statements(cached, out)
             setup = (set_var("value", direct), *statements)
+            output = if_else(numerics.is_nan(cached), (append(out, numerics.nan()),), (output,))
         elif op == "aten.erfc.default":
             setup = (set_var("value", direct), *_erfc_statements(cached, "inner"))
             output = choose(lt(cached, 0), sub(2, var("inner")), var("inner"))
@@ -387,12 +436,7 @@ class _Elementwise:
         elif op in {"aten.logical_not.default", "aten.bitwise_not.default"}:
             output = choose(eq(direct, 0), 1, 0)
         elif op in _CLAMP:
-            low, high = self._clamp_bounds()
-            setup = (set_var("value", direct),)
-            if low is not None:
-                setup += (if_(lt(cached, low), (set_var("value", low),)),)
-            if high is not None:
-                setup += (if_(gt(cached, high), (set_var("value", high),)),)
+            setup = (set_var("value", direct), *_clamp_statements("value", *self._clamp_bounds()))
             result = cached
         elif op == "aten.to.dtype":
             # Only value-changing conversions reach the kernel; graph analysis
@@ -416,7 +460,7 @@ class _Elementwise:
         if exponent == 0.5:
             return (), mathop("sqrt", direct), None
         if exponent == -0.5:
-            return (), div(1, mathop("sqrt", direct)), None
+            return (), None, choose(lt(direct, 0), numerics.nan(), div(1, mathop("sqrt", direct)))
         if float(exponent).is_integer() and 1 <= abs(exponent) <= 4:
             result = cached
             for _ in range(int(abs(exponent)) - 1):
@@ -441,8 +485,8 @@ class _Elementwise:
             if int(exponent) % 2:
                 return setup, None, choose(lt(cached, 0), mul(-1, magnitude), magnitude)
             return setup, magnitude, None
-        # A negative base gives NaN through ln, as in PyTorch.
-        return (), mathop("e ^", mul(exponent, mathop("ln", direct))), None
+        result = mathop("e ^", mul(exponent, mathop("ln", direct)))
+        return (), None, choose(lt(direct, 0), numerics.nan(), result)
 
     def _clamp_bounds(self):
         values = self.args[1:]
@@ -462,50 +506,110 @@ def _emit_elementwise(ctx: KernelContext):
     return _Elementwise(ctx).emit()
 
 
-def _emit_fast_elementwise(ctx: KernelContext):
-    """Approximate nonlinearities that avoid expensive transcendental work."""
-    return _Elementwise(ctx).emit(fast=True)
-
-
 def elementwise_kernel(target: str) -> Kernel:
-    """The exact elementwise kernel for ``target``."""
+    """The elementwise kernel for ``target``."""
     return Kernel(target, _emit_elementwise, name="elementwise_optimized")
 
 
-FAST_GELU_KERNEL = Kernel("aten.gelu.default", _emit_fast_elementwise, name="elementwise_optimized")
+_ARITHMETIC_UNARY = {
+    "aten.neg.default": lambda x: mul(-1, x),
+    "aten.sqrt.default": lambda x: mathop("sqrt", x),
+    "aten.exp.default": lambda x: mathop("e ^", x),
+    "aten.log.default": lambda x: mathop("ln", x),
+    "aten.log10.default": lambda x: mathop("log", x),
+    "aten.abs.default": lambda x: mathop("abs", x),
+    "aten.floor.default": lambda x: mathop("floor", x),
+    "aten.ceil.default": lambda x: mathop("ceiling", x),
+    "aten.reciprocal.default": lambda x: div(1, x),
+    "aten.sigmoid.default": sigmoid_of,
+    "aten.tanh.default": tanh_of,
+}
 
 
-def _arithmetic_value(ctx: KernelContext, values, operand):
+def _arithmetic_value(ctx: KernelContext, values, operand, index, input_expr):
     kind, value = operand
     if kind == "input":
-        return item(ctx.inputs[ctx.argument_names[value]].list, var("index"))
+        return input_expr(value, index)
     if kind == "step":
         return values[value]
     return value
 
 
 def _emit_arithmetic_expression(ctx: KernelContext):
-    """Evaluate a same-shape arithmetic chain in one list traversal.
+    """Evaluate a fused elementwise expression chain in one list traversal.
 
     ``ctx.options["steps"]`` lists ``(target, operands)`` in order; each
     operand is ``("input", position)``, ``("step", index)`` of an earlier
-    step, or ``("constant", value)``. The last step is the result, of
-    ``ctx.options["size"]`` values.
+    step, or ``("constant", value)``. Supports broadcastable inputs and
+    single-read unary math ops (plus an optional trailing ReLU).
     """
     index = ctx.temp_var("index")
-    values = []
-    for target, operands in ctx.options["steps"]:
-        resolved = [_arithmetic_value(ctx, values, operand) for operand in operands]
-        values.append(
-            mul(-1, resolved[0]) if target == "aten.neg.default"
-            else _BINARY[target](*resolved)
-        )
     out = ctx.output.list
     first = ctx.inputs[ctx.argument_names[0]]
-    step = (append(out, values[-1]), change_var(index, 1))
-    traversal = (
-        (repeat(length(first.list), step),) if first.dynamic_axis is not None
-        else _static_unrolled_repeat(ctx.options["size"], step, factor=8)
+    output_shape = tuple(ctx.options.get("output_shape") or first.shape)
+    dynamic_input = next(
+        (tensor for tensor in ctx.inputs.values() if tensor.dynamic_axis is not None),
+        None,
+    )
+    count = length(dynamic_input.list) if dynamic_input is not None else ctx.options["size"]
+    steps = ctx.options["steps"]
+    trailing_relu = bool(steps) and steps[-1][0] == "aten.relu.default"
+    trailing_rsqrt = bool(steps) and steps[-1][0] == "aten.rsqrt.default"
+    if trailing_relu or trailing_rsqrt:
+        ctx.temp_var("value")
+    declared_maps: set[str] = set()
+
+    def input_expr(slot: int, idx):
+        inp = ctx.inputs[ctx.argument_names[slot]]
+        if inp.dynamic_axis is not None and tuple(inp.shape) == output_shape:
+            return item(inp.list, idx)
+        map_name = f"_arith_broadcast_map_{slot}"
+        mapped, map_values = _broadcast_index(inp.shape, output_shape, map_name, index=idx)
+        if map_values is not None and map_name not in declared_maps:
+            ctx.static_list(map_name, map_values)
+            declared_maps.add(map_name)
+        return item(inp.list, mapped)
+
+    expr_steps = steps[:-1] if trailing_relu or trailing_rsqrt else steps
+
+    def expr_at(offset: int):
+        idx = add(var(index), offset) if offset else var(index)
+        values = []
+        for target, operands in expr_steps:
+            resolved = [
+                _arithmetic_value(ctx, values, operand, idx, input_expr)
+                for operand in operands
+            ]
+            unary = _ARITHMETIC_UNARY.get(target)
+            values.append(unary(resolved[0]) if unary is not None else _BINARY[target](*resolved))
+        if trailing_rsqrt:
+            arg = _arithmetic_value(ctx, values, steps[-1][1][0], idx, input_expr)
+            return (
+                set_var("value", arg),
+                if_else(lt(var("value"), 0), (append(out, numerics.nan()),),
+                        (append(out, div(1, mathop("sqrt", var("value")))),)),
+            )
+        if trailing_relu:
+            arg = _arithmetic_value(ctx, values, steps[-1][1][0], idx, input_expr)
+            return (
+                set_var("value", arg),
+                if_else(gt(var("value"), 0), (append(out, var("value")),), (append(out, 0),)),
+            )
+        return (append(out, values[-1]),)
+
+    factor = (
+        4
+        if trailing_relu or trailing_rsqrt or any(
+            target != "aten.neg.default" and target in _ARITHMETIC_UNARY
+            for target, _ in steps
+        )
+        else 8
+    )
+    traversal = _chunked_index_statements(
+        count,
+        expr_at,
+        advances=lambda step: (change_var(index, step),),
+        factor=factor,
     )
     return (clear(out), set_var(index, 1), *traversal)
 
@@ -521,20 +625,22 @@ def _emit_swiglu(ctx: KernelContext):
     gate_input, value = ctx.inputs["gate"], ctx.inputs["value"]
     index, gate = ctx.temp_var("index"), ctx.temp_var("gate")
     out = ctx.output.list
-    iteration = (
-        set_var(gate, item(gate_input.list, var(index))),
-        append(out, mul(mul(var(gate), sigmoid_of(var(gate))), item(value.list, var(index)))),
-        change_var(index, 1),
+
+    def step_at(offset: int):
+        idx = add(var(index), offset) if offset else var(index)
+        return (
+            set_var(gate, item(gate_input.list, idx)),
+            append(out, mul(mul(var(gate), sigmoid_of(var(gate))), item(value.list, idx))),
+        )
+
+    count = length(gate_input.list) if gate_input.dynamic_axis is not None else gate_input.numel
+    traversal = _chunked_index_statements(
+        count,
+        step_at,
+        advances=lambda step: (change_var(index, step),),
+        factor=4,
     )
-    dynamic = gate_input.dynamic_axis is not None
-    return (
-        clear(out),
-        set_var(index, 1),
-        *(
-            (repeat(length(gate_input.list), iteration),) if dynamic
-            else _static_unrolled_repeat(gate_input.numel, iteration, factor=4)
-        ),
-    )
+    return (clear(out), set_var(index, 1), *traversal)
 
 
 SWIGLU_KERNEL = Kernel(
@@ -581,31 +687,115 @@ def _emit_paired_linear_swiglu(ctx: KernelContext):
     gate = var(gate_sum)
     swiglu = mul(mul(gate, sigmoid_of(gate)), var(value_sum))
     projections = []
-    for (gate_weight, value_weight), count in zip(pairs, shard_rows):
-        step = (
-            set_var(input_value, item(source.list, var(input_index))),
-            change_var(gate_sum, mul(
-                var(input_value), item(gate_weight.list, add(var(gate_offset), var(input_index))),
-            )),
-            change_var(value_sum, mul(
-                var(input_value), item(value_weight.list, add(var(value_offset), var(input_index))),
-            )),
-            change_var(input_index, 1),
+    batch = min(current_unroll_limit(), inner, 8)
+    g_names = ("gate sum", "gate sum 1", "gate sum 2", "gate sum 3")
+    u_names = ("value sum", "value sum 1", "value sum 2", "value sum 3")
+
+    if batch >= 2:
+        v_names = tuple("input value" if t == 0 else f"v{t}" for t in range(batch))
+        for name in ("gate start", "value start", "gate index", "value index", *v_names[1:]):
+            ctx.temp_var(name)
+        loads = tuple(
+            set_var(v_names[t], item(source.list, add(var(input_index), t) if t else var(input_index)))
+            for t in range(batch)
         )
-        projections.extend((
-            set_var(gate_offset, sub(1, var(row_start))),
-            set_var(value_offset, sub(1, var(row_start))),
-            repeat(count, (
-                set_var(gate_sum, gate_initial),
-                set_var(value_sum, value_initial),
+
+        def paired_body(glist: str, vlist: str, width: int, rows_group: int):
+            exprs_g = [var(g_names[r]) for r in range(rows_group)]
+            exprs_u = [var(u_names[r]) for r in range(rows_group)]
+            for r in range(rows_group):
+                row_off = r * inner
+                for t in range(width):
+                    vt = var(v_names[t])
+                    off = row_off + t
+                    gi = add(var("gate index"), off) if off else var("gate index")
+                    vi = add(var("value index"), off) if off else var("value index")
+                    exprs_g[r] = add(exprs_g[r], mul(vt, item(glist, gi)))
+                    exprs_u[r] = add(exprs_u[r], mul(vt, item(vlist, vi)))
+            return (
+                *loads[:width],
+                *(set_var(g_names[r], exprs_g[r]) for r in range(rows_group)),
+                *(set_var(u_names[r], exprs_u[r]) for r in range(rows_group)),
+            )
+
+        for (gate_weight, value_weight), count in zip(pairs, shard_rows):
+            use_group4 = count % 4 == 0 and inner * count >= 512
+            if use_group4:
+                for name in (*g_names[1:], *u_names[1:]):
+                    ctx.temp_var(name)
+                rows_group = 4
+            else:
+                rows_group = 1
+            step_batch = batch
+            chunks, remainder = divmod(inner, step_batch)
+            inner_stmts = []
+            if chunks:
+                c_body = (
+                    *paired_body(gate_weight.list, value_weight.list, step_batch, rows_group),
+                    change_var(input_index, step_batch),
+                    change_var("gate index", step_batch),
+                    change_var("value index", step_batch),
+                )
+                if chunks == 1:
+                    inner_stmts.extend(c_body)
+                else:
+                    inner_stmts.append(repeat(chunks, c_body))
+            if remainder:
+                inner_stmts.extend(
+                    paired_body(gate_weight.list, value_weight.list, remainder, rows_group)
+                )
+            inits = []
+            appends = []
+            for r in range(rows_group):
+                out_idx = add(var(output_index), r) if r else var(output_index)
+                g_init = item(gate_bias.list, out_idx) if gate_bias else 0
+                u_init = item(value_bias.list, out_idx) if value_bias else 0
+                inits.extend((set_var(g_names[r], g_init), set_var(u_names[r], u_init)))
+                g_val = var(g_names[r])
+                appends.append(append(out, mul(mul(g_val, sigmoid_of(g_val)), var(u_names[r]))))
+            outer_step = (
+                *inits,
                 set_var(input_index, var(row_start)),
-                *_static_unrolled_repeat(inner, step, factor=4),
-                append(out, swiglu),
-                change_var(gate_offset, inner),
-                change_var(value_offset, inner),
-                change_var(output_index, 1),
-            )),
-        ))
+                set_var("gate index", var("gate start")),
+                set_var("value index", var("value start")),
+                *inner_stmts,
+                *appends,
+                change_var("gate start", rows_group * inner),
+                change_var("value start", rows_group * inner),
+                change_var(output_index, rows_group),
+            )
+            iters = count // rows_group
+            projections.extend((
+                set_var("gate start", 1),
+                set_var("value start", 1),
+                outer_step if iters == 1 else repeat(iters, outer_step),
+            ))
+    else:
+        for (gate_weight, value_weight), count in zip(pairs, shard_rows):
+            step = (
+                set_var(input_value, item(source.list, var(input_index))),
+                change_var(gate_sum, mul(
+                    var(input_value), item(gate_weight.list, add(var(gate_offset), var(input_index))),
+                )),
+                change_var(value_sum, mul(
+                    var(input_value), item(value_weight.list, add(var(value_offset), var(input_index))),
+                )),
+                change_var(input_index, 1),
+            )
+            projections.extend((
+                set_var(gate_offset, sub(1, var(row_start))),
+                set_var(value_offset, sub(1, var(row_start))),
+                repeat(count, (
+                    set_var(gate_sum, gate_initial),
+                    set_var(value_sum, value_initial),
+                    set_var(input_index, var(row_start)),
+                    *_static_unrolled_repeat(inner, step, factor=4),
+                    append(out, swiglu),
+                    change_var(gate_offset, inner),
+                    change_var(value_offset, inner),
+                    change_var(output_index, 1),
+                )),
+            ))
     return (
         clear(out),
         set_var(row_start, 1),
@@ -623,6 +813,6 @@ PAIRED_LINEAR_SWIGLU_KERNEL = Kernel(
 
 
 __all__ = [
-    "ARITHMETIC_EXPRESSION_KERNEL", "FAST_GELU_KERNEL", "PAIRED_LINEAR_SWIGLU_KERNEL",
+    "ARITHMETIC_EXPRESSION_KERNEL", "PAIRED_LINEAR_SWIGLU_KERNEL",
     "SWIGLU_KERNEL", "elementwise_kernel",
 ]

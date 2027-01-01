@@ -302,9 +302,8 @@ def test_runtime_extent_can_move_through_transpose(tmp_path):
     assert emulator.lists["cattorch read values"] == rows.transpose(0, 1).flatten().tolist()
 
 
-@pytest.mark.parametrize("optimization", ["exact", "fast"])
 @pytest.mark.parametrize("moved_axis", [False, True])
-def test_append_state_softmax_uses_runtime_rows(tmp_path, optimization, moved_axis):
+def test_append_state_softmax_uses_runtime_rows(tmp_path, moved_axis):
     class Reader(nn.Module):
         def read(self, rows):
             value = rows.transpose(0, 1) if moved_axis else rows
@@ -318,15 +317,13 @@ def test_append_state_softmax_uses_runtime_rows(tmp_path, optimization, moved_ax
             returns=(Output("values"),),
         ),),
     )
-    artifact = transpile(model, program, tmp_path / "softmax", optimization=optimization)
+    artifact = transpile(model, program, tmp_path / "softmax")
     spec = artifact.entrypoints[0].outputs[0]
     runtime = BoundedDimension("rows", 0, 4)
     assert spec.shape == ((2, runtime, 3) if moved_axis else (runtime, 2, 3))
     emulator = load_emulator(artifact)
     for count in (0, 1, 3, 4, 0):
-        rows = torch.arange(count * 6, dtype=torch.float32).reshape(count, 2, 3) / 3
-        if optimization == "exact":
-            rows += 1000  # Stable softmax must handle large logits.
+        rows = torch.arange(count * 6, dtype=torch.float32).reshape(count, 2, 3) / 3 + 1000
         emulator.lists["cattorch state rows"] = rows.flatten().tolist()
         emulator.run_procedure("cattorch read")
         assert emulator.variables["cattorch status"] == "ok"
@@ -580,6 +577,46 @@ def test_mixed_sign_zero_initial_state_is_stored(tmp_path):
     initial = torch.tensor([0.0, -0.0])
     result = transpile(_Accumulator().eval(), _accumulator_program(initial), tmp_path / "signed")
     assert "_cattorch initial state total" in _stored_lists(result)
+
+
+def test_sharded_state_checks_across_entry_points(tmp_path, small_list_limit):
+    limit = small_list_limit(300)
+
+    class Read(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.small = nn.Embedding(2, 1)
+            self.large = nn.Embedding(3, 1)
+
+        def first(self, state):
+            return self.small(state).sum()
+
+        def second(self, state):
+            return self.large(state).sum()
+
+    model = Read().eval()
+    program = ExportProgram(
+        states=(State("s", torch.ones(limit + 5, dtype=torch.long)),),
+        entrypoints=tuple(
+            EntryPoint(name, method=name, arguments=(StateInput("s"),), returns=(Output("total"),))
+            for name in ("first", "second")
+        ),
+    )
+    result = transpile(model, program, tmp_path / "shared")
+    codes = [
+        block["mutation"]["proccode"] for block in load_sprite(result)["blocks"].values()
+        if block["opcode"] == "procedures_prototype"
+    ]
+    assert len(codes) == len(set(codes))
+    assert verify(model, program, result).passed
+    # The last item on the second shard is valid only in the larger table.
+    emulator = load_emulator(result)
+    emulator.run_procedure("cattorch init")
+    emulator.write_public_list("cattorch state s", [1] * (limit + 4) + [2])
+    emulator.run_procedure("cattorch first")
+    assert emulator.variables["cattorch status"] == interface.invalid_item("shared state s")
+    emulator.run_procedure("cattorch second")
+    assert emulator.variables["cattorch status"] == interface.OK
 
 
 def test_sharded_constant_initial_state(tmp_path, small_list_limit):

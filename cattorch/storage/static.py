@@ -31,11 +31,12 @@ from cattorch.config.quantization import (
 )
 from cattorch.storage.codecs import (
     EncodedList, group_scales, rounded_values, _float_bytes, _quantize_arrays, _quantized_bytes,
+    _uint_bytes,
 )
 from cattorch.storage.decoders import build_decoder_programs, build_shared_unpack_program
 from cattorch.config.storage import StorageConfig
 from cattorch.scratch.dsl import (
-    Program, add, append, change_var, clear, for_each, item, length, repeat, set_var, var,
+    Program, add, append, change_var, clear, for_each, item, length, repeat, set_var, sub, var,
 )
 from cattorch.scratch.remap import remap_ids
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT, ListLayout
@@ -231,7 +232,32 @@ def _apply_tied_static_aliases(
     return copies
 
 
-_StoragePrecision = Literal["float32", "float16", "int8", "int6", "int4"]
+_StoragePrecision = Literal[
+    "float32", "float16", "uint8", "uint16", "uint24", "int8", "int6", "int4",
+]
+_UINT_BYTES: dict[str, int] = {"uint8": 1, "uint16": 2, "uint24": 3}
+_UINT_DECODER_BYTE_BREAK_EVEN = 700
+
+
+def _nonfloating_storage_precision(tensor: torch.Tensor) -> _StoragePrecision:
+    """Compact exact storage precision for a non-floating static tensor."""
+    if tensor.numel() == 0:
+        return "float16"
+    original = tensor.detach().cpu()
+    if original.dtype == torch.bool:
+        return "uint8"
+    minimum = int(original.min().item())
+    maximum = int(original.max().item())
+    if minimum >= 0:
+        if maximum <= 255:
+            return "uint8"
+        if maximum <= 65_535:
+            return "uint16"
+        if maximum <= 16_777_215:
+            return "uint24"
+    if torch.equal(original, original.to(torch.float16).to(original.dtype)):
+        return "float16"
+    return "float32"
 
 
 def _static_storage_precision(
@@ -261,12 +287,17 @@ def _static_storage_decision(
     """``_static_storage_precision``, and why integer storage keeps a
     floating tensor in float: ``STORED_AS_VECTOR``, ``STORED_BELOW_MINIMUM``
     or ``STORED_OFF_GRID``, when no integer encoding reproduces it."""
-    if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+    if not isinstance(tensor, torch.Tensor):
         return "float32", None
+    if not tensor.is_floating_point():
+        return _nonfloating_storage_precision(tensor), None
     if storage.precision not in {"int8", "int6", "int4"}:
         return storage.precision, None
     ndim = tensor.ndim if effective_ndim is None else effective_ndim
     if ndim < 2:
+        finite = tensor.detach()[torch.isfinite(tensor.detach())]
+        if finite.numel() and float(finite.abs().max()) > 65504:
+            return "float32", STORED_AS_VECTOR
         return "float16", STORED_AS_VECTOR
     # Quantization leaves matrices below the threshold unquantized.
     reason = STORED_BELOW_MINIMUM
@@ -296,7 +327,13 @@ def _static_storage_cost(
         tensor, storage, effective_ndim, interleave_segments, source_numel,
     )
     if precision not in _INTEGER_BITS:
-        return {"float32": 32.0, "float16": 16.0}[precision]
+        return {
+            "float32": 32.0,
+            "float16": 16.0,
+            "uint8": 8.0,
+            "uint16": 16.0,
+            "uint24": 24.0,
+        }[precision]
     group_size = _static_storage_group_size(tensor, storage, interleave_segments)
     scale_bits = 32 if storage.scale_precision == "float32" else 16
     return _INTEGER_BITS[precision] + scale_bits / group_size
@@ -516,10 +553,8 @@ def _static_storage_shard_limits(
         group_size = _static_storage_group_size(
             tensor, storage, (interleaved_layouts or {}).get(key, ()),
         )
-        if precision == "float32":
-            limit = SCRATCH_LIST_LIMIT // 4
-        elif precision == "float16":
-            limit = SCRATCH_LIST_LIMIT // 2
+        if precision in {"float32", "float16", "uint8", "uint16", "uint24"}:
+            limit = SCRATCH_LIST_LIMIT
         else:
             scale_bytes = 4 if storage.scale_precision == "float32" else 2
             scale_groups = SCRATCH_LIST_LIMIT // scale_bytes
@@ -658,7 +693,21 @@ def _build_interleave_program(
     body = []
     for name, segments in specs:
         body.append(clear(temporary))
+        end = 0
+
+        def copy_gap(count):
+            body.extend((
+                set_var("interleave copy index", end + 1),
+                repeat(count, (
+                    append(temporary, item(name, var("interleave copy index"))),
+                    change_var("interleave copy index", 1),
+                )),
+            ))
+
         for start, rows, inner in segments:
+            if start > end:
+                copy_gap(start - end)
+            end = start + rows * inner
             body.extend((
                 set_var("interleave group start", start + 1),
                 repeat(rows // 4, (
@@ -682,11 +731,13 @@ def _build_interleave_program(
                     change_var("interleave group start", 4 * inner),
                 )),
             ))
+        copy_gap(sub(length(name), end))
         body.extend((
             clear(name),
+            set_var("interleave copy count", length(temporary)),
             for_each(
                 "interleave copy index",
-                length(temporary),
+                var("interleave copy count"),
                 (append(
                     name,
                     item(temporary, var("interleave copy index")),
@@ -698,7 +749,7 @@ def _build_interleave_program(
         "interleave_grouped_weights",
         variables=(
             "interleave group start", "interleave column",
-            "interleave copy index",
+            "interleave copy index", "interleave copy count",
         ),
         lists=(temporary, *(name for name, _ in specs)),
         body=tuple(body),
@@ -776,7 +827,7 @@ def _apply_static_storage(
                     )
                     rounded = rounded_values(
                         logical_contents,
-                        precision,
+                        cast(Literal["float32", "float16", "int8", "int6", "int4"], precision),
                         group_size,
                         storage.scale_precision,
                     )
@@ -786,6 +837,34 @@ def _apply_static_storage(
                     )
         _materialize_static_values(sprite)
         return static_names
+
+    # If the sprite already emits float32 decoding for weights or scales, only
+    # add the unsigned-integer decoder when smaller byte encodings pay for it.
+    floating_used = {
+        precision
+        for key, (precision, _) in decisions.items()
+        if isinstance(static_tensors.get(key), torch.Tensor)
+        and static_tensors[key] is not None
+        and cast(torch.Tensor, static_tensors[key]).is_floating_point()
+    } | {
+        storage.scale_precision
+        for precision, _ in decisions.values()
+        if precision in ("int8", "int6", "int4")
+    }
+    if "float32" in floating_used:
+        uint_saved = 0
+        for key, (precision, _) in decisions.items():
+            if precision not in _UINT_BYTES:
+                continue
+            layout = layouts.get(f"W_{key}")
+            if layout is None:
+                continue
+            items = sum(len(sprite["lists"][shard.identifier][1]) for shard in layout.shards)
+            uint_saved += (4 - _UINT_BYTES[precision]) * items
+        if uint_saved < _UINT_DECODER_BYTE_BREAK_EVEN:
+            for key, (precision, group_size) in list(decisions.items()):
+                if precision in _UINT_BYTES:
+                    decisions[key] = ("float32", group_size)
 
     specs: list[EncodedList] = []
     runtime_interleaves = []
@@ -802,11 +881,11 @@ def _apply_static_storage(
                 continue
             payload_name = f"cattorch payload {len(specs) + 1}"
             segments = physical_interleaves.get(shard.name, ())
-            encoded_contents = (
-                _deinterleave_static_values(contents, segments)
-                if segments else contents
-            )
             if precision in ("int8", "int6", "int4"):
+                encoded_contents = (
+                    _deinterleave_static_values(contents, segments)
+                    if segments else contents
+                )
                 codes, scales = _quantize_arrays(
                     encoded_contents,
                     precision,
@@ -830,9 +909,20 @@ def _apply_static_storage(
                     payload_bytes=raw_payload,
                     scale_values=tuple(scales.tolist()),
                 ))
+                if segments:
+                    runtime_interleaves.append((shard.name, segments))
+            elif precision in _UINT_BYTES:
+                uint_precision = cast(Literal["uint8", "uint16", "uint24"], precision)
+                specs.append(EncodedList(
+                    shard.name,
+                    payload_name,
+                    "",
+                    uint_precision,
+                    payload_bytes=_uint_bytes(contents, uint_precision),
+                ))
             else:
                 raw_payload = _float_bytes(
-                    encoded_contents, cast(Literal["float32", "float16"], precision),
+                    contents, cast(Literal["float32", "float16"], precision),
                 )
                 specs.append(EncodedList(
                     shard.name,
@@ -841,8 +931,6 @@ def _apply_static_storage(
                     precision,
                     payload_bytes=raw_payload,
                 ))
-            if segments:
-                runtime_interleaves.append((shard.name, segments))
             sprite["lists"][shard.identifier][1] = []
         # Its shards hold the payload now; let a derived tensor go.
         static_tensors[logical_name.removeprefix("W_")] = None
@@ -901,7 +989,7 @@ def _apply_static_storage(
                 sprite,
                 {
                     "interleave group start", "interleave column",
-                    "interleave copy index",
+                    "interleave copy index", "interleave copy count",
                 },
             )
             # Calls are prepended to init, so add the permutation first and

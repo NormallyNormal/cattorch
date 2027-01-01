@@ -129,6 +129,25 @@ def decode_payloads(sprite):
                     dtype=">f4" if precision == "float32" else ">f2",
                 ).astype(np.float64))
                 identity = (hash(payload), start, length)
+            elif call == "cattorch decode uint":
+                width = int(state["decode byte width"])
+                precision = f"uint{8 * width}"
+                start = int(state["decode byte start"]) - 1
+                length = int(state["decode byte length"])
+                span = raw[start:start + length // width * width]
+                if width == 1:
+                    decoded = list(np.frombuffer(span, dtype=np.uint8).astype(np.float64))
+                elif width == 2:
+                    decoded = list(np.frombuffer(span, dtype=">u2").astype(np.float64))
+                else:
+                    arr = np.frombuffer(span, dtype=np.uint8).reshape(-1, 3)
+                    vals = (
+                        (arr[:, 0].astype(np.uint32) << 16)
+                        | (arr[:, 1].astype(np.uint32) << 8)
+                        | arr[:, 2].astype(np.uint32)
+                    )
+                    decoded = list(vals.astype(np.float64))
+                identity = (hash(payload), start, length)
             elif call.split()[2] in ("int8", "int6", "int4"):
                 precision = call.split()[2]
                 start = int(state["decode byte start"]) - 1
@@ -164,14 +183,22 @@ def decode_payloads(sprite):
             elif name == "cattorch huffman table":
                 table = None
             elif name not in ("cattorch decoded bytes", "cattorch decoded values"):
-                lists[block["fields"]["LIST"][0]] = np.array(decoded, dtype=np.float64)
+                lists[block["fields"]["LIST"][0]] = np.empty(0, dtype=np.float64)
                 stored[block["fields"]["LIST"][0]] = (precision, identity)
         elif opcode == "control_for_each":
-            target = blocks[block["inputs"]["SUBSTACK"][1]]["fields"]["LIST"][0].lstrip("_")
+            raw_target = blocks[block["inputs"]["SUBSTACK"][1]]["fields"]["LIST"][0]
+            target = raw_target.lstrip("_")
             if target == "cattorch decoded scales":
                 scales.extend(decoded)
             elif target == "cattorch huffman table":
                 table = list(raw[:256])
+            elif raw_target in lists:
+                chunk_values = np.array(decoded, dtype=np.float64)
+                lists[raw_target] = (
+                    chunk_values
+                    if lists[raw_target].size == 0
+                    else np.concatenate((lists[raw_target], chunk_values))
+                )
     for definition in _definitions(blocks, "interleave grouped weights"):
         segments: list = []
         for operation in _flatten(blocks, blocks[definition]["next"]):

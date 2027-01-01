@@ -336,6 +336,7 @@ class _TokenizerBase(ABC):
                 interface.message(sprite_name, block)
                 for block in (interface.TOKENIZE, interface.DETOKENIZE)
             ),
+            size_breakdown=finalized.size_breakdown,
         )
 
 
@@ -381,7 +382,7 @@ def _add_tokenizer_interface(
     )
     detokenize = Program(
         "detokenize_in_epoch",
-        variables=(status, _EPOCH, _DETOKENIZED, TEXT_VARIABLE, "_cattorch check index"),
+        variables=(status, _EPOCH, _DETOKENIZED, TEXT_VARIABLE, "_cattorch check index", "_cattorch check value", "_cattorch check count"),
         lists=(TOKEN_IDS_LIST,),
         body=(
             set_var(status, ok),

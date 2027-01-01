@@ -72,20 +72,6 @@ def test_a_kernel_replaces_a_builtin_kernel_for_one_export(tmp_path):
     assert calls == ["aten.relu.default"]
 
 
-def test_approximate_kernels_apply_only_in_fast_mode(tmp_path):
-    rough = Kernel(torch.ops.aten.mish, _pointwise(lambda x: mul(x, 0.6)), approximate=True)
-    model, value = nn.Mish().eval(), torch.randn(2, 4)
-    with pytest.warns(UserWarning, match="runs only with optimization='fast'"):
-        exact = transpile(model, value, tmp_path / "exact", kernels=[rough])
-    assert exact.fallback_operations == (("aten.mish.default", 1),)
-    assert exact.approximate_operations == ()
-    fast = transpile(model, value, tmp_path / "fast", kernels=[rough], optimization="fast")
-    assert fast.approximate_operations == (("aten.mish.default", 1),)
-    report = verify(model, value, fast)
-    assert not report.passed
-    assert report.approximate_operations == (("aten.mish.default", 1),)
-
-
 def test_a_validator_rejection_names_the_reason(tmp_path):
     picky = Kernel(
         torch.ops.aten.mish, _pointwise(_mish),

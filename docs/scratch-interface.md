@@ -409,14 +409,14 @@ stage names are public:
 
 | Name | Kind | Meaning |
 |---|---|---|
-| `cattorch exact timings`, `cattorch fast timings` | list | `build_paired_benchmark`: the seconds each timed call of a variant took. |
+| `cattorch baseline timings`, `cattorch compressed timings` | list | `build_paired_benchmark`: the seconds each timed call of a variant took. |
 | `cattorch benchmark results` | list | The other builders: `CASE VARIANT: SECONDS` per case and variant, the time its timed calls took together (`CASE VARIANT init: SECONDS` and `CASE VARIANT forward: SECONDS` in a storage benchmark). |
 | `cattorch storage sizes` | list | `build_storage_benchmark_suite`: `CASE VARIANT: BYTES bytes`, the `.sprite3` size of each case and storage mode. |
 | `cattorch benchmark repeats`, `cattorch benchmark warmups` | variable | The timed and untimed calls per variant. |
-| `cattorch benchmark comparison` | variable | The variant compared with the baseline, such as `fast` or `cached`; not in a storage benchmark. |
+| `cattorch benchmark comparison` | variable | The variant compared with the baseline, such as `compressed` or `cached`; not in single-variant or storage benchmarks. |
 
 The project's sprites are exported sprites, one per case and variant, named
-`CASE VARIANT` (`cattorch exact` and `cattorch fast` in a paired benchmark),
+`CASE VARIANT` (`cattorch baseline` and `cattorch compressed` in a paired benchmark),
 with the interface of their kind of sprite: the stage calls them with
 their broadcasts, and their globals (`CASE VARIANT input`,
 `CASE VARIANT output`, ...) are on the stage. Everything else in a

@@ -96,9 +96,9 @@ def test_quantized_exports_are_verified_against_the_stored_weights(models, capsy
     assert code == 0 and report["verify"]["passed"]
 
 
-def test_fast_exports_verify_and_dotted_names_keep_their_project(models, capsys):
+def test_dotted_names_keep_their_project(models, capsys):
     code, report = run(
-        capsys, "export", "models.py:Marked", "--optimization", "fast", "-o", "out/net.v2",
+        capsys, "export", "models.py:Marked", "-o", "out/net.v2",
         "--project",
     )
     assert code == 0 and report["verify"]["passed"]

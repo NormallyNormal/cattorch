@@ -19,12 +19,12 @@
 - **Completion broadcast**: the `NAME OP complete` message a call sends with
   `broadcast and wait` when it ends, whatever the outcome. See
   [how every call behaves](scratch-interface.md#how-every-call-behaves).
+- **Compression**: optional structured pruning and low-rank factorization
+  transforms via `CompressionConfig`. See
+  [model optimization and compression](optimization.md).
 - **Entry point**: a model method exported as its own call,
   `NAME ENTRY`, in a program. See
   [programs](programs-and-moe.md#named-entry-points-and-state).
-- **Exact mode**: the default kernel mode, which matches PyTorch's results
-  up to Scratch's floating-point behavior. Lossy storage or `sig_figs` can
-  still change the output. See [optimization modes](optimization.md).
 - **Example inputs**: the tensor or tuple passed to `transpile`. Their shapes
   and dtypes become the sprite's input shapes, fixed unless an input is
   [variable-length](supported-models.md#variable-length-inputs).
@@ -36,9 +36,6 @@
   `@entrypoint` markers), a generator (`GenerationProgram`), a recurrent
   generator (`RecurrentGenerationProgram`), or a tokenizer
   (`transpile_tokenizer`). See the [Scratch interface](scratch-interface.md).
-- **Fast mode**: a kernel mode that allows approximations, plus optional
-  pruning and low-rank weight transforms. See
-  [optimization modes](optimization.md).
 - **Head bits**: `QuantizationConfig.head_bits`, the precision of a
   generator's output head, int8 by default when `bits` is 4 or 6. See
   [the output head](storage.md#the-output-head-of-a-language-model).

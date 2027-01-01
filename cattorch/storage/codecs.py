@@ -32,6 +32,21 @@ def encode_values(values, precision: Literal["float32", "float16"]) -> str:
     return _encode_bytes(_float_bytes(values, precision))
 
 
+def _uint_bytes(values, precision: Literal["uint8", "uint16", "uint24"]) -> bytes:
+    """Big-endian unsigned integers packed into 1, 2, or 3 bytes."""
+    width = {"uint8": 1, "uint16": 2, "uint24": 3}[precision]
+    array = np.asarray(values).reshape(-1)
+    if array.size and (array.dtype.kind not in "biuf" or array.min() < 0
+                       or array.max() >= 1 << (8 * width)
+                       or (array.dtype.kind == "f" and not np.equal(array, np.floor(array)).all())):
+        raise ValueError(f"values must be unsigned integers fitting {precision}")
+    if width == 1:
+        return array.astype(np.uint8).tobytes()
+    if width == 2:
+        return array.astype(">u2").tobytes()
+    return array.astype(">u4").view(np.uint8).reshape(-1, 4)[:, 1:4].tobytes()
+
+
 def _float_bytes(values, precision: Literal["float32", "float16"]) -> bytes:
     """Big-endian IEEE values, rounded to nearest even.
 
@@ -308,10 +323,11 @@ def _length_limited_huffman_lengths(
             if remaining <= slots:
                 return (depth * (prefix[-1] - prefix[assigned]), (remaining,))
             return None
-        best = None
+        best: tuple[int, tuple[int, ...]] | None = None
         for leaves in range(min(slots, remaining) + 1):
             after = remaining - leaves
             local = depth * (prefix[assigned + leaves] - prefix[assigned])
+            candidate: tuple[int, tuple[int, ...]]
             if after == 0:
                 candidate = (local, (leaves,))
             else:
@@ -418,7 +434,9 @@ class EncodedList:
     name: str
     payload_name: str
     payload: str
-    precision: Literal["float32", "float16", "int8", "int6", "int4"]
+    precision: Literal[
+        "float32", "float16", "uint8", "uint16", "uint24", "int8", "int6", "int4",
+    ]
     value_count: int | None = None
     group_size: int | None = None
     scale_list_name: str | None = None

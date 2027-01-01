@@ -1,0 +1,26 @@
+name: Extended correctness checks
+on:
+  schedule:
+    - cron: "25 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  generated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CATTORCH_TEST_PROFILE: extended
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install test dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
+      - name: Run generated cases and print reproduction blobs on failure
+        run: pytest -n auto -v tests/test_correctness_matrix.py tests/test_rewrite_properties.py tests/test_fusion_dataflow.py tests/test_storage_invariants_shared.py

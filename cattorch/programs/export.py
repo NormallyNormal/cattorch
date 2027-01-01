@@ -17,8 +17,8 @@ from cattorch.models.adapters import ModuleAdapter
 from cattorch.config.codegen import CodegenConfig
 from cattorch.errors import UnsupportedModelError
 from cattorch.config.export_options import validate_export_options
-from cattorch.models.fast import prepare_fast_model
-from cattorch.config.fast import FastConfig
+from cattorch.models.compression import prepare_compressed_model
+from cattorch.config.compression import CompressionConfig
 from cattorch.capture.runtime_axes import JointLengthError
 from cattorch.models.model_transforms import fold_eval_batch_norms
 from cattorch.compiler.input_checks import _checked_index_inputs, refuse_runtime_index_checks
@@ -41,6 +41,7 @@ from cattorch.sprite.layer_sharing import (
     NO_REPEATED_LAYERS, NO_REPEATED_LAYERS_IN_PROGRAM, layer_sharing_warning,
 )
 from cattorch.config.storage import StorageConfig, quantized_storage
+from cattorch.storage.decoders import SHARED_DECODER_PROCEDURES
 from cattorch.sprite.guards import (
     _BUSY, _EPOCH, _add_epoch_procedure, _epoch_current, _init_outcome, _overtaken,
     _stop_overtaken_decoding,
@@ -189,11 +190,46 @@ def _namespace_entry_procedures(sprite: dict, namespace: str) -> None:
         interface.entry_compute(namespace),
         interface.entry_init(namespace),
         interface.entry_prepare_for_save(namespace),
+        *SHARED_DECODER_PROCEDURES,
     }
     _rename_procedures(sprite, {
         old: interface.entry_internal(namespace, old)
         for old in procedure_codes(sprite) - protected
     })
+
+
+def _drop_duplicate_shared_procedures(combined: dict, sprite: dict) -> None:
+    """Drop shared decoder definitions in ``sprite`` that ``combined`` already defines."""
+    existing = procedure_codes(combined) & SHARED_DECODER_PROCEDURES
+    if not existing:
+        return
+    blocks = sprite.get("blocks", {})
+    roots = []
+    for identifier, block in list(blocks.items()):
+        if not isinstance(block, dict) or block.get("opcode") != "procedures_definition":
+            continue
+        custom = block.get("inputs", {}).get("custom_block")
+        if not isinstance(custom, list) or len(custom) < 2:
+            continue
+        prototype = blocks.get(custom[1], {})
+        proccode = prototype.get("mutation", {}).get("proccode") if isinstance(prototype, dict) else None
+        if proccode in existing:
+            roots.append(identifier)
+    pending = roots
+    while pending:
+        identifier = pending.pop()
+        block = blocks.pop(identifier, None)
+        if not isinstance(block, dict):
+            continue
+        following = block.get("next")
+        if isinstance(following, str):
+            pending.append(following)
+        for value in block.get("inputs", {}).values():
+            if not isinstance(value, list):
+                continue
+            for entry in value[1:3]:
+                if isinstance(entry, str):
+                    pending.append(entry)
 
 
 def _deduplicate_program_payloads(sprite: dict, payload_names: set[str]) -> None:
@@ -359,7 +395,7 @@ def _add_split_checks(sprite: dict, split_checks, layouts, name_of) -> dict:
                 body.append(if_(ok, items))
         sprite = add_warp_procedure(sprite, procedure, Program(
             f"program_split_check_{position}",
-            variables=(STATUS_VARIABLE, "_cattorch check index"), lists=shards, body=body,
+            variables=(STATUS_VARIABLE, "_cattorch check index", "_cattorch check value", "_cattorch check count"), lists=shards, body=body,
         ), x=2240, y=160 + 160 * position)
     return sprite
 
@@ -445,7 +481,9 @@ def _build_entry_wrapper(
         if split_checks is not None and capacity is not None and capacity > SCRATCH_LIST_LIMIT:
             # The list will be split: its shards are checked one by one, in
             # a procedure built once the program knows them.
-            procedure = f"_cattorch check {name}"
+            # A shared state can have different index bounds in each
+            # entry point. Give each check its own procedure.
+            procedure = f"_cattorch check {len(split_checks)} {name}"
             split_checks.append((procedure, name, display(name), length_options, kind))
             body.append(if_(ok, (call(procedure),)))
             continue
@@ -453,7 +491,7 @@ def _build_entry_wrapper(
         if kind is not None:
             items = interface.item_checks(display(name), *kind, lists=(name,))
             if items:
-                variables.add("_cattorch check index")
+                variables.update(("_cattorch check index", "_cattorch check value", "_cattorch check count"))
                 body.append(if_(ok, items))
 
     temporary_specs = result.outputs
@@ -488,29 +526,20 @@ def _build_entry_wrapper(
     for index, (binding, spec) in enumerate(zip(entrypoint.returns, temporary_specs)):
         temporary = _temporary_return(entrypoint.name, index)
         if isinstance(binding, Output):
-            shown = display(_input_list(entrypoint.name, binding.name))
             if spec.numel is None:
+                shown = display(_input_list(entrypoint.name, binding.name))
                 trailing = math.prod(extent for extent in spec.shape if isinstance(extent, int))
                 checks = interface.length_checks(
                     shown, width=trailing, min_items=0, max_items=spec.max_numel,
                     lists=(temporary,),
                 )
                 computation.append(if_(ok, checks))
-            else:
-                checks = interface.length_checks(shown, numel=spec.numel, lists=(temporary,))
-                computation.append(
-                    if_(eq(var(gate), 1), checks) if index in hidden else if_(ok, checks),
-                )
             continue
         state = states[binding.name]
         destination = _state_list(state.name)
         shown = display(destination)
         lists.add(destination)
-        if state.mode == "replace":
-            computation.append(if_(ok, interface.length_checks(
-                shown, numel=state.initial.numel(), lists=(temporary,),
-            )))
-        else:
+        if state.mode == "append":
             item_size = math.prod(state.initial.shape[1:])
             maximum = state.capacity * item_size
             computation.append(if_(ok, (
@@ -611,8 +640,7 @@ def transpile_program(
     sig_figs: int | None = None,
     *,
     name: str | None = None,
-    optimization="exact",
-    fast_config=None,
+    compression=None,
     storage=None,
     quantization=None,
     calibration_calls: tuple[ProgramCall, ...] | None = None,
@@ -705,7 +733,7 @@ def transpile_program(
         return renames.get(default, default)
 
     validate_export_options(
-        name=name, optimization=optimization, fast_config=fast_config,
+        name=name, compression=compression,
         storage=storage, quantization=quantization, codegen=codegen,
         sig_figs=sig_figs, adapters=adapters,
     )
@@ -752,9 +780,9 @@ def transpile_program(
     prepared_model = registry.adapt_model(
         model, state_names=frozenset(states), _copy=not _owned_model or dynamic_entries,
     )
-    config = fast_config or FastConfig()
-    if optimization == "fast":
-        prepared_model = prepare_fast_model(
+    config = compression or CompressionConfig()
+    if config.enabled:
+        prepared_model = prepare_compressed_model(
             prepared_model, config, methods=tuple(entry.method for entry in program.entrypoints),
         )
     prepared_model = fold_eval_batch_norms(
@@ -795,7 +823,6 @@ def transpile_program(
     # Why layer sharing skipped each entry point, when it was asked for.
     unshared_layers: dict[str, str | None] = {}
     fallbacks: Counter[str] = Counter()
-    approximations: Counter[str] = Counter()
     sharded_names: set[str] = set()
     interface_capacities: dict[str, int] = {}
     payload_names: set[str] = set()
@@ -819,7 +846,7 @@ def transpile_program(
         sub_codegen = replace(
             codegen,
             compact_internal_names=False,
-            compact_schema=False,
+            compact_schema=None,
             id_namespace=None,
         )
         hidden = frozenset(
@@ -834,8 +861,7 @@ def transpile_program(
                 wrapper,
                 tuple(arguments),
                 sig_figs,
-                optimization=optimization,
-                fast_config=fast_config,
+                compression=compression,
                 storage=resolved_storage,
                 quantization=quantization,
                 codegen=sub_codegen,
@@ -945,6 +971,8 @@ def transpile_program(
             interface_capacities[temporary] = capacity
         _rename_lists(sprite, interface_renames)
 
+        if combined is not None:
+            _drop_duplicate_shared_procedures(combined, sprite)
         combined = sprite if combined is None else _merge_sprite_targets(combined, sprite)
         wrapper_program, output_specs = _build_entry_wrapper(
             entrypoint, sub_result, program, ensure_states=any_filled,
@@ -1020,7 +1048,6 @@ def transpile_program(
         if codegen.layer_sharing:
             unshared_layers[entrypoint.name] = sub_result.unshared_layers
         fallbacks.update(dict(sub_result.fallback_operations))
-        approximations.update(dict(sub_result.approximate_operations))
         sharded_names.update(storage_names.get(name, name) for name in sub_result.sharded_lists)
         quantization_report = sub_result.quantization
 
@@ -1179,7 +1206,7 @@ def transpile_program(
         combined, lifecycle_variables | {
             STATUS_VARIABLE, *initialized_variables,
             # Each entry point's checks of its input items use one.
-            "_cattorch check index",
+            "_cattorch check index", "_cattorch check value", "_cattorch check count",
         },
     )
     if _hidden_outputs:
@@ -1363,13 +1390,13 @@ def transpile_program(
         broadcasts=broadcasts,
         quantization=quantization_report,
         fallback_operations=tuple(sorted(fallbacks.items())),
-        approximate_operations=tuple(sorted(approximations.items())),
+        size_breakdown=finalized.size_breakdown,
     )
     if _has_lengths(program):
         check_entry_lengths(
-            model, program, result, adapters=adapters, optimization=optimization,
+            model, program, result, adapters=adapters,
             storage=storage, quantization=quantization, sig_figs=sig_figs,
-            fast_config=fast_config, kernels=kernels,
+            compression=compression, kernels=kernels,
             gptq_reference=gptq_reference,
         )
     return result

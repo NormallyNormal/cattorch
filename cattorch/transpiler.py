@@ -5,7 +5,7 @@ import dataclasses
 import math
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import torch
 
@@ -35,8 +35,8 @@ from cattorch.kernels.api import (
 )
 from cattorch.kernels.registry import OperatorRegistry, default_registry
 from cattorch.models.adapters import ModuleAdapter
-from cattorch.models.fast import prepare_fast_model
-from cattorch.config.fast import FastConfig
+from cattorch.models.compression import prepare_compressed_model
+from cattorch.config.compression import CompressionConfig
 from cattorch.models.huggingface_recurrent import contains_recurrent_model
 from cattorch.models.markers import interface_from_markers, resolved_generation_method
 from cattorch.programs.export import transpile_program
@@ -60,8 +60,7 @@ def transpile(
     output_path: str | Path,
     *,
     name: str | None = None,
-    optimization: Literal["exact", "fast"] = "exact",
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     storage: StorageConfig | None = None,
     quantization: QuantizationConfig | None = None,
     calibration: Iterable[Any] | None = None,
@@ -94,11 +93,9 @@ def transpile(
         parent directories are created.
     name:
         Scratch sprite display name. Defaults to the output filename stem.
-    optimization:
-        ``"exact"`` (default) or ``"fast"``. Exact describes kernel semantics;
-        separately selected storage and weight transforms may still be lossy.
-    fast_config:
-        Approximation and weight-transform policy. Valid only in fast mode.
+    compression:
+        Optional export-time structured pruning and low-rank factorization
+        policy. Lossy.
     storage:
         Serialized static-tensor compression policy.
     quantization:
@@ -122,7 +119,7 @@ def transpile(
     kernels:
         Experimental ``cattorch.experimental.Kernel`` lowerings for this
         export. A kernel for an operation cattorch already lowers replaces the
-        built-in one; an approximate kernel applies only in fast mode.
+        built-in one.
     example_kwargs:
         Keyword arguments for the traced call of ``forward``, as a dict.
         Tensor values become inputs after the
@@ -149,16 +146,14 @@ def transpile(
 
     Notes
     -----
-    Operations without a fast implementation use the exact kernel. Unsupported
-    operations raise an error instead of silently changing the model's
-    behavior. Every warning is also emitted as a ``CattorchWarning``. See
-    ``docs/api-reference.md`` and ``docs/supported-models.md``.
+    Unsupported operations raise an error instead of silently changing the
+    model's behavior. Every warning is also emitted as a ``CattorchWarning``.
+    See ``docs/api-reference.md`` and ``docs/supported-models.md``.
     """
     validate_model_and_inputs(model, example_inputs)
     validate_export_options(
         name=name,
-        optimization=optimization,
-        fast_config=fast_config,
+        compression=compression,
         storage=storage,
         quantization=quantization,
         codegen=codegen,
@@ -169,15 +164,11 @@ def transpile(
     )
     adapters = tuple(adapters)
     kernels = validate_kernels(tuple(kernels))
-    kept = active_kernel_targets(
-        kernels,
-        fast=optimization == "fast",
-        config=fast_config or FastConfig(),
-    )
+    kept = active_kernel_targets(kernels)
     with (
         collect_warnings() as collected,
         keep_operations(kept),
-        warn_unused_kernels(kernels, fast=optimization == "fast"),
+        warn_unused_kernels(kernels),
     ):
         result = _transpile_any(
             model,
@@ -185,8 +176,7 @@ def transpile(
             output_path,
             sig_figs,
             name=name,
-            optimization=optimization,
-            fast_config=fast_config,
+            compression=compression,
             storage=storage,
             quantization=quantization,
             calibration=calibration,
@@ -278,9 +268,9 @@ def _transpile_dynamic(
         )
     check_lengths(
         model, flat, kwarg_names, spec, result, verify, example_kwargs,
-        optimization=options.get("optimization", "exact"), storage=options.get("storage"),
-        quantization=options.get("quantization"), sig_figs=sig_figs, adapters=adapters,
-        kernels=kernels, fast_config=options.get("fast_config"),
+        storage=options.get("storage"), quantization=options.get("quantization"),
+        sig_figs=sig_figs, adapters=adapters, kernels=kernels,
+        compression=options.get("compression"),
     )
     return result
 
@@ -296,8 +286,7 @@ def _transpile_any(
     sig_figs,
     *,
     name,
-    optimization,
-    fast_config,
+    compression,
     storage,
     quantization,
     calibration,
@@ -324,8 +313,7 @@ def _transpile_any(
             output_path,
             sig_figs,
             name=name,
-            optimization=optimization,
-            fast_config=fast_config,
+            compression=compression,
             storage=storage,
             quantization=quantization,
             calibration_calls=None if calibration is None else _program_calls(calibration),
@@ -351,8 +339,7 @@ def _transpile_any(
             output_path,
             sig_figs,
             name=name,
-            optimization=optimization,
-            fast_config=fast_config,
+            compression=compression,
             storage=storage,
             quantization=quantization,
             calibration_sequences=calibration,
@@ -366,8 +353,7 @@ def _transpile_any(
             output_path,
             sig_figs,
             name=name,
-            optimization=optimization,
-            fast_config=fast_config,
+            compression=compression,
             storage=storage,
             quantization=quantization,
             calibration_sequences=calibration,
@@ -384,8 +370,7 @@ def _transpile_any(
             sig_figs,
             dynamic,
             name=name,
-            optimization=optimization,
-            fast_config=fast_config,
+            compression=compression,
             storage=storage,
             quantization=quantization,
             calibration_inputs=calibration_inputs,
@@ -400,8 +385,7 @@ def _transpile_any(
         output_path,
         sig_figs,
         name=name,
-        optimization=optimization,
-        fast_config=fast_config,
+        compression=compression,
         generation=None,
         storage=storage,
         quantization=quantization,
@@ -419,8 +403,7 @@ def _transpile_automatic_generation(
     sig_figs: int | None,
     *,
     name: str | None,
-    optimization: Literal["exact", "fast"],
-    fast_config: FastConfig | None,
+    compression: CompressionConfig | None,
     storage: StorageConfig | None,
     quantization: QuantizationConfig | None,
     calibration_sequences: Iterable[torch.Tensor | tuple[torch.Tensor, ...]] | None,
@@ -429,13 +412,13 @@ def _transpile_automatic_generation(
 ) -> GenerationResult:
     """Export a stateless ``forward(tokens)`` model as a cached decoder.
 
-    The model is prepared exactly like an ordinary export (adapters, fast
-    transforms, batch-norm folding, quantization), so quantization still sees
+    The model is prepared exactly like an ordinary export (adapters,
+    compression, batch-norm folding, quantization), so quantization still sees
     the parameters. ``build_generation_step`` then derives the one-token step
     module whose attention reads and writes per-layer K/V caches, and the
     step is lowered through the generation machinery.
     """
-    config = fast_config or FastConfig()
+    config = compression or CompressionConfig()
     storage = storage or StorageConfig()
     codegen = codegen or CodegenConfig()
     max_context = program.max_context
@@ -451,8 +434,8 @@ def _transpile_automatic_generation(
     module = method_leaves(model, program.method)
     # A copy made above is this export's own; adapt it in place.
     prepared = registry.adapt_model(module, _copy=not owned)
-    if optimization == "fast":
-        prepared = prepare_fast_model(prepared, config)
+    if config.enabled:
+        prepared = prepare_compressed_model(prepared, config)
     prepared = fold_eval_batch_norms(prepared)
     report = None
     try:
@@ -489,8 +472,7 @@ def _transpile_automatic_generation(
     )
     options = dict(
         name=name,
-        optimization=optimization,
-        fast_config=fast_config,
+        compression=compression,
         generation=spec,
         storage=storage,
         quantization=quantization,
@@ -541,8 +523,7 @@ def _transpile(
     sig_figs: int | None = None,
     *,
     name: str | None = None,
-    optimization: Literal["exact", "fast"] = "exact",
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     generation: _GenerationSpec | None = None,
     storage: StorageConfig | None = None,
     quantization: QuantizationConfig | None = None,
@@ -579,8 +560,7 @@ def _transpile(
         model,
         example_inputs,
         sig_figs,
-        optimization=optimization,
-        fast_config=fast_config,
+        compression=compression,
         generation=generation,
         storage=storage,
         quantization=quantization,

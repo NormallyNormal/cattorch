@@ -52,21 +52,16 @@ class Operation:
         *,
         name: str | None = None,
         validator: Callable | None = None,
-        approximate: bool = False,
     ):
         """Attach a Scratch lowering; usable as ``@operation.kernel``.
 
         An attached kernel is used whenever the operation is exported, so
-        ``transpile`` needs no ``kernels=`` argument for it. An approximate
-        one applies only in fast mode; exact exports then trace the eager
-        function instead. Returns the ``Kernel``.
+        ``transpile`` needs no ``kernels=`` argument for it. Returns the ``Kernel``.
         """
         def attach(emit: Callable) -> Kernel:
             from cattorch.kernels.registry import default_registry
 
-            kernel = Kernel(
-                self.operator, emit, name=name, validator=validator, approximate=approximate,
-            )
+            kernel = Kernel(self.operator, emit, name=name, validator=validator)
             self.kernels.append(kernel)
             default_registry().register_kernel(kernel)
             return kernel
@@ -147,16 +142,16 @@ def op(function: Callable | None = None, *, name: str | None = None, fake: Calla
     return declare if function is None else declare(function)
 
 
-def declared_without_kernel(fast_kernels: frozenset[str]):
+def declared_without_kernel(kept_targets: frozenset[str]):
     """Declared operations to trace through their eager function.
 
-    These are the ones without an exact kernel in the default registry and
-    without a kernel active for this export (``fast_kernels``).
+    These are the ones without a kernel in the default registry and
+    without a kernel active for this export (``kept_targets``).
     """
     from cattorch.kernels.registry import default_registry
 
     registry = default_registry()
     for operator, operation in DECLARED.items():
         rule = registry.operation(str(operator))
-        if (rule is None or rule.exact_kernel is None) and str(operator) not in fast_kernels:
+        if (rule is None or rule.kernel is None) and str(operator) not in kept_targets:
             yield operator, operation

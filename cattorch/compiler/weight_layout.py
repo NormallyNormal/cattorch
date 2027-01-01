@@ -103,12 +103,15 @@ class _WeightLayout:
         # id(weight) -> (weak reference to it, its storage list cap).
         self._shard_limits: dict[int, tuple[weakref.ref, int]] = {}
         self._tied_weights, self._grouped_tied_weights = self._find_tied_weights()
+        # (tensor_identity, interleaved) -> (shard list names, row counts)
+        self._shared_row_shards: dict[tuple[tuple, bool], tuple[list[str], tuple[int, ...]]] = {}
+        # Tied table list names already split into row shards by embedding_weight.
+        self._sharded_tied_tables: set[str] = set()
 
     def _row_shard_limit(self, weight: torch.Tensor) -> int:
         """The most values in each row shard of an output-major ``weight``.
 
-        Storage caps each physical list by its encoded size, which is below
-        Scratch's list limit for a weight it keeps in float16 or float32.
+        Quantized storage caps each physical list by its scale stream size.
         Every weight is cut to that cap, at whole rows: a list the generic
         sharder split instead would end mid-row, and the kernel would read
         each weight as a sum over every shard, in its innermost loop. A
@@ -194,25 +197,24 @@ class _WeightLayout:
         """
 
         graph = self.graph
-        registry, fast, config = graph.registry, graph.fast, graph.fast_config
-        linear = registry.kernel("aten.linear.default", fast=fast, config=config)
-        embedding = registry.kernel("aten.embedding.default", fast=fast, config=config)
+        registry, compression = graph.registry, graph.compression
+        linear = registry.kernel("aten.linear.default")
+        embedding = registry.kernel("aten.embedding.default")
         interleaving = (
             # Weight pruning owns the Linear's layout.
-            not (fast and config.layers.enabled)
+            not compression.layers.enabled
             and getattr(linear, "kernel", None) is LINEAR_KERNEL
-            and embedding
-            is default_registry().kernel(
-                "aten.embedding.default",
-                fast=fast,
-                config=config,
-            )
+            and embedding is default_registry().kernel("aten.embedding.default")
         )
 
         def interleavable(tensor):
             shards = self._row_shards(tensor)
             return shards is not None and shards.grouped
 
+        plain = {
+            member.name for record in graph.fusion_records if not record.grouped_linear
+            for member in record.covered if str(member.target) == "aten.linear.default"
+        }
         readers: dict[tuple, set[str]] = {}
         tensors: dict[tuple, torch.Tensor] = {}
         for node in graph.nodes:
@@ -232,7 +234,7 @@ class _WeightLayout:
                     if target == "aten.embedding.default" and position == 0:
                         kind = "embedding"
                     elif target == "aten.linear.default" and position == 1:
-                        kind = "linear"
+                        kind = "other" if node.name in plain else "linear"
                     else:
                         kind = "other"
                     identity = _tensor_identity(tensor)
@@ -277,7 +279,7 @@ class _WeightLayout:
         weight = self.graph.resolve_weight(node.args[1].name)
         if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
             return input_lists, (), False
-        if self.graph.fast and self.graph.fast_config.layers.enabled:
+        if self.graph.compression.layers.enabled:
             # Structured pruning owns this weight's layout and sparse metadata;
             # low-rank replacement may also rewrite the surrounding graph.
             return input_lists, (), False
@@ -294,6 +296,10 @@ class _WeightLayout:
         oversized = rows_per_shard < columns
         if not grouped and not oversized:
             return input_lists, (), False
+
+        if table is not None and tied and (identity, grouped) in self._shared_row_shards:
+            names, row_counts = self._shared_row_shards[(identity, grouped)]
+            return [input_lists[0], *names, *input_lists[2:]], row_counts, grouped
 
         interleaved_table = tied and grouped and identity in self._grouped_tied_weights
         if interleaved_table and not oversized:
@@ -332,6 +338,7 @@ class _WeightLayout:
             # Plain row shards: the table itself, sharded at their boundaries.
             self.statics.shard_alignments[table] = inner
             self.statics.tied_aliases[table] = tuple(names)
+            self._shared_row_shards[(identity, grouped)] = (names, tuple(row_counts))
         elif tied:
             self.statics.tied_copies[table] = (
                 "a Linear reads it in four-row groups, and another operation "
@@ -339,15 +346,107 @@ class _WeightLayout:
             )
         return [input_lists[0], *names, *input_lists[2:]], tuple(row_counts), grouped
 
-    def paired_linear_weights(self, node, gate, value, input_lists):
-        """Lay out the two weights of a paired SwiGLU's ``gate`` and ``value`` Linears.
+    def embedding_weight(self, node, input_lists):
+        """Cut an oversized embedding table into whole-row shards so lookup
+        selects one physical shard per token instead of summing every shard.
 
-        ``input_lists`` is the input, the gate's weight and bias, the value's
-        weight and bias. Returns the lists in the kernel's order (the input,
-        each shard's gate and value weights, then both biases) and the rows
-        in each shard: none when the weights are read whole through the
-        generic sharder, one count when they fit a list each.
+        When the table is tied to a Linear output head with the same row
+        layout, the shards are cached in ``_shared_row_shards`` so
+        ``linear_weight`` reuses the exact same lists.
         """
+        weight = self.graph.resolve_weight(node.args[0].name)
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+            return input_lists, (), False
+        table = input_lists[0] if input_lists[0].startswith("W_") else None
+        if table is None:
+            return input_lists, (), False
+        columns, inner = weight.shape
+        identity = _tensor_identity(weight)
+        interleaved = identity in self._grouped_tied_weights
+        if interleaved:
+            plan = self._row_shards(weight)
+            if plan is None or plan[1] >= columns:
+                return input_lists, (), True
+            rows_per_shard = plan[1]
+        else:
+            rows_per_shard = self._row_shard_limit(weight) // inner
+            if rows_per_shard < 1 or rows_per_shard >= columns:
+                return input_lists, (), False
+
+        cached = self._shared_row_shards.get((identity, interleaved))
+        if cached is not None:
+            names, row_counts = cached
+            return [*names, *input_lists[1:2]], row_counts, interleaved
+
+        shards = self._store_row_shards(
+            weight,
+            rows_per_shard,
+            interleaved=interleaved,
+            key=lambda index: f"emb_{node.name}_weight_{index}",
+        )
+        names = [name for name, _ in shards]
+        row_counts = tuple(tensor.shape[0] for _, tensor in shards)
+        self._shared_row_shards[(identity, interleaved)] = (names, row_counts)
+        if identity in self._tied_weights:
+            self._sharded_tied_tables.add(table)
+        return [*names, *input_lists[1:2]], row_counts, interleaved
+
+    def _store_paired_swiglu_weights(
+        self,
+        node,
+        source: str,
+        gate_weight: torch.Tensor,
+        value_weight: torch.Tensor,
+        gate_bias: str,
+        value_bias: str,
+        *,
+        gate_source_numel: int | None = None,
+        value_source_numel: int | None = None,
+        whole_lists: tuple[str, str] | None = None,
+    ):
+        hidden, inner = gate_weight.shape
+        limit = self._row_shard_limit(gate_weight)
+        rows_per_shard = limit // inner
+        if rows_per_shard >= 4:
+            rows_per_shard -= rows_per_shard % 4
+
+        def store_pair(gate_slice: torch.Tensor, value_slice: torch.Tensor, suffix: str = ""):
+            gate_key = f"swiglu_{node.name}_gate_weight{suffix}"
+            value_key = f"swiglu_{node.name}_value_weight{suffix}"
+            self.statics.lists[gate_key] = gate_slice
+            self.statics.lists[value_key] = value_slice
+            if gate_source_numel is not None:
+                self.statics.source_numels[gate_key] = gate_source_numel
+            if value_source_numel is not None:
+                self.statics.source_numels[value_key] = value_source_numel
+            return f"W_{gate_key}", f"W_{value_key}"
+
+        if rows_per_shard < 1:
+            if whole_lists is not None:
+                return [source, whole_lists[0], whole_lists[1], gate_bias, value_bias], ()
+            gate_name, value_name = store_pair(gate_weight, value_weight)
+            return [source, gate_name, value_name, gate_bias, value_bias], ()
+        if gate_weight.numel() <= limit:
+            if whole_lists is not None:
+                return [source, whole_lists[0], whole_lists[1], gate_bias, value_bias], (hidden,)
+            gate_name, value_name = store_pair(gate_weight, value_weight)
+            return [source, gate_name, value_name, gate_bias, value_bias], (hidden,)
+
+        names: list[str] = []
+        row_counts: list[int] = []
+        for index, start in enumerate(range(0, hidden, rows_per_shard), 1):
+            end = min(hidden, start + rows_per_shard)
+            gate_name, value_name = store_pair(
+                gate_weight[start:end].detach().clone(),
+                value_weight[start:end].detach().clone(),
+                f"_{index}",
+            )
+            names.extend((gate_name, value_name))
+            row_counts.append(end - start)
+        return [source, *names, gate_bias, value_bias], tuple(row_counts)
+
+    def paired_linear_weights(self, node, gate, value, input_lists):
+        """Lay out the two weights of a paired SwiGLU's ``gate`` and ``value`` Linears."""
         source, gate_list, gate_bias, value_list, value_bias = input_lists
         whole = [source, gate_list, value_list, gate_bias, value_bias]
         gate_weight = self.graph.resolve_weight(gate.args[1].name)
@@ -359,31 +458,54 @@ class _WeightLayout:
             or gate_weight.shape != value_weight.shape
         ):
             return whole, ()
-        hidden, inner = gate_weight.shape
-        # Cut at whole rows within what one stored list holds, as Linear
-        # weights are, so no list the generic sharder splits ends mid-row.
-        limit = self._row_shard_limit(gate_weight)
-        rows_per_shard = limit // inner
-        if rows_per_shard >= 4:
-            rows_per_shard -= rows_per_shard % 4
-        if rows_per_shard < 1:
-            return whole, ()
-        if gate_weight.numel() <= limit:
-            return whole, (hidden,)
+        return self._store_paired_swiglu_weights(
+            node,
+            source,
+            gate_weight,
+            value_weight,
+            gate_bias,
+            value_bias,
+            gate_source_numel=gate_weight.numel(),
+            value_source_numel=value_weight.numel(),
+            whole_lists=(gate_list, value_list),
+        )
 
-        names = []
-        row_counts = []
-        for index, start in enumerate(range(0, hidden, rows_per_shard), 1):
-            end = min(hidden, start + rows_per_shard)
-            gate_key = f"swiglu_{node.name}_gate_weight_{index}"
-            value_key = f"swiglu_{node.name}_value_weight_{index}"
-            self.statics.lists[gate_key] = gate_weight[start:end].detach().clone()
-            self.statics.lists[value_key] = value_weight[start:end].detach().clone()
-            self.statics.source_numels[gate_key] = gate_weight.numel()
-            self.statics.source_numels[value_key] = value_weight.numel()
-            names.extend((f"W_{gate_key}", f"W_{value_key}"))
-            row_counts.append(end - start)
-        return [source, *names, gate_bias, value_bias], tuple(row_counts)
+    def packed_linear_swiglu_weights(
+        self,
+        node,
+        packed_weight: torch.Tensor,
+        packed_bias: torch.Tensor | None,
+        source: str,
+        *,
+        gate_first: bool,
+    ):
+        """Split a packed ``[2 * hidden, inner]`` gate+up Linear for ``PAIRED_LINEAR_SWIGLU_KERNEL``."""
+        hidden = packed_weight.shape[0] // 2
+        first_w = packed_weight[:hidden].detach().clone()
+        second_w = packed_weight[hidden:].detach().clone()
+        gate_weight, value_weight = (first_w, second_w) if gate_first else (second_w, first_w)
+        if packed_bias is not None:
+            first_b = packed_bias[:hidden].detach().clone()
+            second_b = packed_bias[hidden:].detach().clone()
+            gate_bias_t, value_bias_t = (first_b, second_b) if gate_first else (second_b, first_b)
+            gate_bias_key = f"swiglu_{node.name}_gate_bias"
+            value_bias_key = f"swiglu_{node.name}_value_bias"
+            self.statics.lists[gate_bias_key] = gate_bias_t
+            self.statics.lists[value_bias_key] = value_bias_t
+            gate_bias = f"W_{gate_bias_key}"
+            value_bias = f"W_{value_bias_key}"
+        else:
+            gate_bias, value_bias = "_none", "_none"
+        return self._store_paired_swiglu_weights(
+            node,
+            source,
+            gate_weight,
+            value_weight,
+            gate_bias,
+            value_bias,
+            gate_source_numel=packed_weight.numel(),
+            value_source_numel=packed_weight.numel(),
+        )
 
     def matmul_weight(self, node, rhs: torch.Tensor):
         """Store a matmul's static right-hand matrix ``rhs`` as output-major

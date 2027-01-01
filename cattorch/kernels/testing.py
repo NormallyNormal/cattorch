@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
-import tempfile
 import warnings
 from pathlib import Path
-from typing import Literal
+
+from cattorch.scratch.finalize import capture_sprite_in_memory
+from cattorch.verify import use_in_memory_sprite
 
 import torch
 from torch.utils import _pytree as pytree
@@ -46,8 +47,7 @@ def check_kernel(
     or ``(args, kwargs)`` pairs, such as ``(torch.randn(2, 3),)`` or
     ``((torch.randn(4), 2), {"dim": 0})``. Tensor arguments become Scratch
     inputs, except the ones named in ``static`` (schema argument names, such
-    as ``"weight"``), which are stored in the sprite as weights. An
-    approximate kernel is checked in fast mode.
+    as ``"weight"``), which are stored in the sprite as weights.
 
     Raises ``AssertionError`` naming the first sample that doesn't match, or
     whose export didn't run the kernel. Returns each sample's ``verify``
@@ -64,7 +64,6 @@ def check_kernel(
         if operator is None:
             raise ValueError(f"can't call kernel target {kernel.target_name!r}")
     names = [argument.name for argument in operator._schema.arguments]
-    optimization: Literal["exact", "fast"] = "fast" if kernel.approximate else "exact"
     emitted = []
 
     def emit(context):
@@ -74,26 +73,26 @@ def check_kernel(
     # The same kernel, recording that the export used it.
     probe = dataclasses.replace(kernel, emit=emit)
     results = []
-    with tempfile.TemporaryDirectory() as directory:
-        for index, sample in enumerate(samples):
-            args, kwargs = _split(sample)
-            model, inputs = _module(operator, args, kwargs, names, static)
-            path = Path(directory) / f"sample_{index}"
-            emitted.clear()
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                result = transpile(
-                    model, inputs, path, optimization=optimization, kernels=(probe,),
-                )
-            if not emitted:
-                raise AssertionError(
-                    f"sample {index}: the export did not use the kernel for "
-                    f"{kernel.target_name}; check that the sample calls it"
-                )
+    for index, sample in enumerate(samples):
+        args, kwargs = _split(sample)
+        model, inputs = _module(operator, args, kwargs, names, static)
+        emitted.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with capture_sprite_in_memory() as captured:
+                result = transpile(model, inputs, Path(f"sample_{index}"), kernels=(probe,))
+        if not emitted:
+            raise AssertionError(
+                f"sample {index}: the export did not use the kernel for "
+                f"{kernel.target_name}; check that the sample calls it"
+            )
+        sprite = captured[-1].sprite
+        assert sprite is not None
+        with use_in_memory_sprite(sprite):
             report = verify(model, inputs, result, atol=atol, rtol=rtol)
-            if not report.passed:
-                raise AssertionError(f"sample {index} doesn't match PyTorch: {report}")
-            results.append(report)
+        if not report.passed:
+            raise AssertionError(f"sample {index} doesn't match PyTorch: {report}")
+        results.append(report)
     if not results:
         raise ValueError("check_kernel needs at least one sample")
     return results

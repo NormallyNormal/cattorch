@@ -171,9 +171,9 @@ the output head, run only for the last prompt token; state updates run for
 every token. The logits and states after prefill are the same either way. Set
 it to `False` only for debugging or measurement.
 
-## Quantization and fast mode
+## Quantization and compression
 
-`QuantizationConfig`, `optimization="fast"`, `adapters` and the
+`QuantizationConfig`, `CompressionConfig`, `adapters` and the
 [storage options](storage.md) work as for any export. GPTQ takes
 `calibration=` as `[1, length]` token tensors. Calibration runs the step
 over each sequence token by token and resets the states between sequences.
@@ -181,11 +181,9 @@ With `bits=4` or `bits=6`, the output head is stored in int8 unless
 `QuantizationConfig.head_bits` or an override says otherwise; see
 [the output head](storage.md#the-output-head-of-a-language-model).
 
-An int8 Mamba-2 stays within 4% of the largest logit in the tests. Fast mode
-approximates GELU, LayerNorm and softmax in the step as it does anywhere else,
-and `GenerationResult.approximate_operations` lists what it approximated;
+An int8 Mamba-2 stays within 4% of the largest logit in the tests.
 `fallback_operations` lists operations that ran as decompositions. See
-[optimization modes](optimization.md).
+[model optimization and compression](optimization.md).
 
 ## Scratch interface
 

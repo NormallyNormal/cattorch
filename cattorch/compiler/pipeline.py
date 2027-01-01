@@ -7,7 +7,7 @@ import math
 import re
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal
+from typing import Any, Callable, Iterable
 
 import torch
 
@@ -28,14 +28,15 @@ from cattorch.config.quantization import (
 )
 from cattorch.interface import PROJECT_OUTPUT, input_name, is_public_data, output_name
 from cattorch.kernels.registry import OperatorRegistry, default_registry
-from cattorch.models.fast import prepare_fast_model
-from cattorch.config.fast import FastConfig
+from cattorch.models.compression import prepare_compressed_model
+from cattorch.config.compression import CompressionConfig
 from cattorch.results import (
     TensorSpec, TranspileResult, _tensor_spec as boundary_spec, fallback_warning,
 )
 from cattorch.scratch.dsl import unroll_factor_limit
 from cattorch.scratch.finalize import finalize_sprite
 from cattorch.scratch.ids import uniquify_data_ids
+from cattorch.scratch import sharding as _sharding
 from cattorch.scratch.sharding import ListLayout, shard_sprite_lists
 from cattorch.scratch.symbols import (
     rename_lists as _rename_lists, rename_procedure as _rename_procedure,
@@ -51,8 +52,8 @@ from cattorch.sprite.hidden_prefill import (
     _LAYER_TAIL, _gate_hidden_outputs, _guard_hidden_layer_tail, _shared_layer_attention,
 )
 from cattorch.sprite.layer_sharing import (
-    SHARED_LAYER_PROCEDURE, _bank_generation_caches, _graph_layer, _layers_can_share_caches,
-    _share_repeated_transformer_layers, layer_sharing_warning,
+    _bank_generation_caches, _graph_layer, _layers_can_share_caches,
+    _share_repeated_transformer_layers, is_shared_layer_procedure, layer_sharing_warning,
 )
 from cattorch.sprite.procedures import (
     merge_lists_by_name, merge_variables_by_name, remove_canvas_calls,
@@ -102,15 +103,26 @@ def _size_numbered_private_lists(sprite: dict, sizes: dict[str, int]) -> None:
             sizes[name] = max(sizes.get(name, 0), sizes[base])
 
 
-def _select_unroll_factor(
+# Empirical JSON bytes per Scratch block (measured ~174-178 bytes/block).
+_ESTIMATED_BYTES_PER_BLOCK = 180
+
+
+def _select_unroll_plan(
     model: torch.nn.Module,
     storage: StorageConfig,
     codegen: CodegenConfig,
-) -> int:
+) -> tuple[int, int | None]:
+    """Return ``(factor_limit, unroll_budget_blocks)``.
+
+    When ``target_json_bytes`` gives a tight-to-medium budget, returns a
+    per-model block budget so ``select_unroll_factors`` allocates unrolling
+    to the highest-priority ``StaticUnrolledRepeat`` nodes first instead of
+    applying one flat global cap to every kernel.
+    """
     if codegen.unrolling == "compact":
-        return 1
+        return 1, None
     if codegen.unrolling == "speed" or codegen.target_json_bytes is None:
-        return 8
+        return 8, None
 
     seen = set()
     effective_ndims = expert_bank_effective_ndims(model)
@@ -153,12 +165,27 @@ def _select_unroll_factor(
     # floor. Spend remaining JSON budget on reducing hot-loop dispatch.
     available = codegen.target_json_bytes - int(payload_chars) - 650_000
     if available >= 1_500_000:
-        return 8
+        return 8, None
+    if available <= 0:
+        return 1, None
+    budget_blocks = max(0, available // _ESTIMATED_BYTES_PER_BLOCK)
+    # Keep imperative (non-StaticUnrolledRepeat) batching bounded to the budget.
     if available >= 750_000:
-        return 4
-    if available >= 350_000:
-        return 2
-    return 1
+        limit = 4
+    elif available >= 250_000:
+        limit = 2
+    else:
+        limit = 1
+    return limit, budget_blocks
+
+
+def _select_unroll_factor(
+    model: torch.nn.Module,
+    storage: StorageConfig,
+    codegen: CodegenConfig,
+) -> int:
+    limit, _budget = _select_unroll_plan(model, storage, codegen)
+    return limit
 
 
 @dataclasses.dataclass(frozen=True)
@@ -203,7 +230,6 @@ class _CompiledSprite:
     warnings: tuple[str, ...]
     quantization: QuantizationReport | None
     fallback_operations: tuple[tuple[str, int], ...]
-    approximate_operations: tuple[tuple[str, int], ...]
     interface_sizes: dict[str, int] = dataclasses.field(default_factory=dict)
     item_kinds: dict[int, tuple[str | None, tuple[int, int] | None]] = dataclasses.field(
         default_factory=dict,
@@ -216,8 +242,7 @@ def _compile_sprite(
     example_inputs: torch.Tensor | tuple[torch.Tensor, ...],
     sig_figs: int | None = None,
     *,
-    optimization: Literal["exact", "fast"] = "exact",
-    fast_config: FastConfig | None = None,
+    compression: CompressionConfig | None = None,
     generation: _GenerationSpec | None = None,
     storage: StorageConfig | None = None,
     quantization: QuantizationConfig | None = None,
@@ -254,7 +279,7 @@ def _compile_sprite(
                 "values (such as an LSTM's (hidden, cell) state) through a "
                 "wrapper that takes them as separate tensors"
             )
-    config = fast_config or FastConfig()
+    config = compression or CompressionConfig()
     storage = storage or StorageConfig()
     codegen = codegen or CodegenConfig()
     registry = registry or default_registry().clone()
@@ -271,8 +296,8 @@ def _compile_sprite(
         )
     if not prepared_model:
         model = registry.adapt_model(model)
-        if optimization == "fast":
-            model = prepare_fast_model(model, config)
+        if config.enabled:
+            model = prepare_compressed_model(model, config)
         model = fold_eval_batch_norms(model)
         if quantization is not None:
             quantization_report = quantize_model(
@@ -293,8 +318,7 @@ def _compile_sprite(
     graph = _prepare_graph(
         model,
         example_inputs,
-        optimization=optimization,
-        fast_config=config,
+        compression=config,
         generation=generation,
         _registry=registry,
         dynamic_inputs=dynamic_inputs,
@@ -309,7 +333,7 @@ def _compile_sprite(
                 "numbered from `blocks.0`, so their K/V caches can't be shared"
             )
             log.info("Banked generation caches skipped: %s", cache_reason)
-        elif _bank_generation_caches(graph):
+        elif _bank_generation_caches(graph, max_context=generation.max_context):
             log.info(
                 "Banked %s generation cache layers for structural sharing",
                 graph.generation.cache_layers,
@@ -319,14 +343,20 @@ def _compile_sprite(
             log.info("Banked generation caches skipped: %s", cache_reason)
 
     # 2. Compile graph nodes into Scratch blocks
-    compiler = _Compiler(graph, storage=storage)
+    selected_unroll, unroll_budget_blocks = _select_unroll_plan(model, storage, codegen)
+    compiler = _Compiler(
+        graph,
+        storage=storage,
+        unroll_budget_blocks=unroll_budget_blocks,
+        unroll_max_factor=selected_unroll,
+    )
     static_sources = (
         _StaticSourceRecorder(compiler) if quantization_report is not None else None
     )
-    selected_unroll = _select_unroll_factor(model, storage, codegen)
     log.info(
-        "Code generation unroll cap: %s (%s mode)",
+        "Code generation unroll cap: %s (budget_blocks=%s, %s mode)",
         selected_unroll,
+        unroll_budget_blocks,
         codegen.unrolling,
     )
     with unroll_factor_limit(selected_unroll):
@@ -459,6 +489,8 @@ def _compile_sprite(
     cache_names = set(graph.generation.score_caches.values()) | set(
         graph.generation.value_caches.values()
     )
+    for shards in graph.generation.cache_shard_names.values():
+        cache_names.update(shards)
     merge_lists_by_name(sprite, cache_names)
     _merge_duplicate_lists(sprite)
     _wrap_optimized_lifecycle(sprite)
@@ -473,12 +505,8 @@ def _compile_sprite(
             root_names = [name for name, _ in root_entries]
             hidden_attention = graph.generation.hidden_prefill_attention
             if graph.generation.banked_caches:
-                # The shared layer is layer zero's code, gated by the layer
-                # tail variable the calls set.
-                _guard_hidden_layer_tail(
-                    sprite, graph, compiler.emitted_roots, _shared_layer_attention(graph),
-                )
-                # After the layers, only the logits remain.
+                # Guard the representative of the last layer (whose code stays
+                # in sprite["blocks"]), gated by the layer tail variable.
                 by_name = {node.name: node for node in graph.nodes}
                 last_layer = max(
                     position
@@ -487,6 +515,43 @@ def _compile_sprite(
                 )
                 if last_layer + 1 >= len(root_entries):
                     raise ValueError("hidden prefill requires a compiled output projection")
+                target_attention = hidden_attention or _shared_layer_attention(graph)
+                target_position = root_names.index(target_attention)
+                target_layer = (
+                    _graph_layer(by_name[target_attention])
+                    if target_attention in by_name else None
+                )
+                following = (
+                    root_entries[target_position + 1][1]
+                    if target_position + 1 < len(root_entries)
+                    and (
+                        target_layer is None
+                        or (
+                            root_names[target_position + 1] in by_name
+                            and _graph_layer(by_name[root_names[target_position + 1]]) == target_layer
+                        )
+                    )
+                    else None
+                )
+                end_block = root_entries[last_layer + 1][1]
+                stop = None
+                if following is not None and following != end_block and following in sprite["blocks"]:
+                    cursor = following
+                    blocks = sprite["blocks"]
+                    while cursor is not None and cursor != end_block:
+                        cursor = blocks[cursor].get("next")
+                    if cursor == end_block:
+                        stop = end_block
+                # Only pass a tail root that belongs to target_attention's layer.
+                tail_roots = (
+                    compiler.emitted_roots
+                    if following is not None or target_position + 1 >= len(root_entries)
+                    else compiler.emitted_roots[:target_position + 1]
+                )
+                _guard_hidden_layer_tail(
+                    sprite, graph, tail_roots, target_attention, stop=stop,
+                )
+                # After the layers, only the logits remain.
                 _gate_chain(
                     sprite,
                     root_entries[last_layer + 1][1],
@@ -508,10 +573,12 @@ def _compile_sprite(
                 _gate_chain(sprite, compiler.emitted_roots[-1][1])
         first_cache = graph.generation.first_cache
         assert first_cache is not None
+        first_cache_shards = graph.generation.cache_shard_names.get(first_cache[0], ())
         sprite = _wrap_generation_lifecycle(
             sprite,
             cache_names=sorted(cache_names),
             first_cache=first_cache,
+            first_cache_shards=first_cache_shards,
             max_context=generation.max_context,
             hidden_prefill=generation.hidden_prefill,
             top_k=generation.top_k,
@@ -578,7 +645,7 @@ def _compile_sprite(
     tied_copies.update(
         (table, reason)
         for table, reason in compiler.statics.tied_copies.items()
-        if table in layouts
+        if table in layouts or table in compiler.weights._sharded_tied_tables
     )
     # Storage records what it stores of each list as it stores it.
     stored_lists: dict[str, StoredList] = {}
@@ -719,16 +786,39 @@ def _compile_sprite(
         + (
             (layer_sharing_warning(unshared_layers),)
             if unshared_layers is not None and not entry_point else ()
-        ),
+        )
+        + _banked_cache_sharding_warning(graph, generation),
         quantization=quantization_report,
         fallback_operations=graph.fallbacks(),
-        approximate_operations=tuple(sorted(compiler.approximate.items())),
         interface_sizes=(
             {name: layouts[name].logical_size for name in deferred_names if name in layouts}
             if entry_point else {}
         ),
         item_kinds=_kinds_of_items(graph, flat_inputs) if entry_point else {},
         unshared_layers=unshared_layers,
+    )
+
+
+def _banked_cache_sharding_warning(graph: _GraphInfo, generation: _GenerationSpec | None) -> tuple[str, ...]:
+    """Warn when banking K/V caches leaves even a single token row wider than 200k."""
+    gen = graph.generation
+    if generation is None or gen is None or not gen.banked_caches:
+        return ()
+    if gen.cache_tokens_per_shard > 0:
+        return ()
+    limit = _sharding.SCRATCH_LIST_LIMIT
+    bank_width = max(gen.cache_widths.values(), default=0)
+    layer_width = gen.cache_layer_width
+    bank_items = bank_width * generation.max_context
+    layer_items = layer_width * generation.max_context
+    if bank_items <= limit or layer_items > limit:
+        return ()
+    shards = (bank_items + limit - 1) // limit
+    return (
+        f"layer_sharing=True banked K/V caches into {bank_items:,} items per "
+        f"cache ({shards} shards), and a single token's banked row exceeds {limit:,} "
+        "items so attention reads fall back to multi-shard sums; turn off layer_sharing "
+        "if decode speed matters more than size",
     )
 
 
@@ -756,7 +846,7 @@ def _check_compiled_plan(sprite: dict, compiler, *, shared: bool) -> None:
             if (
                 blocks[top].get("opcode") == "procedures_definition"
                 and isinstance(prototype, dict)
-                and prototype.get("mutation", {}).get("proccode") == SHARED_LAYER_PROCEDURE
+                and is_shared_layer_procedure(prototype.get("mutation", {}).get("proccode", ""))
             ):
                 raise RuntimeError(
                     f"cattorch internal error: the code for {name!r}, which is outside "
@@ -829,5 +919,5 @@ def _finalize_sprite(
         warnings=finalized.warnings + compiled.warnings,
         quantization=compiled.quantization,
         fallback_operations=compiled.fallback_operations,
-        approximate_operations=compiled.approximate_operations,
+        size_breakdown=finalized.size_breakdown,
     )

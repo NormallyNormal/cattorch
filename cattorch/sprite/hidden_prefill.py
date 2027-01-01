@@ -41,14 +41,15 @@ def _shared_layer_attention(graph: _GraphInfo) -> str:
 
 
 def _guard_hidden_layer_tail(
-    sprite: dict, graph: _GraphInfo, emitted_roots: list, attention: str,
+    sprite: dict, graph: _GraphInfo, emitted_roots: list, attention: str, *,
+    stop: str | None = None,
 ) -> None:
     """Skip what a hidden prefill token never reads in ``attention``'s layer.
 
     That is the query, which only feeds the attention output, and everything
     after the attention. Its K/V append still runs. In a shared layer, the
     work stops at the end of the layer's code and the gate is the layer tail;
-    otherwise it runs to the end of the step.
+    otherwise it runs to the end of the step (or ``stop``).
     """
     gate = _LAYER_TAIL if graph.generation.banked_caches else PROJECT_OUTPUT
     root_entries = emitted_roots
@@ -57,8 +58,8 @@ def _guard_hidden_layer_tail(
     if attention_position + 1 < len(root_entries):
         following = root_entries[attention_position + 1][1]
         # In a shared layer, a following root of another layer was removed.
-        if following in sprite["blocks"]:
-            _gate_chain(sprite, following, gate)
+        if following in sprite["blocks"] and following != stop:
+            _gate_chain(sprite, following, gate, stop=stop)
     query_only = _query_only_nodes(graph, attention)
     position = 0
     while position < attention_position:
@@ -94,12 +95,6 @@ def _gate_hidden_outputs(
         ):
             only_hidden.add(node.name)
     roots = emitted_roots
-    gated = [
-        position < node_roots and name in only_hidden
-        for position, (name, _) in enumerate(roots)
-    ]
-    if not any(gated):
-        return
     blocks = sprite["blocks"]
     definition = find_procedure_definition(sprite, interface.FORWARD)
     chain = []
@@ -107,22 +102,34 @@ def _gate_hidden_outputs(
     while current is not None:
         chain.append(current)
         current = blocks[current].get("next")
-    emitted = [block for _, block in roots]
-    if [block for block in chain if block in set(emitted)] != emitted:
+    chain_set = set(chain)
+    present = [
+        (position, name, block)
+        for position, (name, block) in enumerate(roots)
+        if block in chain_set
+    ]
+    present_set = {block for _, _, block in present}
+    if [block for block in chain if block in present_set] != [b for _, _, b in present]:
         log.info("Hidden prefill computes every output: the compiled roots were rearranged")
         return
+    gated = [
+        position < node_roots and name in only_hidden
+        for position, name, _ in present
+    ]
+    if not any(gated):
+        return
     position = 0
-    while position < len(roots):
+    while position < len(present):
         if not gated[position]:
             position += 1
             continue
         end = position
-        while end < len(roots) and gated[end]:
+        while end < len(present) and gated[end]:
             end += 1
         _gate_chain(
             sprite,
-            roots[position][1],
+            present[position][2],
             PROJECT_OUTPUT,
-            stop=roots[end][1] if end < len(roots) else None,
+            stop=present[end][2] if end < len(present) else None,
         )
         position = end

@@ -79,11 +79,10 @@ script unless another name is shown.
 
 | Script | Measures |
 |---|---|
-| `build_suite.py` | The main suite (`cattorch_suite.sb3`), with an exact and a fast variant of every case. Each variant runs `NAME init` untimed, then 100 timed forwards, and adds `name variant: seconds` to the results list. The analyzer can also read results from older projects that compared the legacy backend with exact mode. |
+| `build_suite.py` | The main suite (`cattorch_suite.sb3`), running `NAME init` untimed then 100 timed forwards per case and recording `name variant: seconds` in the results list. The analyzer can also read results from older projects that compared exact and fast mode or the legacy backend. |
 | `build_kernel_suite.py` | Only the 39 operator-level cases. |
-| `build_full_suite.py` | The 39 operator cases plus eight matrix and language-model cases in one project (`full_suite.sb3`, 94 results). |
-| `build_fast_suite.py` | Fast mode's arithmetic approximations only, with no pruning or low-rank transforms (`fast_suite.sb3`). |
-| `build_weight_suite.py` | Pruning and low-rank transforms only, with arithmetic approximations off, for Linear, Conv1d, Conv2d, Quick GPT, and CatGPT1 (`fast_weight_suite.sb3`). `prune50` removes 50% of weight groups; `rank25` keeps 25% of each eligible layer's rank. |
+| `build_full_suite.py` | The 39 operator cases plus eight matrix and language-model cases in one project (`full_suite.sb3`, 47 results). |
+| `build_weight_suite.py` | Pruning and low-rank transforms (baseline vs compressed) for Linear, Conv1d, Conv2d, Quick GPT, and CatGPT1 (`weight_suite.sb3`). `prune50` removes 50% of weight groups; `rank25` keeps 25% of each eligible layer's rank. |
 | `build_matmul_swiglu_suite.py` | Matrix multiply with the same `prune50` and `rank25` settings, and SwiGLU fused into one loop (`swiglu_fused`) versus computed in separate steps (`swiglu_materialized`). |
 | `build_generation_suite.py` | Stateless forward versus KV-cached decoding. Cached cases prefill before the timer starts. |
 | `build_storage_suite.py` | Startup and forward time for uncompressed float32 and Base92-encoded float32, float16, 8-bit, 6-bit, and 4-bit weights. Ten timed init calls, then ten forwards. A second list records each sprite's size. |
@@ -93,12 +92,12 @@ script unless another name is shown.
 The same comparisons can be built from Python with your own models:
 
 ```python
-from cattorch import FastConfig, FastLayerConfig, build_benchmark_suite
+from cattorch import CompressionConfig, LayerCompressionConfig, build_benchmark_suite
 
 build_benchmark_suite(
     cases,
-    "fast_weights.sb3",
-    fast_config=FastConfig(layers=FastLayerConfig(rank_ratio=0.25)),
+    "compressed_weights.sb3",
+    compression=CompressionConfig(layers=LayerCompressionConfig(rank_ratio=0.25)),
 )
 ```
 

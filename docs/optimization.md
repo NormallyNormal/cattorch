@@ -1,76 +1,40 @@
-# Optimization modes
+# Model optimization and compression
 
 [Documentation home](index.md)
 
-cattorch defaults to `exact` mode. Use `fast` to trade some numerical accuracy
-for speed, then verify the output and benchmark in your target Scratch client.
+cattorch computes the same results as PyTorch by default, up to Scratch's
+floating-point behavior, while automatically combining compatible operations and
+removing redundant work. Pass `compression=` (`CompressionConfig`) to trade
+accuracy for smaller matrices and fewer multiply-accumulates, then verify the
+output and benchmark in your target Scratch client.
 
-## Exact mode
-
-`exact` is the default. It computes the same results as PyTorch, up to
-Scratch's floating-point behavior.
-
-"Exact" only describes the kernels. Float16 or integer
-[storage](storage.md) and `sig_figs` still change the weights, so an exact-mode
-export with those options is not lossless.
+Float16 or integer [storage](storage.md) and `sig_figs` also change stored
+weights and remain lossy regardless of compression.
 
 ```python
 from cattorch import transpile
 
-artifact = transpile(model, example, "model", optimization="exact")
-```
-
-In both modes, the exporter combines compatible operations and removes
-redundant work automatically.
-
-## Fast mode
-
-`fast` allows approximations that run faster in Scratch. Operations without a
-faster approximation use the exact kernel.
-
-```python
-artifact = transpile(model, example, "model_fast", optimization="fast")
-```
-
-By default, fast mode:
-
-- Replaces GELU, exact or tanh, with QuickGELU, `x * sigmoid(1.702 * x)`.
-- Computes LayerNorm variance in one pass as `E[x²] - E[x]²`.
-- Skips subtracting the maximum in softmax and reuses exponentials.
-
-QuickGELU differs from GELU by up to about 0.02 per activation, which
-accumulates through the layers: a small language model whose logits reach
-about 18 can be off by about 0.05, all of it from this replacement. Turn
-`activations` off if that matters. Fast softmax can overflow on large positive logits. One-pass LayerNorm can lose
-precision when all values share a large offset. Sigmoid, tanh, SiLU, and ELU
-stay exact.
-
-Each approximation can be turned off separately:
-
-```python
-from cattorch import FastConfig, transpile
-
-config = FastConfig(activations=True, layer_norm=False, softmax=False)
-transpile(model, example, "model_fast", optimization="fast", fast_config=config)
+artifact = transpile(model, example, "model")
 ```
 
 ## Weight transforms
 
-Low-rank factorization and structured pruning are fast-mode options that are
-off by default, because how much accuracy they cost depends on the model.
+Low-rank factorization and structured pruning are off by default, because how
+much accuracy they cost depends on the model. Pass `compression=` to enable
+them:
 
 ```python
-from cattorch import FastConfig, FastLayerConfig, transpile
+from cattorch import CompressionConfig, LayerCompressionConfig, transpile
 
-config = FastConfig(
-    layers=FastLayerConfig(rank_ratio=0.5, block_pruning=0.25),
+config = CompressionConfig(
+    layers=LayerCompressionConfig(rank_ratio=0.5, block_pruning=0.25),
     neuron_pruning=0.25,
     overrides={
-        "head": FastLayerConfig(),
-        "blocks.0.mlp.up": FastLayerConfig(rank=16),
+        "head": LayerCompressionConfig(),
+        "blocks.0.mlp.up": LayerCompressionConfig(rank=16),
     },
 )
-transpile(model, example, "model_fast", optimization="fast", fast_config=config)
+transpile(model, example, "model_compressed", compression=config)
 ```
 
 `rank` sets a truncated-SVD rank, and `rank_ratio` sets it as a fraction of
@@ -116,4 +80,4 @@ application. Measure speed with a benchmark project run in Scratch; the Python
 emulator's timings don't reflect browser performance. See
 [verification and benchmarking](verification-and-benchmarking.md).
 
-Related: [`FastConfig` and `FastLayerConfig` fields](api-reference.md#fastconfig).
+Related: [`CompressionConfig` and `LayerCompressionConfig` fields](api-reference.md#compressionconfig).

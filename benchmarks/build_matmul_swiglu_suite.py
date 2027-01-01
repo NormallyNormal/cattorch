@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from cattorch import FastConfig, FastLayerConfig, build_benchmark_suite
+from cattorch import CompressionConfig, LayerCompressionConfig, build_benchmark_suite
 
 
 OUTPUT = Path(__file__).parent / "artifacts" / "matmul_swiglu_suite.sb3"
@@ -33,15 +33,6 @@ class MaterializedSwiGLU(nn.Module):
         return F.silu(gate).clone() * value
 
 
-def _weight_only(policy):
-    return FastConfig(
-        activations=False,
-        layer_norm=False,
-        softmax=False,
-        layers=policy,
-    )
-
-
 def build_cases():
     torch.manual_seed(47)
     matrix_input = torch.randn(32, 32)
@@ -52,13 +43,13 @@ def build_cases():
             "static_matmul_prune50",
             StaticMatmul(32, 96).eval(),
             matrix_input,
-            _weight_only(FastLayerConfig(block_pruning=0.5)),
+            CompressionConfig(layers=LayerCompressionConfig(block_pruning=0.5)),
         ),
         (
             "static_matmul_rank25",
             StaticMatmul(32, 96).eval(),
             matrix_input,
-            _weight_only(FastLayerConfig(rank_ratio=0.25)),
+            CompressionConfig(layers=LayerCompressionConfig(rank_ratio=0.25)),
         ),
         ("swiglu_fused", FusedSwiGLU(), (gate, value)),
         ("swiglu_materialized", MaterializedSwiGLU(), (gate, value)),

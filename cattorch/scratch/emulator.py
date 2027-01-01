@@ -19,17 +19,40 @@ Usage
     result = emu.lists["output"]
 """
 
-import decimal
 import json
 import math
-import re
 import sys
 import time
 from collections import Counter
 from contextlib import contextmanager
 
-from cattorch.scratch import jsmath
 from cattorch.scratch.references import BROADCASTS, VARIABLES, iter_references
+from cattorch.scratch import semantics as _sem
+from cattorch.scratch.semantics import (
+    DAYS_EPOCH_UNIX as _DAYS_EPOCH_UNIX,
+    EXACT_INTEGER as _EXACT_INTEGER,
+    JS_WHITESPACE as _JS_WHITESPACE,
+    SECONDS_PER_DAY as _SECONDS_PER_DAY,
+    js_boolean as _js_boolean,
+    js_is_int as _js_is_int,  # noqa: F401 - kept for emulator unit tests
+    js_join as _js_join,
+    js_string as _js_string,
+    js_value as _js_value,
+    list_index as _sem_list_index,
+    list_item_num as _list_item_num,
+    scratch_compare as _sem_compare,
+    scratch_divide as _scratch_divide,
+    scratch_letter_of as _scratch_letter_of,
+    scratch_mathop as _scratch_mathop,
+    scratch_mod as _scratch_mod,
+    scratch_number as _sem_number,
+    scratch_numeric as _sem_numeric,
+    scratch_random as _scratch_random,
+    scratch_round as _sem_round,
+    to_number as _sem_to_number,
+    utf16_length as _utf16_length,
+    wrap_costume_index as _wrap_costume_index,
+)
 from cattorch.scratch.sharding import SCRATCH_LIST_LIMIT
 from cattorch.sprite.procedures import root_blocks
 from cattorch.scratch.symbols import read_logical_list, write_logical_list
@@ -44,135 +67,10 @@ _SIMPLE_ARITHMETIC = {
     "operator_add": "+", "operator_subtract": "-", "operator_multiply": "*",
 }
 _ARITHMETIC_FACTORIES: dict = {}
-_JS_RADIX_NUMBER = re.compile(r"0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+")
-# JavaScript's Number reads ASCII digits only (Python's \d matches any digit).
-_JS_DECIMAL_NUMBER = re.compile(
-    r"[+-]?(?:Infinity|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
-)
-# What JavaScript's String.prototype.trim removes: WhiteSpace and
-# LineTerminator. Python's str.strip differs (it strips \x1c-\x1f and \x85,
-# and keeps \ufeff).
-_JS_WHITESPACE = (
-    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
-    "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-)
-# Integers beyond this are doubles in JavaScript, not exact.
-_EXACT_INTEGER = 2**53
-
-
-def _js_number_string(number: float) -> str:
-    """``String(number)`` in JavaScript (ECMAScript Number::toString)."""
-    if number != number:
-        return "NaN"
-    if number in (math.inf, -math.inf):
-        return "Infinity" if number > 0 else "-Infinity"
-    if number == 0:
-        return "0"
-    sign = "-" if number < 0 else ""
-    # repr gives the shortest digits that round-trip, as JavaScript uses.
-    _, digit_tuple, exponent = decimal.Decimal(repr(abs(number))).as_tuple()
-    digits = "".join(map(str, digit_tuple)).lstrip("0")
-    stripped = digits.rstrip("0")
-    exponent = int(exponent) + len(digits) - len(stripped)
-    digits = stripped
-    point = len(digits) + exponent
-    k, n = len(digits), point
-    if k <= n <= 21:
-        text = digits + "0" * (n - k)
-    elif 0 < n <= 21:
-        text = f"{digits[:n]}.{digits[n:]}"
-    elif -6 < n <= 0:
-        text = "0." + "0" * -n + digits
-    else:
-        power = f"e{'+' if n - 1 >= 0 else '-'}{abs(n - 1)}"
-        text = (digits if k == 1 else f"{digits[0]}.{digits[1:]}") + power
-    return sign + text
-
-
-def _js_string(value) -> str:
-    """``Cast.toString``: JavaScript's ``String(value)``."""
-    kind = value.__class__
-    if kind is str:
-        return value
-    if kind is bool:
-        return "true" if value else "false"
-    if kind is int:
-        return str(value) if -_EXACT_INTEGER <= value <= _EXACT_INTEGER else (
-            _js_number_string(float(value))
-        )
-    if kind is float:
-        if value.is_integer() and abs(value) <= _EXACT_INTEGER:
-            return str(int(value))
-        return _js_number_string(value)
-    return str(value)
-
-
-def _js_value(value):
-    """A value loaded from a project as JavaScript holds it: a JSON integer
-    past 2**53 is a double."""
-    if value.__class__ is int and not -_EXACT_INTEGER <= value <= _EXACT_INTEGER:
-        return float(value)
-    return value
-
-
-def _js_boolean(value) -> bool:
-    """``Cast.toBoolean``: the strings ``""``, ``"0"`` and ``"false"`` are false."""
-    if value is True or value is False:
-        return value
-    if value.__class__ is str:
-        return not (value == "" or value == "0" or value.lower() == "false")
-    return bool(value) and value == value
-
-
-def _astral(text: str) -> bool:
-    """Whether ``text`` has characters JavaScript stores as two UTF-16 units."""
-    return not text.isascii() and max(text) > "\uffff"
-
-
-def _utf16_length(text: str) -> int:
-    """JavaScript's ``text.length``: UTF-16 code units, not characters."""
-    if not _astral(text):
-        return len(text)
-    return len(text.encode("utf-16-le", "surrogatepass")) // 2
-
-
-def _utf16_unit(text: str, index: int) -> str:
-    """JavaScript's ``text.charAt(index)``: one UTF-16 code unit."""
-    if not _astral(text):
-        return text[index]
-    units = text.encode("utf-16-le", "surrogatepass")
-    return units[2 * index:2 * index + 2].decode("utf-16-le", "surrogatepass")
-
-
-def _js_join(left: str, right: str) -> str:
-    """Concatenate as JavaScript does: two halves of a surrogate pair make one character."""
-    if (
-        left and right and "\ud800" <= left[-1] <= "\udbff" and "\udc00" <= right[0] <= "\udfff"
-    ):
-        pair = (left[-1] + right[0]).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
-        return left[:-1] + pair + right[1:]
-    return left + right
-
-
-def _utf16_key(text: str) -> bytes:
-    """A key ordering strings as JavaScript's ``<`` does, by UTF-16 code units."""
-    return text.encode("utf-16-be", "surrogatepass")
-
-
-def _js_lower(text: str) -> str:
-    """JavaScript's ``toLowerCase``."""
-    return text.lower()
-
-
-def _js_is_int(value) -> bool:
-    """``Cast.isInt``, which ``pick random`` reads its raw bounds with."""
-    if value is True or value is False:
-        return True
-    if value.__class__ in (int, float):
-        return value != value or float(value).is_integer()
-    if value.__class__ is str:
-        return "." not in value
-    return False
+# Maximum blocks inlined into one compiled Python procedure function before
+# falling back to closure-per-block compilation (keeps Python compile() fast
+# on huge unrolled sprites).
+_MAX_COMPILED_PROCEDURE_BLOCKS = 25_000
 
 
 def _arithmetic_factory(symbol: str, left_kind: str, right_kind: str):
@@ -194,17 +92,18 @@ def _arithmetic_factory(symbol: str, left_kind: str, right_kind: str):
         lines.append(f"        if {name} != {name}:")
         lines.append(f"            {name} = 0")
         names.append(name)
+    # Round each operation as JavaScript would, including intermediate
+    # results that a later operation brings back into the exact range.
+    lines.append(f"        result = {names[0]} {symbol} {names[1]}")
     if symbol == "*":
-        # JavaScript multiplies doubles: an integer product past 2**53 rounds.
-        lines.append(f"        product = {names[0]} * {names[1]}")
-        lines.append(
-            "        if product.__class__ is int and not "
-            f"-{_EXACT_INTEGER} <= product <= {_EXACT_INTEGER}:"
-        )
-        lines.append("            return float(product)")
-        lines.append("        return product")
-    else:
-        lines.append(f"        return {names[0]} {symbol} {names[1]}")
+        lines.append(f"        if result.__class__ is int and result == 0 and ({names[0]} < 0 or {names[1]} < 0):")
+        lines.append("            return -0.0")
+    lines.append(
+        "        if result.__class__ is int and not "
+        f"-{_EXACT_INTEGER} <= result <= {_EXACT_INTEGER}:"
+    )
+    lines.append("            return float(result)")
+    lines.append("        return result")
     lines.append("    return run")
     namespace: dict = {}
     exec("\n".join(lines), namespace)  # noqa: S102 - generated from fixed templates
@@ -239,6 +138,690 @@ def _deep_reporters():
         yield
     finally:
         sys.setrecursionlimit(limit)
+
+
+class _ProcedureCompiler:
+    """Compile one Scratch block chain into a single Python function.
+
+    All Scratch variables read or written inside the chain become Python
+    locals (synced back to ``emulator._vars`` before calls/broadcasts/asks,
+    on returns, on exit, and on exceptions). Reporters are flattened to
+    temporary assignments so evaluation order and ``opcode_counts`` match
+    the closure emulator exactly without per-block closure dispatch or deep
+    Python expression nesting (safe even for 200+ shard sum trees).
+    """
+
+    def __init__(self, emulator: "ScratchEmulator"):
+        self.emu = emulator
+        self.blocks = emulator.blocks
+        self.env: dict = {
+            "_vars": emulator._vars,
+            "_lists": emulator._lists,
+            "_counts": emulator.opcode_counts,
+            "_procs": emulator._procedures,
+            "_frames": emulator._arguments,
+            "_broadcasts": emulator.broadcasts,
+            "_said": emulator.said,
+            "_answer": emulator._answer,
+            "_timer_start": emulator._timer_start,
+            "_emu": emulator,
+            "_js_value": _js_value,
+            "_js_bool": _js_boolean,
+            "_js_str": _js_string,
+            "_js_join": _js_join,
+            "_utf16_len": _utf16_length,
+            "_num": _sem_numeric,
+            "_snum": _sem_number,
+            "_sround": _sem_round,
+            "_cmp": _sem_compare,
+            "_to_index": _sem_list_index,
+            "_item_num": _list_item_num,
+            "_mod": _scratch_mod,
+            "_div": _scratch_divide,
+            "_rand": _scratch_random,
+            "_letter": _scratch_letter_of,
+            "_mathop": _scratch_mathop,
+            "_round": _sem.jsmath.round,
+            "_time_pc": time.perf_counter,
+            "_time_wall": time.time,
+            "_StopScript": _StopScript,
+        }
+        self._const_ids: dict[tuple[type, object], str] = {}
+        self._const_seq = 0
+        self._var_locals: dict[str, str] = {}
+        self._written_vars: set[str] = set()
+        self._sync_on_write = False
+        self._temp_seq = 0
+        self._loop_seq = 0
+        self._block_count = 0
+        self._overflow = False
+
+    def _const(self, value) -> str:
+        if value.__class__ is int and -_EXACT_INTEGER <= value <= _EXACT_INTEGER:
+            return repr(value)
+        if value is True or value is False or value is None:
+            return repr(value)
+        if value.__class__ is float and math.isfinite(value) and not (value == 0 and math.copysign(1.0, value) < 0):
+            return repr(value)
+        key = (value.__class__, value if value == value else "NaN")
+        if value.__class__ is float and value == 0 and math.copysign(1.0, value) < 0:
+            key = (float, "-0.0")
+        name = self._const_ids.get(key)
+        if name is None:
+            name = f"_c{self._const_seq}"
+            self._const_seq += 1
+            self.env[name] = value
+            self._const_ids[key] = name
+        return name
+
+    def _local_var(self, var_id: str, *, write: bool = False) -> str:
+        local = self._var_locals.get(var_id)
+        if local is None:
+            local = f"v{len(self._var_locals)}"
+            self._var_locals[var_id] = local
+        if write:
+            self._written_vars.add(var_id)
+        return local
+
+    def _temp(self) -> str:
+        name = f"_t{self._temp_seq}"
+        self._temp_seq += 1
+        return name
+
+    def _scan_vars(self, start_id: str | None) -> None:
+        stack = [start_id] if start_id is not None else []
+        seen: set[str] = set()
+        chains = self.emu._chains
+        while stack:
+            bid = stack.pop()
+            if bid is None or bid in seen or bid not in self.blocks:
+                continue
+            seen.add(bid)
+            self._block_count += 1
+            if self._block_count > _MAX_COMPILED_PROCEDURE_BLOCKS:
+                self._overflow = True
+                return
+            block = self.blocks[bid]
+            opcode = block.get("opcode")
+            fields = block.get("fields", {})
+            if opcode in {"data_setvariableto", "data_changevariableby", "control_for_each"}:
+                self._local_var(fields["VARIABLE"][1], write=True)
+            if opcode in {
+                "procedures_call", "event_broadcast", "event_broadcastandwait",
+                "sensing_askandwait",
+            }:
+                self._sync_on_write = True
+            inputs = block.get("inputs", {})
+            for key, spec in inputs.items():
+                if key in {"SUBSTACK", "SUBSTACK2"} and isinstance(spec, list) and len(spec) >= 2:
+                    sub_id = spec[1]
+                    if isinstance(sub_id, str) and sub_id in chains:
+                        # A hook (e.g., overlap_harness) owns this substack.
+                        # Do not inline it, and sync writes immediately so an
+                        # interrupted script never overwrites another script's
+                        # variables with stale locals.
+                        self._sync_on_write = True
+                        continue
+                self._scan_input_vars(spec, stack)
+            nxt = block.get("next")
+            if nxt is not None:
+                stack.append(nxt)
+
+    def _scan_input_vars(self, spec, stack: list[str | None]) -> None:
+        if spec is None:
+            return
+        type_code = spec[0]
+        if type_code == 1:
+            if isinstance(spec[1], str) and spec[1] in self.blocks:
+                stack.append(spec[1])
+            elif isinstance(spec[1], list) and spec[1][0] == 12:
+                self._local_var(spec[1][2])
+        elif type_code == 2:
+            if isinstance(spec[1], str):
+                stack.append(spec[1])
+        elif type_code == 3:
+            ref = spec[1]
+            if isinstance(ref, str):
+                stack.append(ref)
+            elif isinstance(ref, list) and ref[0] == 12:
+                self._local_var(ref[2])
+            elif len(spec) > 2 and isinstance(spec[2], list) and spec[2][0] == 12:
+                self._local_var(spec[2][2])
+
+    def _flush_lines(self, indent: str) -> list[str]:
+        if self._sync_on_write:
+            # Every write already updated _vars immediately; never flush stale
+            # locals that another interleaved script may have overwritten.
+            return []
+        return [
+            f"{indent}_vars[{self._const(vid)}] = {self._var_locals[vid]}"
+            for vid in self._written_vars
+        ]
+
+    def _emit_write(self, var_id: str, local: str, lines: list[str], indent: str) -> None:
+        if self._sync_on_write:
+            lines.append(f"{indent}_vars[{self._const(var_id)}] = {local}")
+
+    def _emit_substack(self, sub_id: str | None, lines: list[str], indent: str) -> None:
+        if sub_id is not None and sub_id in self.emu._chains:
+            sub_const = self._const(sub_id)
+            lines.append(f"{indent}_emu._chains[{sub_const}]()")
+            lines.extend(self._reload_lines(indent))
+            return
+        self._emit_chain(sub_id, lines, indent)
+
+    def _reload_lines(self, indent: str) -> list[str]:
+        return [
+            f"{indent}{local} = _vars.get({self._const(vid)}, 0)"
+            for vid, local in self._var_locals.items()
+        ]
+
+    def _emit_input(self, spec, lines: list[str], indent: str) -> tuple[str, bool, bool, object]:
+        """Emit statements evaluating ``spec``.
+
+        Returns ``(expr_code, is_numeric, is_const, const_value)``.
+        """
+        if spec is None:
+            return "0", True, True, 0
+        type_code = spec[0]
+        if type_code == 1:
+            if isinstance(spec[1], str) and spec[1] in self.blocks:
+                return self._emit_reporter(spec[1], lines, indent)
+            return self._emit_literal(spec[1])
+        if type_code == 2:
+            return self._emit_reporter(spec[1], lines, indent)
+        if type_code == 3:
+            ref = spec[1]
+            if isinstance(ref, str):
+                return self._emit_reporter(ref, lines, indent)
+            if isinstance(ref, list):
+                return self._emit_literal(ref)
+            if len(spec) > 2:
+                return self._emit_literal(spec[2])
+            return "0", True, True, 0
+        return "0", True, True, 0
+
+    def _emit_literal(self, spec) -> tuple[str, bool, bool, object]:
+        if not isinstance(spec, list):
+            value = _sem_to_number(spec)
+            return self._const(value), False, True, value
+        lit_type = spec[0]
+        if lit_type in (4, 5, 6, 7, 8):
+            value = _sem_to_number(spec[1])
+            return self._const(value), False, True, value
+        if lit_type in (10, 11):
+            value = spec[1]
+            return self._const(value), False, True, value
+        if lit_type == 12:
+            return self._local_var(spec[2]), False, False, None
+        if lit_type == 13:
+            lid = self._const(spec[2])
+            return f"_lists.get({lid}, [])", False, False, None
+        value = _sem_to_number(spec[1]) if len(spec) > 1 else 0
+        return self._const(value), False, True, value
+
+    def _emit_numeric(self, spec, lines: list[str], indent: str) -> str:
+        expr, is_numeric, is_const, const_val = self._emit_input(spec, lines, indent)
+        if is_const:
+            return self._const(_sem_numeric(const_val))
+        tmp = self._temp()
+        lines.append(f"{indent}{tmp} = {expr}")
+        if not is_numeric:
+            lines.append(
+                f"{indent}if {tmp}.__class__ is not float and {tmp}.__class__ is not int: {tmp} = _num({tmp})"
+            )
+        lines.append(f"{indent}if {tmp} != {tmp}: {tmp} = 0")
+        return tmp
+
+    def _emit_reporter(self, block_id: str, lines: list[str], indent: str) -> tuple[str, bool, bool, object]:
+        block = self.blocks[block_id]
+        opcode = block["opcode"]
+        inputs = block.get("inputs", {})
+        fields = block.get("fields", {})
+        op_const = self._const(opcode)
+
+        if opcode in _SIMPLE_ARITHMETIC:
+            symbol = _SIMPLE_ARITHMETIC[opcode]
+            left_expr = self._emit_numeric(inputs["NUM1"], lines, indent)
+            right_expr = self._emit_numeric(inputs["NUM2"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = {left_expr} {symbol} {right_expr}")
+            if symbol == "*":
+                lines.append(
+                    f"{indent}if {tmp}.__class__ is int and {tmp} == 0 and ({left_expr} < 0 or {right_expr} < 0): {tmp} = -0.0"
+                )
+            lines.append(
+                f"{indent}if {tmp}.__class__ is int and not -{_EXACT_INTEGER} <= {tmp} <= {_EXACT_INTEGER}: {tmp} = float({tmp})"
+            )
+            return tmp, True, False, None
+
+        if opcode == "operator_mod":
+            left_expr = self._emit_numeric(inputs["NUM1"], lines, indent)
+            right_expr = self._emit_numeric(inputs["NUM2"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _mod({left_expr}, {right_expr})")
+            return tmp, True, False, None
+
+        if opcode == "operator_divide":
+            left_expr = self._emit_numeric(inputs["NUM1"], lines, indent)
+            right_expr = self._emit_numeric(inputs["NUM2"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _div({left_expr}, {right_expr})")
+            return tmp, True, False, None
+
+        if opcode in {"operator_equals", "operator_gt", "operator_lt"}:
+            left_expr, _, _, _ = self._emit_input(inputs["OPERAND1"], lines, indent)
+            right_expr, _, _, _ = self._emit_input(inputs["OPERAND2"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            op_sym = {"operator_equals": "==", "operator_gt": ">", "operator_lt": "<"}[opcode]
+            lines.append(f"{indent}{tmp} = _cmp({left_expr}, {right_expr}) {op_sym} 0")
+            return tmp, False, False, None
+
+        if opcode in {"operator_and", "operator_or"}:
+            left_expr, _, _, _ = self._emit_input(inputs["OPERAND1"], lines, indent)
+            right_expr, _, _, _ = self._emit_input(inputs["OPERAND2"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            comb = "and" if opcode == "operator_and" else "or"
+            lines.append(f"{indent}{tmp} = _js_bool({left_expr}) {comb} _js_bool({right_expr})")
+            return tmp, False, False, None
+
+        if opcode == "operator_not":
+            operand, _, _, _ = self._emit_input(inputs["OPERAND"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = not _js_bool({operand})")
+            return tmp, False, False, None
+
+        if opcode == "operator_mathop":
+            val_expr = self._emit_numeric(inputs["NUM"], lines, indent)
+            op_name = self._const(fields["OPERATOR"][0])
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _mathop({op_name}, {val_expr})")
+            return tmp, True, False, None
+
+        if opcode == "operator_round":
+            val_expr = self._emit_numeric(inputs["NUM"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _round({val_expr})")
+            return tmp, True, False, None
+
+        if opcode == "data_itemoflist":
+            lid = self._const(fields["LIST"][1])
+            idx_expr, is_num, is_const, const_val = self._emit_input(inputs["INDEX"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lst_tmp = self._temp()
+            idx_tmp = self._temp()
+            out_tmp = self._temp()
+            lines.append(f"{indent}{lst_tmp} = _lists.get({lid}, ())")
+            if is_const and const_val.__class__ is int:
+                c_idx = const_val
+                lines.append(
+                    f"{indent}{out_tmp} = {lst_tmp}[{c_idx - 1}] if 1 <= {c_idx} <= len({lst_tmp}) else ''"
+                )
+            elif is_num:
+                lines.append(f"{indent}{idx_tmp} = {idx_expr}")
+                lines.append(
+                    f"{indent}if {idx_tmp}.__class__ is int: {out_tmp} = {lst_tmp}[{idx_tmp} - 1] if 1 <= {idx_tmp} <= len({lst_tmp}) else ''"
+                )
+                lines.append(f"{indent}else:")
+                lines.append(f"{indent}    {idx_tmp} = _to_index({idx_tmp}, len({lst_tmp}))")
+                lines.append(f"{indent}    {out_tmp} = {lst_tmp}[{idx_tmp} - 1] if {idx_tmp} else ''")
+            else:
+                lines.append(f"{indent}{idx_tmp} = _to_index({idx_expr}, len({lst_tmp}))")
+                lines.append(f"{indent}{out_tmp} = {lst_tmp}[{idx_tmp} - 1] if {idx_tmp} else ''")
+            return out_tmp, False, False, None
+
+        if opcode == "data_lengthoflist":
+            lid = self._const(fields["LIST"][1])
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = len(_lists.get({lid}, ()))")
+            return tmp, False, False, None
+
+        if opcode in ("data_itemnumoflist", "data_listcontainsitem"):
+            lid = self._const(fields["LIST"][1])
+            item_expr, _, _, _ = self._emit_input(inputs["ITEM"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            if opcode == "data_listcontainsitem":
+                lines.append(f"{indent}{tmp} = bool(_item_num(_lists.get({lid}, ()), {item_expr}))")
+            else:
+                lines.append(f"{indent}{tmp} = _item_num(_lists.get({lid}, ()), {item_expr})")
+            return tmp, False, False, None
+
+        if opcode == "operator_length":
+            text_expr, _, _, _ = self._emit_input(inputs["STRING"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _utf16_len(_js_str({text_expr}))")
+            return tmp, False, False, None
+
+        if opcode == "operator_letter_of":
+            idx_expr = self._emit_numeric(inputs["LETTER"], lines, indent)
+            text_expr, _, _, _ = self._emit_input(inputs["STRING"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _letter({idx_expr}, {text_expr})")
+            return tmp, False, False, None
+
+        if opcode == "operator_join":
+            first_expr, _, _, _ = self._emit_input(inputs["STRING1"], lines, indent)
+            second_expr, _, _, _ = self._emit_input(inputs["STRING2"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _js_join(_js_str({first_expr}), _js_str({second_expr}))")
+            return tmp, False, False, None
+
+        if opcode == "operator_random":
+            low_expr, _, _, _ = self._emit_input(inputs["FROM"], lines, indent)
+            high_expr, _, _, _ = self._emit_input(inputs["TO"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _rand({low_expr}, {high_expr})")
+            return tmp, False, False, None
+
+        if opcode == "sensing_answer":
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            return "_answer[0]", False, False, None
+
+        if opcode == "sensing_timer":
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _time_pc() - _timer_start[0]")
+            return tmp, False, False, None
+
+        if opcode == "sensing_dayssince2000":
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = (_time_wall() - {_DAYS_EPOCH_UNIX}) / {_SECONDS_PER_DAY}")
+            return tmp, False, False, None
+
+        if opcode == "argument_reporter_string_number":
+            name = self._const(fields["VALUE"][0])
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _frames[-1].get({name}, 0) if _frames else 0")
+            return tmp, False, False, None
+
+        if opcode == "looks_costumenumbername":
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _emu._current_costume + 1")
+            return tmp, False, False, None
+
+        if opcode == "looks_costume":
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            return self._const(fields["COSTUME"][0]), False, False, None
+
+        lines.append(f"{indent}_counts[{op_const}] += 1")
+        lines.append(f"{indent}raise NotImplementedError({self._const(f'unknown reporter opcode: {opcode}')})")
+        return "0", False, False, None
+
+    def _emit_chain(self, block_id: str | None, lines: list[str], indent: str) -> None:
+        emitted = False
+        while block_id is not None:
+            emitted = True
+            self._emit_block(self.blocks[block_id], lines, indent)
+            block_id = self.blocks[block_id].get("next")
+        if not emitted:
+            lines.append(f"{indent}pass")
+
+    def _emit_block(self, block: dict, lines: list[str], indent: str) -> None:
+        opcode = block["opcode"]
+        inputs = block.get("inputs", {})
+        fields = block.get("fields", {})
+        op_const = self._const(opcode)
+
+        if opcode == "data_setvariableto":
+            var_id = fields["VARIABLE"][1]
+            local = self._local_var(var_id, write=True)
+            val_expr, _, _, _ = self._emit_input(inputs["VALUE"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}{local} = {val_expr}")
+            self._emit_write(var_id, local, lines, indent)
+            return
+
+        if opcode == "data_changevariableby":
+            var_id = fields["VARIABLE"][1]
+            local = self._local_var(var_id, write=True)
+            val_expr, _, _, _ = self._emit_input(inputs["VALUE"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            if self._sync_on_write:
+                vid_const = self._const(var_id)
+                lines.append(f"{indent}{local} = _js_value(_num(_vars.get({vid_const}, 0)) + _num({val_expr}))")
+                lines.append(f"{indent}_vars[{vid_const}] = {local}")
+            else:
+                lines.append(f"{indent}{local} = _js_value(_num({local}) + _num({val_expr}))")
+            return
+
+        if opcode == "data_deletealloflist":
+            lid = self._const(fields["LIST"][1])
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}_lists[{lid}] = []")
+            return
+
+        if opcode == "data_addtolist":
+            lid = self._const(fields["LIST"][1])
+            val_expr, _, _, _ = self._emit_input(inputs["ITEM"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = _lists[{lid}]")
+            lines.append(f"{indent}if len({tmp}) < {SCRATCH_LIST_LIMIT}: {tmp}.append({val_expr})")
+            return
+
+        if opcode == "data_replaceitemoflist":
+            lid = self._const(fields["LIST"][1])
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            idx_expr, _, _, _ = self._emit_input(inputs["INDEX"], lines, indent)
+            lst_tmp = self._temp()
+            idx_tmp = self._temp()
+            lines.append(f"{indent}{lst_tmp} = _lists[{lid}]")
+            lines.append(f"{indent}{idx_tmp} = _to_index({idx_expr}, len({lst_tmp}))")
+            val_expr, _, _, _ = self._emit_input(inputs["ITEM"], lines, indent)
+            val_tmp = self._temp()
+            lines.append(f"{indent}{val_tmp} = {val_expr}")
+            lines.append(f"{indent}if {idx_tmp}: {lst_tmp}[{idx_tmp} - 1] = {val_tmp}")
+            return
+
+        if opcode == "data_deleteoflist":
+            lid = self._const(fields["LIST"][1])
+            idx_expr, _, _, _ = self._emit_input(inputs["INDEX"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lst_tmp = self._temp()
+            idx_tmp = self._temp()
+            lines.append(f"{indent}{lst_tmp} = _lists[{lid}]")
+            lines.append(f"{indent}{idx_tmp} = _to_index({idx_expr}, len({lst_tmp}), accept_all=True)")
+            lines.append(f"{indent}if {idx_tmp} == 'all': _lists[{lid}] = []")
+            lines.append(f"{indent}elif {idx_tmp}: {lst_tmp}.pop({idx_tmp} - 1)")
+            return
+
+        if opcode == "control_repeat":
+            times_expr, _, _, _ = self._emit_input(inputs["TIMES"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            loop_var = f"_r{self._loop_seq}"
+            self._loop_seq += 1
+            lines.append(f"{indent}for {loop_var} in range(_sround({times_expr})):")
+            self._emit_substack(self.emu._get_substack(inputs.get("SUBSTACK")), lines, indent + "    ")
+            return
+
+        if opcode == "control_for_each":
+            var_id = fields["VARIABLE"][1]
+            local = self._local_var(var_id, write=True)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            fi = f"_fi{self._loop_seq}"
+            ft = f"_ft{self._loop_seq}"
+            self._loop_seq += 1
+            lines.append(f"{indent}{fi} = 0")
+            lines.append(f"{indent}while True:")
+            times_expr, _, _, _ = self._emit_input(inputs["VALUE"], lines, indent + "    ")
+            lines.append(f"{indent}    {ft} = {times_expr}")
+            lines.append(f"{indent}    if {ft}.__class__ is not int and {ft}.__class__ is not float:")
+            lines.append(f"{indent}        {ft} = _snum({ft})")
+            lines.append(f"{indent}        if {ft} is None: break")
+            lines.append(f"{indent}    if not {fi} < {ft}: break")
+            lines.append(f"{indent}    {fi} += 1")
+            lines.append(f"{indent}    {local} = {fi}")
+            self._emit_write(var_id, local, lines, indent + "    ")
+            self._emit_substack(self.emu._get_substack(inputs.get("SUBSTACK")), lines, indent + "    ")
+            return
+
+        if opcode == "control_repeat_until":
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}while True:")
+            cond_expr, _, _, _ = self._emit_input(inputs["CONDITION"], lines, indent + "    ")
+            lines.append(f"{indent}    if _js_bool({cond_expr}): break")
+            self._emit_substack(self.emu._get_substack(inputs.get("SUBSTACK")), lines, indent + "    ")
+            return
+
+        if opcode == "control_if":
+            cond_expr, _, _, _ = self._emit_input(inputs["CONDITION"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}if _js_bool({cond_expr}):")
+            self._emit_substack(self.emu._get_substack(inputs.get("SUBSTACK")), lines, indent + "    ")
+            return
+
+        if opcode == "control_if_else":
+            cond_expr, _, _, _ = self._emit_input(inputs["CONDITION"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}if _js_bool({cond_expr}):")
+            self._emit_substack(self.emu._get_substack(inputs.get("SUBSTACK")), lines, indent + "    ")
+            lines.append(f"{indent}else:")
+            self._emit_substack(self.emu._get_substack(inputs.get("SUBSTACK2")), lines, indent + "    ")
+            return
+
+        if opcode == "procedures_call":
+            mutation = block.get("mutation", {})
+            proccode = mutation.get("proccode")
+            pc_const = self._const(proccode)
+            argument_ids = json.loads(mutation.get("argumentids") or "[]")
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}if {pc_const} not in _procs: raise ValueError({self._const(f'procedure not found: {proccode}')})")
+            names = self.emu._argument_names(proccode) if argument_ids else {}
+            arg_pairs = []
+            for identifier in argument_ids:
+                if identifier in inputs:
+                    val_expr, _, _, _ = self._emit_input(inputs[identifier], lines, indent)
+                    arg_pairs.append(f"{self._const(names.get(identifier))}: {val_expr}")
+            lines.extend(self._flush_lines(indent))
+            lines.append(f"{indent}_frames.append({{{', '.join(arg_pairs)}}})")
+            lines.append(f"{indent}try:")
+            lines.append(f"{indent}    _emu._exec_chain(_procs[{pc_const}])")
+            lines.append(f"{indent}except _StopScript:")
+            lines.append(f"{indent}    pass")
+            lines.append(f"{indent}finally:")
+            lines.append(f"{indent}    _frames.pop()")
+            lines.extend(self._reload_lines(indent))
+            return
+
+        if opcode == "control_stop":
+            option = fields["STOP_OPTION"][0]
+            if option != "this script":
+                raise NotImplementedError(f"stop {option} is not supported")
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.extend(self._flush_lines(indent))
+            # A hooked substack is called from its enclosing loop/branch, so
+            # returning would only exit the substack instead of the procedure.
+            lines.append(f"{indent}raise _StopScript" if self._is_substack else f"{indent}return")
+            return
+
+        if opcode == "looks_switchcostumeto":
+            req_expr, _, _, _ = self._emit_input(inputs["COSTUME"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}_emu._switch_costume({req_expr})")
+            return
+
+        if opcode in {"event_broadcast", "event_broadcastandwait"}:
+            msg_expr, _, _, _ = self._emit_input(inputs["BROADCAST_INPUT"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = {msg_expr}")
+            lines.append(f"{indent}_broadcasts.append({tmp})")
+            lines.extend(self._flush_lines(indent))
+            lines.append(
+                f"{indent}if _emu.on_broadcast is not None: _emu.on_broadcast(str({tmp}))"
+            )
+            lines.append(f"{indent}else: _emu.broadcast(str({tmp}))")
+            lines.extend(self._reload_lines(indent))
+            return
+
+        if opcode == "sensing_askandwait":
+            q_expr, _, _, _ = self._emit_input(inputs["QUESTION"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            tmp = self._temp()
+            lines.append(f"{indent}{tmp} = {q_expr}")
+            lines.append(f"{indent}if _emu.on_ask is None: raise RuntimeError(f'ask and wait without an answer: {{{tmp}}}')")
+            lines.extend(self._flush_lines(indent))
+            lines.append(f"{indent}_answer[0] = _emu.on_ask({tmp})")
+            lines.extend(self._reload_lines(indent))
+            return
+
+        if opcode == "sensing_resettimer":
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}_timer_start[0] = _time_pc()")
+            return
+
+        if opcode in {"looks_say", "looks_think"}:
+            msg_expr, _, _, _ = self._emit_input(inputs["MESSAGE"], lines, indent)
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            lines.append(f"{indent}_said.append({msg_expr})")
+            return
+
+        if opcode in {
+            "procedures_definition", "procedures_prototype", "event_whenflagclicked",
+            "event_whenbroadcastreceived", "event_whenkeypressed", "event_whenthisspriteclicked",
+            "event_whenstageclicked",
+        }:
+            lines.append(f"{indent}_counts[{op_const}] += 1")
+            return
+
+        lines.append(f"{indent}_counts[{op_const}] += 1")
+        lines.append(f"{indent}raise NotImplementedError({self._const(f'unknown opcode: {opcode}')})")
+
+    def compile(self, start_id: str):
+        parent_id = self.blocks[start_id].get("parent") if start_id in self.blocks else None
+        parent_opcode = self.blocks.get(parent_id, {}).get("opcode") if isinstance(parent_id, str) else None
+        if parent_id is not None:
+            self._is_substack = parent_opcode != "procedures_definition"
+        else:
+            targets = getattr(self.emu, "_substack_targets", None)
+            if targets is None:
+                targets = {
+                    spec[1]
+                    for block in self.blocks.values()
+                    if isinstance(block, dict)
+                    for key in ("SUBSTACK", "SUBSTACK2")
+                    for spec in (block.get("inputs", {}).get(key),)
+                    if isinstance(spec, list) and len(spec) >= 2 and isinstance(spec[1], str)
+                }
+                self.emu._substack_targets = targets
+            self._is_substack = start_id in targets
+        self._scan_vars(start_id)
+        if self._overflow:
+            return None
+        lines = ["def _run():"]
+        lines.extend(self._reload_lines("    "))
+        if self._written_vars and not self._sync_on_write:
+            lines.append("    try:")
+            self._emit_chain(start_id, lines, "        ")
+            lines.extend(self._flush_lines("        "))
+            lines.append("    except BaseException:")
+            lines.extend(self._flush_lines("        "))
+            lines.append("        raise")
+        else:
+            self._emit_chain(start_id, lines, "    ")
+        try:
+            exec("\n".join(lines), self.env)  # noqa: S102 - generated from fixed templates
+        except IndentationError:
+            # Deeply nested procedures past CPython's 100-level limit fall back cleanly.
+            return None
+        return self.env["_run"]
 
 
 class _StopScript(Exception):
@@ -331,14 +914,14 @@ class ScratchEmulator:
         for name, ids in (stage._list_name_to_ids if stage else {}).items():
             self._list_name_to_ids.setdefault(name, []).extend(ids)
 
-        if stage is None and not sprite.get("isStage"):
-            self._add_unresolved_globals()
+        if not sprite.get("isStage"):
+            self._add_unresolved_globals(stage)
 
         # Public name-based views for test convenience
         self.variables = _NameView(self._vars, self._var_name_to_ids)
         self.lists = _NameView(self._lists, self._list_name_to_ids)
 
-    def _add_unresolved_globals(self) -> None:
+    def _add_unresolved_globals(self, stage=None) -> None:
         """Create the variables and lists the blocks use without defining, as globals.
 
         A sprite loaded on its own is like one uploaded into an empty project:
@@ -355,6 +938,12 @@ class ScratchEmulator:
                 continue
             if identifier in (self._vars if kind == VARIABLES else self._lists):
                 continue
+            if stage is not None:
+                names = stage._var_name_to_ids if kind == VARIABLES else stage._list_name_to_ids
+                if name in names:
+                    remap[identifier] = names[name][0]
+                    continue
+                names[name] = [identifier]
             winner = created.setdefault((kind, name), identifier)
             if winner != identifier:
                 remap[identifier] = winner
@@ -513,6 +1102,11 @@ class ScratchEmulator:
         chain()
 
     def _compile_chain(self, block_id: str | None):
+        if block_id is None:
+            return _nothing
+        compiled = _ProcedureCompiler(self).compile(block_id)
+        if compiled is not None:
+            return compiled
         statements = []
         while block_id is not None:
             block = self.blocks[block_id]
@@ -565,7 +1159,7 @@ class ScratchEmulator:
 
             def run():
                 counts[opcode] += 1
-                variables[var_id] = numeric(variables[var_id]) + numeric(value())
+                variables[var_id] = _js_value(numeric(variables[var_id]) + numeric(value()))
 
         elif opcode == "data_deletealloflist":
             list_id = fields["LIST"][1]
@@ -683,35 +1277,24 @@ class ScratchEmulator:
             procedures = self._procedures
             exec_chain = self._exec_chain
             argument_ids = json.loads(mutation.get("argumentids") or "[]")
-            if not argument_ids:
-                def run():
-                    counts[opcode] += 1
-                    if proccode not in procedures:
-                        raise ValueError(f"procedure not found: {proccode}")
-                    try:
-                        exec_chain(procedures[proccode])
-                    except _StopScript:
-                        pass
-            else:
-                names = self._argument_names(proccode)
-                arguments = [
-                    (names.get(identifier), value_of(inputs[identifier]))
-                    for identifier in argument_ids if identifier in inputs
-                ]
-                frames = self._arguments
+            names = self._argument_names(proccode) if argument_ids else {}
+            arguments = [
+                (names.get(identifier), value_of(inputs[identifier]))
+                for identifier in argument_ids if identifier in inputs
+            ]
+            frames = self._arguments
 
-                def run():
-                    counts[opcode] += 1
-                    if proccode not in procedures:
-                        raise ValueError(f"procedure not found: {proccode}")
-                    frames.append({name: value() for name, value in arguments})
-                    try:
-                        exec_chain(procedures[proccode])
-                    except _StopScript:
-                        pass
-                    finally:
-                        frames.pop()
-
+            def run():
+                counts[opcode] += 1
+                if proccode not in procedures:
+                    raise ValueError(f"procedure not found: {proccode}")
+                frames.append({name: value() for name, value in arguments})
+                try:
+                    exec_chain(procedures[proccode])
+                except _StopScript:
+                    pass
+                finally:
+                    frames.pop()
         elif opcode == "control_stop":
             option = fields["STOP_OPTION"][0]
             if option != "this script":
@@ -807,18 +1390,8 @@ class ScratchEmulator:
                 self._set_costume(number - 1)
 
     def _set_costume(self, index) -> None:
-        """``RenderedTarget.setCostume``: rounded, wrapped into the costumes.
-
-        ``MathUtil.wrapClamp`` wraps in doubles, so a huge index lands where
-        its rounding puts it, as in Scratch, not at its exact remainder.
-        """
-        if not math.isfinite(index):
-            index = 0
-        index = float(jsmath.round(index))
-        count = len(self._costume_names)
-        if count:
-            wrapped = index - float(math.floor(index / count)) * count
-            self._current_costume = int(wrapped) if abs(wrapped) <= _EXACT_INTEGER else wrapped
+        """``RenderedTarget.setCostume``: rounded, wrapped into the costumes."""
+        self._current_costume = _wrap_costume_index(index, len(self._costume_names))
 
     def _eval_reporter(self, block_id: str):
         """Evaluate a reporter block (one that returns a value)."""
@@ -890,6 +1463,20 @@ class ScratchEmulator:
     def _compile_reporter(self, block_id: str):
         block = self.blocks[block_id]
         opcode = block["opcode"]
+        reporter = self._build_reporter(block, opcode)
+        counts = self.opcode_counts
+
+        def counted():
+            counts[opcode] += 1
+            return reporter()
+
+        if getattr(reporter, "numeric", False):
+            counted.numeric = True
+        if hasattr(reporter, "constant"):
+            counted.constant = reporter.constant
+        return counted
+
+    def _build_reporter(self, block: dict, opcode: str):
         inputs = block.get("inputs", {})
         fields = block.get("fields", {})
         value_of = self._compile_input
@@ -904,29 +1491,12 @@ class ScratchEmulator:
             right = number_of(inputs["NUM2"])
             if opcode == "operator_mod":
                 def mod():
-                    # scratch-vm: n % m (a truncated remainder), plus m when
-                    # the result's sign differs from m's. A remainder by zero,
-                    # or of an infinity, is NaN.
-                    a, b = left(), right()
-                    if (
-                        a.__class__ is int and b.__class__ is int and b != 0
-                        and -_EXACT_INTEGER <= a <= _EXACT_INTEGER
-                    ):
-                        return a % b
-                    if b == 0 or not math.isfinite(a) or b != b:
-                        return math.nan
-                    result = math.fmod(a, b)
-                    return result + b if result / b < 0 else result
+                    return _scratch_mod(left(), right())
                 mod.numeric = True
                 return mod
 
             def divide():
-                a, b = left(), right()
-                if b != 0:
-                    return a / b
-                if a == 0:
-                    return math.nan
-                return math.copysign(math.inf, a * math.copysign(1, b))
+                return _scratch_divide(left(), right())
             divide.numeric = True
             return divide
 
@@ -967,9 +1537,7 @@ class ScratchEmulator:
             value = number_of(inputs["NUM"])
 
             def round_half_up():
-                # JavaScript's Math.round, which rounds once: floor(x + 0.5)
-                # rounds 0.49999999999999994 up.
-                return jsmath.round(value())
+                return _sem.jsmath.round(value())
             round_half_up.numeric = True
             return round_half_up
 
@@ -982,27 +1550,12 @@ class ScratchEmulator:
             return lambda: time.perf_counter() - started[0]
 
         if opcode == "sensing_dayssince2000":
-            epoch = 946_684_800  # 2000-01-01 in Unix time
-            return lambda: (time.time() - epoch) / 86_400
+            return lambda: (time.time() - _DAYS_EPOCH_UNIX) / _SECONDS_PER_DAY
 
         if opcode == "operator_random":
             low_of = value_of(inputs["FROM"])
             high_of = value_of(inputs["TO"])
-            numeric = self._scratch_numeric
-
-            def random_value():
-                import random
-                low_value, high_value = low_of(), high_of()
-                low, high = numeric(low_value), numeric(high_value)
-                low, high = min(low, high), max(low, high)
-                if low == high:
-                    return low
-                # Whole-number bounds, by Cast.isInt of the raw values ("1.0"
-                # isn't one), pick a whole number.
-                if _js_is_int(low_value) and _js_is_int(high_value):
-                    return low + math.floor(random.random() * (high + 1 - low))
-                return random.random() * (high - low) + low
-            return random_value
+            return lambda: _scratch_random(low_of(), high_of())
 
         if opcode == "argument_reporter_string_number":
             name = fields["VALUE"][0]
@@ -1030,21 +1583,14 @@ class ScratchEmulator:
             lists = self._lists
             return lambda: len(lists.get(list_id, ()))
 
-        if opcode == "data_itemnumoflist":
+        if opcode in ("data_itemnumoflist", "data_listcontainsitem"):
             list_id = fields["LIST"][1]
             item_of = value_of(inputs["ITEM"])
             lists = self._lists
-            compare = self._scratch_compare
 
             def item_number():
-                wanted = item_of()
-                # Scratch returns a 1-based index, or 0 if not found. The VM
-                # uses Cast.compare, so "1" also matches " 1" and "01".
-                for index, value in enumerate(lists.get(list_id, ())):
-                    if compare(value, wanted) == 0:
-                        return index + 1
-                return 0
-            return item_number
+                return _list_item_num(lists.get(list_id, ()), item_of())
+            return (lambda: bool(item_number())) if opcode == "data_listcontainsitem" else item_number
 
         if opcode == "operator_length":
             text = value_of(inputs["STRING"])
@@ -1053,15 +1599,7 @@ class ScratchEmulator:
         if opcode == "operator_letter_of":
             letter_of = self._compile_numeric(inputs["LETTER"])
             text_of = value_of(inputs["STRING"])
-
-            def letter():
-                # scratch-vm: charAt(toNumber(LETTER) - 1), of UTF-16 units.
-                index = letter_of() - 1
-                string = _js_string(text_of())
-                if index < 0 or index >= _utf16_length(string):
-                    return ""
-                return _utf16_unit(string, int(index))
-            return letter
+            return lambda: _scratch_letter_of(letter_of(), text_of())
 
         if opcode == "operator_join":
             first = value_of(inputs["STRING1"])
@@ -1106,57 +1644,7 @@ class ScratchEmulator:
 
     @staticmethod
     def _compile_mathop(value, op):
-        # scratch-vm's mathop, with JavaScript's Math functions as V8
-        # computes them (see jsmath), so results match to the last bit.
-        if op == "abs":
-            return lambda: abs(value())
-        if op == "floor":
-            return lambda: jsmath.floor(value())
-        if op == "ceiling":
-            return lambda: jsmath.ceil(value())
-        if op == "sqrt":
-            def square_root():
-                number = value()
-                return math.sqrt(number) if number >= 0 else math.nan
-            return square_root
-        if op == "ln":
-            return lambda: jsmath.log(float(value()))
-        if op == "log":
-            # Math.log(n) / Math.LN10, not log10.
-            return lambda: jsmath.log(float(value())) / 2.302585092994046
-        if op == "e ^":
-            return lambda: jsmath.exp(float(value()))
-        if op == "10 ^":
-            return lambda: jsmath.pow(10.0, float(value()))
-        if op in {"sin", "cos"}:
-            function = jsmath.sin if op == "sin" else jsmath.cos
-
-            def trigonometry():
-                # parseFloat(Math.sin((Math.PI * n) / 180).toFixed(10))
-                return jsmath.to_fixed(function(math.pi * float(value()) / 180), 10)
-            return trigonometry
-        if op == "tan":
-            def tangent():
-                # scratch-vm's MathUtil.tan: exact infinities at ±90 degrees,
-                # otherwise rounded like sin and cos.
-                number = float(value())
-                if not math.isfinite(number):
-                    return math.nan
-                angle = math.fmod(number, 360)
-                if angle in {90, -270}:
-                    return math.inf
-                if angle in {-90, 270}:
-                    return -math.inf
-                return jsmath.to_fixed(jsmath.tan(math.pi * angle / 180), 10)
-            return tangent
-        if op in {"asin", "acos", "atan"}:
-            function = {"asin": jsmath.asin, "acos": jsmath.acos, "atan": jsmath.atan}[op]
-            # (Math.asin(n) * 180) / Math.PI
-            return lambda: function(float(value())) * 180 / math.pi
-
-        def unknown():
-            raise NotImplementedError(f"unknown mathop: {op}")
-        return unknown
+        return lambda: _scratch_mathop(op, value())
 
     def _get_substack(self, input_spec) -> str | None:
         """Extract a substack block ID from a SUBSTACK input."""
@@ -1169,112 +1657,27 @@ class ScratchEmulator:
 
     @classmethod
     def _list_index(cls, value, length: int, *, accept_all: bool = False):
-        """``Cast.toListIndex``: a 1-based index into a list of ``length``, or 0
-        when it is invalid; ``"all"`` when ``accept_all`` and it says so."""
-        if value.__class__ is not int and value.__class__ is not float:
-            if value == "all":
-                return "all" if accept_all else 0
-            if value == "last":
-                return length
-            if value in ("random", "any"):
-                import random
-                return random.randint(1, length) if length else 0
-        number = cls._scratch_numeric(value)
-        if not math.isfinite(number):
-            return 0
-        index = math.floor(number)
-        return index if 1 <= index <= length else 0
+        return _sem_list_index(value, length, accept_all=accept_all)
 
     @classmethod
     def _to_number(cls, value):
-        """A literal as the number it spells, when that loses nothing.
-
-        scratch-vm keeps a number field's text as it is and casts it where
-        it's used. Reading it as a number once is faster, and only when the
-        number turns back into the same text (``"10"``, not ``"1.0"`` or
-        ``"1e3"``) does it make no difference anywhere.
-        """
-        if not isinstance(value, str):
-            return _js_value(value)
-        number = cls._scratch_number(value)
-        if number is None or number != number or value.strip(_JS_WHITESPACE) != value:
-            return value
-        if math.isfinite(number) and number == int(number):
-            number = int(number)
-        return number if _js_string(number) == value else value
+        return _sem_to_number(value)
 
     @staticmethod
     def _scratch_number(value):
-        """Convert to a number as JavaScript's ``Number`` does.
-
-        Returns None if the value cannot be cast. Empty and whitespace-only
-        strings are 0, and ``0x``, ``0o`` and ``0b`` prefixes and ``Infinity``
-        are read; Python's ``inf``, ``nan``, non-ASCII digits and digit
-        underscores are not. Integers past 2**53 are doubles, as in JavaScript.
-        """
-        kind = value.__class__
-        if kind is float:
-            return value
-        if kind is int or kind is bool:
-            value = int(value)
-            if -_EXACT_INTEGER <= value <= _EXACT_INTEGER:
-                return value
-            return float(value)
-        if kind is not str:
-            return None
-        s = value.strip(_JS_WHITESPACE)
-        if s == "":
-            return 0
-        if _JS_RADIX_NUMBER.fullmatch(s):
-            whole = int(s, 0)
-            return float(whole) if whole < 2**1024 else math.inf
-        if _JS_DECIMAL_NUMBER.fullmatch(s):
-            return float(s)
-        return None
+        return _sem_number(value)
 
     @classmethod
     def _scratch_round(cls, value) -> int:
-        """Round a loop count like ``Math.round(Cast.toNumber(value))``."""
-        number = cls._scratch_numeric(value)
-        if not math.isfinite(number):
-            return 0 if math.isnan(number) or number < 0 else 2**31
-        return int(jsmath.round(number))
+        return _sem_round(value)
 
     @classmethod
     def _scratch_compare(cls, left, right) -> float:
-        """Compare like the Scratch VM's ``Cast.compare``.
-
-        Empty and whitespace-only strings are not numbers here, so ``""`` is
-        not equal to ``0``. Non-numeric values compare as lowercase strings.
-        """
-        def is_whitespace(value):
-            return isinstance(value, str) and value.strip(_JS_WHITESPACE) == ""
-
-        left_number = cls._scratch_number(left)
-        right_number = cls._scratch_number(right)
-        if left_number == 0 and is_whitespace(left):
-            left_number = None
-        elif right_number == 0 and is_whitespace(right):
-            right_number = None
-        if (
-            left_number is None or right_number is None
-            or math.isnan(left_number) or math.isnan(right_number)
-        ):
-            left_text = _js_lower(_js_string(left))
-            right_text = _js_lower(_js_string(right))
-            if _astral(left_text) or _astral(right_text):
-                # JavaScript orders strings by UTF-16 code units.
-                left_text, right_text = _utf16_key(left_text), _utf16_key(right_text)
-            return (left_text > right_text) - (left_text < right_text)
-        if left_number == right_number:
-            return 0
-        return left_number - right_number
+        return _sem_compare(left, right)
 
     @classmethod
     def _scratch_numeric(cls, value):
-        """``Cast.toNumber``: what can't be read as a number, and NaN, is 0."""
-        converted = cls._scratch_number(value)
-        return 0 if converted is None or converted != converted else converted
+        return _sem_numeric(value)
 
 
 class ProjectEmulator:

@@ -27,7 +27,6 @@ MOVED = {
     "dynamic": "capture.dynamic",
     "experts": "models.experts",
     "export_options": "config.export_options",
-    "fast": "models.fast",
     "frontend": "capture.frontend",
     "generation_blocks": "sprite.generation_blocks",
     "graph": "capture.graph",

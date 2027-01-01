@@ -14,8 +14,8 @@
   "EntryPoint",
   "EntryPointResult",
   "ExportProgram",
-  "FastConfig",
-  "FastLayerConfig",
+  "CompressionConfig",
+  "LayerCompressionConfig",
   "GenerationProgram",
   "GenerationResult",
   "INTERFACE_VERSION",
@@ -96,8 +96,6 @@
   "BenchmarkAnalysis",
   "BenchmarkCase",
   "COMPARISON",
-  "EXACT_TIMINGS",
-  "FAST_TIMINGS",
   "LEGACY_TIMINGS",
   "REPEATS",
   "STORAGE_SIZES",
@@ -144,7 +142,6 @@
   "at_length",
   "check_entry_lengths",
   "check_lengths",
-  "fast_reference",
   "float64_copy",
   "normalize_dynamic",
   "per_unit_result",
@@ -193,13 +190,6 @@
  "cattorch.export_options": [
   "validate_export_options",
   "validate_model_and_inputs"
- ],
- "cattorch.fast": [
-  "FastConfig",
-  "FastLayerConfig",
-  "log",
-  "prepare_fast_matmul_weights",
-  "prepare_fast_model"
  ],
  "cattorch.frontend": [
   "CapturedGraph",
@@ -496,7 +486,6 @@
  ],
  "cattorch.util.instruction.optimized_common": [
   "argument_at",
-  "quick_gelu_of",
   "sigmoid_of",
   "tanh_gelu_inner",
   "tanh_of"
@@ -509,7 +498,6 @@
  ],
  "cattorch.util.instruction.optimized_elementwise": [
   "ARITHMETIC_EXPRESSION_KERNEL",
-  "FAST_GELU_KERNEL",
   "PAIRED_LINEAR_SWIGLU_KERNEL",
   "SWIGLU_KERNEL",
   "elementwise_kernel"
@@ -518,7 +506,6 @@
   "CAUSAL_SCORE_KERNEL",
   "CAUSAL_SOFTMAX_KERNEL",
   "CAUSAL_VALUE_MATMUL_KERNEL",
-  "FAST_CAUSAL_SOFTMAX_KERNEL",
   "GROUPED_MIN_MACS",
   "LINEAR_KERNEL",
   "LOW_RANK_MATMUL_KERNEL",
@@ -537,8 +524,6 @@
  ],
  "cattorch.util.instruction.optimized_normalization": [
   "BATCH_NORM_KERNEL",
-  "FAST_LAYER_NORM_KERNEL",
-  "FAST_SOFTMAX_KERNEL",
   "LAYER_NORM_KERNEL",
   "LOG_SOFTMAX_KERNELS",
   "MEAN_KERNEL",

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
-import dataclasses
 import math
 import os
 import re
@@ -53,6 +53,27 @@ def _normalise_inputs(example_inputs):
     return (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
 
 
+def _failed_output(expected: torch.Tensor, actual: list) -> VerifyResult:
+    return VerifyResult(False, 0, tuple(expected.shape), len(actual),
+                        math.inf, math.inf, math.inf, None)
+
+
+def _check_top_ids(expected, largest, ids, atol, rtol) -> VerifyResult:
+    # Equal logits can select different IDs, but every ID must be real and unique.
+    indices = []
+    for raw in ids:
+        value = ScratchEmulator._scratch_number(raw)
+        if (
+            isinstance(raw, bool) or (isinstance(raw, str) and not raw.strip())
+            or value is None or not 0 <= value < expected.numel() or int(value) != value
+        ):
+            return _failed_output(largest, ids)
+        indices.append(int(value))
+    if len(indices) != largest.numel() or len(set(indices)) != len(indices):
+        return _failed_output(largest, ids)
+    return _compare_values(largest, expected[indices].tolist(), atol=atol, rtol=rtol)
+
+
 def _compare_values(
     expected: torch.Tensor,
     raw_actual: list,
@@ -60,10 +81,12 @@ def _compare_values(
     atol: float,
     rtol: float,
 ) -> VerifyResult:
+    if expected.dtype != torch.bool and any(isinstance(v, bool) for v in raw_actual):
+        return _failed_output(expected, raw_actual)
     expected_values = expected.detach().cpu().to(torch.float64).flatten()
     try:
         actual_values = torch.tensor([float(value) for value in raw_actual], dtype=torch.float64)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, OverflowError) as error:
         raise UnsupportedModelError("generated output contains a non-numeric Scratch value") from error
     expected_count = expected_values.numel()
     actual_count = actual_values.numel()
@@ -584,10 +607,11 @@ class _GenerationReference:
 
     def __init__(self, model, program, registry, *, quantization, storage, sig_figs):
         self.whole: str | None = None
+        self.registry = registry
         if isinstance(program, GenerationProgram):
             method = resolved_generation_method(model, program)
             require_method(model, method, ", which GenerationProgram(method=...) names")
-            module = method_leaves(copy.deepcopy(model).float(), method)
+            module = method_leaves(copy.deepcopy(model).eval().float(), method)
             self.model = _stored_reference(
                 registry.adapt_model(module, _copy=False),
                 quantization=quantization, storage=storage, sig_figs=sig_figs,
@@ -613,11 +637,13 @@ class _GenerationReference:
         # A Hugging Face model's step is cattorch's own code, so its logits
         # come from the model's forward over every token read instead.
         if states is None:
+            if any(module.training for module in model.modules()):
+                model = copy.deepcopy(model).eval()
             adapted = adapted_recurrent_model(model)
             owned, states, step = adapted.module, adapted.states, adapted.step
             self.whole = adapted.reference
         else:
-            owned = copy.deepcopy(model).float()
+            owned = copy.deepcopy(model).eval().float()
         states = float32_states(states)
         export = step_program(states, step)
         self.model = _program_reference(
@@ -631,7 +657,13 @@ class _GenerationReference:
         self.read = 0
 
     def logits(self, tokens: list[int]) -> torch.Tensor:
-        with torch.no_grad(), _reading_stored_uses(self.model):
+        from cattorch.models.experts import _expert_family_context
+
+        with (
+            torch.no_grad(),
+            _reading_stored_uses(self.model),
+            _expert_family_context(self.registry.expert_families),
+        ):
             if self.states is None or self.whole is not None:
                 value = torch.tensor([tokens], dtype=torch.long)
                 run = self.model if self.whole is None else getattr(self.model, self.whole)
@@ -695,11 +727,14 @@ def _verify_generation(
 
     vocabulary = sprite.vocabulary_size if isinstance(sprite, GenerationResult) else None
     if vocabulary is None:
+        from cattorch.models.experts import _expert_family_context
+
         run = (
             reference.model if reference.states is None
             else lambda value: getattr(reference.model, reference.step)(value, *reference.initial)
         )
-        vocabulary = probe_vocabulary(run) or int(reference.logits([0]).numel())
+        with _expert_family_context(registry.expert_families):
+            vocabulary = probe_vocabulary(run) or int(reference.logits([0]).numel())
     if calls is None:
         calls = _generation_calls(vocabulary, reference.max_context)
     tokens: list[int] = []
@@ -741,15 +776,10 @@ def _verify_generation(
             if top_k:
                 values_found = emulator.read_public_list(interface.TOP_K_VALUES)
                 ids_found = emulator.read_public_list(interface.TOP_K_IDS)
-                largest = torch.topk(expected, len(values_found)).values
+                assert program.top_k is not None
+                largest = torch.topk(expected, program.top_k).values
                 outputs.append(_compare_values(largest, values_found, atol=atol, rtol=rtol))
-                # Ties may list either ID, so the IDs are checked by the
-                # logits they point at.
-                try:
-                    pointed = expected[[int(float(value)) for value in ids_found]]
-                except (ValueError, IndexError):
-                    pointed = torch.full((len(ids_found),), math.nan)
-                outputs.append(_compare_values(largest, pointed.tolist(), atol=atol, rtol=rtol))
+                outputs.append(_check_top_ids(expected, largest, ids_found, atol, rtol))
         results.append(ProgramCallVerifyResult(
             entrypoint=block,
             passed=status == expected_status and all(value.passed for value in outputs),
@@ -809,8 +839,10 @@ def _expected_generation_status(
         if max_context is not None and len(values) > max_context:
             return interface.too_many_items(tokens)
     for value in values:
-        number = float(value)
-        if not number.is_integer() or not 0 <= number < vocabulary:
+        number = ScratchEmulator._scratch_number(value)
+        if isinstance(value, bool) or (isinstance(value, str) and not value.strip()):
+            return interface.invalid_item(tokens)
+        if number is None or not float(number).is_integer() or not 0 <= number < vocabulary:
             return interface.invalid_item(tokens)
     if block == "decode" and max_context is not None and cached >= max_context:
         return interface.CONTEXT_FULL
@@ -909,23 +941,37 @@ def _verify_tensors(
             "the sprite's output lists don't match the model's tensor outputs: "
             f"expected {output_names}, found {tuple(sorted(actual_names))}"
         )
+    ok = emulator.status() == OK
     comparisons = tuple(
         _compare_values(
             value, emulator.read_public_list(name), atol=atol, rtol=rtol,
-        )
+        ) if ok else _failed_output(value, emulator.read_public_list(name))
         for value, name in zip(leaves, output_names)
     )
-    approximate = sprite.approximate_operations if isinstance(sprite, TranspileResult) else ()
     if len(comparisons) == 1:
-        return dataclasses.replace(comparisons[0], approximate_operations=approximate)
+        return comparisons[0]
     return MultiOutputVerifyResult(
         passed=all(result.passed for result in comparisons),
         outputs=comparisons,
-        approximate_operations=approximate,
     )
 
 
 Sprite = str | Path | TranspileResult | ProgramResult | GenerationResult
+
+
+_IN_MEMORY_SPRITE: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "cattorch_in_memory_sprite", default=None,
+)
+
+
+@contextlib.contextmanager
+def use_in_memory_sprite(sprite: dict):
+    """Supply an in-memory sprite dict to ``verify`` without reading a ``.sprite3``."""
+    token = _IN_MEMORY_SPRITE.set(sprite)
+    try:
+        yield
+    finally:
+        _IN_MEMORY_SPRITE.reset(token)
 
 
 def _sprite_json(sprite, result_type, kind: str) -> dict:
@@ -938,6 +984,9 @@ def _sprite_json(sprite, result_type, kind: str) -> dict:
     read and explained.
     """
     if isinstance(sprite, result_type):
+        cached = _IN_MEMORY_SPRITE.get()
+        if cached is not None and cached.get("name") == sprite.sprite_name:
+            return cached
         return read_json(sprite.path)
     if isinstance(sprite, (str, os.PathLike)) and not isinstance(sprite, bytes):
         path = input_file(sprite, ".sprite3", parameter="sprite")

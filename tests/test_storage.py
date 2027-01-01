@@ -122,10 +122,11 @@ def test_length_limiter_handles_an_extreme_fifteen_symbol_distribution():
     "precision,values",
     [
         ("float32", [0.0, -0.0, 1.0, -2.5, 1e-30, 12345.25]),
-        ("float16", [0.0, -0.0, 1.0, -2.5, 0.001, 123.5, 70_000, math.inf, -math.inf, math.nan]),
+        ("float16", [0.0, -0.0, 1.0, -2.5, 0.001, 123.5, 70_000]),
     ],
 )
 def test_scratch_base92_decoder_round_trips_ieee_values(precision, values):
+    values = [*values, math.inf, -math.inf, math.nan, -math.nan, -1.0]
     payload = encode_values(values, precision)
     program = build_unpack_program([
         EncodedList("weights", "payload", payload, precision),
@@ -346,15 +347,15 @@ def test_compressed_static_shard_limits_cover_values_and_scales():
     tensors = {
         "f32": torch.ones(50_001),
         "f16": torch.ones(100_001),
-        "int": torch.ones(200_000, 1),
+        "int": torch.full((200_000, 1), 127.0),
     }
     assert _static_storage_shard_limits(tensors, StorageConfig()) == {
-        "W_f32": 50_000, "W_f16": 50_000, "W_int": 50_000,
+        "W_f32": 200_000, "W_f16": 200_000, "W_int": 200_000,
     }
     assert _static_storage_shard_limits(
         tensors,
         StorageConfig(precision="float16"),
-    ) == {"W_f32": 100_000, "W_f16": 100_000, "W_int": 100_000}
+    ) == {"W_f32": 200_000, "W_f16": 200_000, "W_int": 200_000}
     for scales, limit in (("float32", 50_000), ("float16", 100_000)):
         storage = quantized_storage(StorageConfig(), QuantizationConfig(
             bits=8, group_size=1, min_quantized_values=1, scale_precision=scales,
@@ -362,12 +363,13 @@ def test_compressed_static_shard_limits_cover_values_and_scales():
         assert _static_storage_shard_limits({"int": tensors["int"]}, storage) == {"W_int": limit}
 
 
-def test_default_float32_export_shards_for_temporary_decode_limit(tmp_path):
+def test_default_float32_export_chunks_decode_without_premature_sharding(tmp_path):
     torch.manual_seed(81)
     model = torch.nn.Linear(256, 256, bias=False).eval()
+    x = torch.randn(1, 256)
     result = transpile(
         model,
-        torch.randn(1, 256),
+        x,
         tmp_path / "large-f32",
         codegen=CodegenConfig(unrolling="compact", id_namespace=""),
     )
@@ -375,15 +377,55 @@ def test_default_float32_export_shards_for_temporary_decode_limit(tmp_path):
     emulator = SpriteEmulator(sprite)
     emulator.run_procedure("cattorch init")
 
-    weight_lengths = [
-        len(emulator.lists[name])
+    weight_lists = [
+        emulator.lists[name]
         for name in emulator._list_name_to_ids
         if name.startswith("_W_")
     ]
-    # Float32 storage caps a list at 50,000 values: the Linear kernel cuts
-    # the weight at whole four-row groups below that, not mid-row.
-    assert weight_lengths == [49_152, 16_384]
-    assert sum(weight_lengths) == model.weight.numel()
+    # Chunked Base92 decoding keeps float32 weights unsharded up to 200,000 items
+    # even though 65,536 float32 values need 262,144 temporary decoded bytes.
+    assert [len(values) for values in weight_lists] == [model.weight.numel()]
+    emulator.lists["input"] = x.flatten().tolist()
+    emulator.run_procedure("cattorch forward")
+    expected = model(x).detach().reshape(-1)
+    actual = torch.tensor(emulator.lists["output"], dtype=expected.dtype)
+    assert len(actual) == len(expected)
+    assert torch.allclose(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float16"])
+def test_chunked_float_unpack_supports_weights_above_byte_limit(
+    tmp_path, small_list_limit, precision,
+):
+    small_list_limit(260)
+    torch.manual_seed(82)
+    in_features = 10 if precision == "float32" else 20
+    out_features = 8
+    model = torch.nn.Linear(in_features, out_features, bias=False).eval()
+    x = torch.randn(1, in_features)
+    result = transpile(
+        model,
+        x,
+        tmp_path / f"chunked-{precision}",
+        storage=StorageConfig(precision=precision),
+        codegen=CodegenConfig(unrolling="compact", id_namespace=""),
+    )
+    sprite = load_sprite(result.path)
+    emulator = SpriteEmulator(sprite)
+    emulator.run_procedure("cattorch init")
+
+    weight_lists = [
+        emulator.lists[name]
+        for name in emulator._list_name_to_ids
+        if name.startswith("_W_")
+    ]
+    assert [len(values) for values in weight_lists] == [model.weight.numel()]
+    emulator.lists["input"] = x.flatten().tolist()
+    emulator.run_procedure("cattorch forward")
+    expected = model(x).detach().reshape(-1)
+    actual = torch.tensor(emulator.lists["output"], dtype=expected.dtype)
+    atol = 1e-4 if precision == "float32" else 2e-2
+    assert torch.allclose(actual, expected, atol=atol, rtol=atol)
 
 
 def test_quantization_scale_rounding_handles_underflow_and_rejects_overflow():
@@ -413,7 +455,7 @@ def test_emulator_enforces_vanilla_scratch_list_item_limit(monkeypatch):
     assert emulator.lists["values"] == [1, 2]
 
 
-def test_float16_storage_is_explicitly_lossy_in_exact_mode(tmp_path):
+def test_float16_storage_is_explicitly_lossy(tmp_path):
     torch.manual_seed(41)
     model = TinyLinear().eval()
     value = torch.randn(2, 3)
@@ -422,7 +464,6 @@ def test_float16_storage_is_explicitly_lossy_in_exact_mode(tmp_path):
         model,
         value,
         str(path),
-        optimization="exact",
         storage=StorageConfig(precision="float16"),
     )
     sprite = load_sprite(path.with_suffix(".sprite3"))
@@ -814,3 +855,63 @@ def test_prepare_for_save_leaves_the_data_of_a_fresh_export(tmp_path, options):
     for identifier, (name, value) in sprite["variables"].items():
         # Counters and other numbers change; nothing grows past one.
         assert len(str(emulator._vars[identifier])) <= max(len(str(value)), 24), name
+
+
+@pytest.mark.parametrize(
+    "precision,values",
+    [
+        ("uint8", [0, 1, 7, 128, 255]),
+        ("uint16", [0, 256, 2049, 4096, 65_535]),
+        ("uint24", [0, 65_536, 200_000, 16_777_215]),
+    ],
+)
+def test_uint_decoder_round_trips_exact_unsigned_integers(precision, values):
+    from cattorch.storage.codecs import _uint_bytes
+    from cattorch.storage.decoders import build_decoder_programs
+
+    specs = [EncodedList("indices", "payload", "", precision, payload_bytes=_uint_bytes(values, precision))]
+    program = build_shared_unpack_program(specs)
+    decoders = build_decoder_programs(specs)
+    sprite = program.compile()
+    sprite["currentCostume"] = 0
+    sprite["costumes"] = [{"name": character} for character in BASE92_ALPHABET]
+    from cattorch.sprite.procedures import add_warp_procedure
+
+    for index, (name, sub) in enumerate(decoders.items()):
+        add_warp_procedure(sprite, name, sub, x=960, y=480 + index * 120)
+    emulator = SpriteEmulator(sprite)
+    emulator.run()
+    assert emulator.lists["indices"] == values
+
+
+def test_quantized_and_float16_index_tables_skip_float32_decoder(tmp_path):
+    class IndexedBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = torch.nn.Embedding(4096, 16)
+            self.proj = torch.nn.Linear(16, 16, bias=False)
+            self.register_buffer("positions", torch.arange(4096))
+
+        def forward(self, x, idx):
+            return self.proj(x) + self.emb(self.positions[idx])
+
+    torch.manual_seed(96)
+    model = IndexedBlock().eval()
+    x = torch.randn(2, 16)
+    idx = torch.tensor([0, 3000])
+    for label, kwargs, atol in (
+        ("f16", {"storage": StorageConfig(precision="float16")}, 1e-2),
+        ("q8", {"quantization": QuantizationConfig(bits=8, group_size=16, scale_precision="float16", min_quantized_values=64)}, 0.05),
+        ("q4", {"quantization": QuantizationConfig(bits=4, group_size=16, scale_precision="float16", min_quantized_values=64)}, 0.4),
+    ):
+        result = transpile(model, (x, idx), tmp_path / label, **kwargs)
+        sprite = load_sprite(result.path)
+        procs = {
+            block["mutation"]["proccode"].lstrip("_")
+            for block in sprite["blocks"].values()
+            if block.get("opcode") == "procedures_prototype"
+        }
+        assert not any("decode float32" in proc for proc in procs), label
+        assert any("decode uint" in proc for proc in procs), label
+        assert not any("f32 powers" in entry[0] for entry in sprite["lists"].values()), label
+        assert verify(model, (x, idx), result, atol=atol).passed

@@ -10,7 +10,9 @@ from pathlib import Path
 _SUFFIXES = (".sprite3", ".sb3")
 
 
-def output_file(path, suffix: str, *, parameter: str = "output_path") -> Path:
+def output_file(
+    path, suffix: str, *, parameter: str = "output_path", _check_fs: bool | None = None,
+) -> Path:
     """The file ``path`` names, with ``suffix`` appended unless it already ends in it.
 
     The suffix is compared without regard to case, and other dots stay in the
@@ -36,10 +38,16 @@ def output_file(path, suffix: str, *, parameter: str = "output_path") -> Path:
             f"{parameter} {text!r} doesn't name a file, only its extension; give it a "
             f"name, such as 'model{suffix}'"
         )
-    if Path(text).is_dir():
+    if _check_fs is None:
+        from cattorch.scratch.finalize import is_capturing_sprite_in_memory
+
+        check_fs = not is_capturing_sprite_in_memory()
+    else:
+        check_fs = _check_fs
+    if check_fs and Path(text).is_dir():
         raise ValueError(f"{parameter} {text!r} is a directory; name a file in it")
     result = Path(text) if Path(text).suffix.lower() == suffix else Path(f"{text}{suffix}")
-    if result.is_dir():
+    if check_fs and result.is_dir():
         raise ValueError(f"{parameter} {str(result)!r} is a directory")
     return result
 
@@ -53,7 +61,7 @@ def input_file(path, suffix: str, *, parameter: str) -> Path:
     given is a file, that one is read: a renamed file, or one of another
     kind passed by mistake, which the reader can then explain.
     """
-    result = output_file(path, suffix, parameter=parameter)
+    result = output_file(path, suffix, parameter=parameter, _check_fs=True)
     if not result.exists() and Path(path).is_file():
         return Path(path)
     return result

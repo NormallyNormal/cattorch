@@ -316,16 +316,14 @@ class _FactorizedPair(torch.nn.Module):
         return self.b(torch.relu(self.a(value)))
 
 
-def test_override_names_a_parameter_fast_mode_factorizes(tmp_path):
-    from cattorch import FastConfig, FastLayerConfig
+def test_override_names_a_parameter_compression_factorizes(tmp_path):
+    from cattorch import CompressionConfig, LayerCompressionConfig
 
     torch.manual_seed(0)
     result, _ = _transpile(
-        _FactorizedPair().eval(), torch.randn(1, 64), tmp_path / "fast",
-        optimization="fast",
-        fast_config=FastConfig(
-            activations=False, layer_norm=False, softmax=False,
-            layers=FastLayerConfig(rank=16),
+        _FactorizedPair().eval(), torch.randn(1, 64), tmp_path / "compressed",
+        compression=CompressionConfig(
+            layers=LayerCompressionConfig(rank=16),
         ),
         quantization=QuantizationConfig(
             bits=4, min_quantized_values=1024, overrides={"a.weight": 8},

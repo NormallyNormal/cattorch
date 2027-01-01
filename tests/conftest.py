@@ -52,3 +52,11 @@ def small_list_limit(monkeypatch):
         return limit
 
     return apply
+
+
+def pytest_configure(config):
+    from hypothesis import settings
+
+    settings.register_profile("standard", max_examples=24, derandomize=True, deadline=None)
+    settings.register_profile("extended", max_examples=250, deadline=None, print_blob=True)
+    settings.load_profile(os.environ.get("CATTORCH_TEST_PROFILE", "standard"))

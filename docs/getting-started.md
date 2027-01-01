@@ -172,7 +172,7 @@ print(check.passed, check.max_abs_error)
 
 Float16 storage makes the sprite smaller but can change its output. Check the
 error on representative inputs before using it. For more options, see
-[storage and quantization](storage.md), [optimization modes](optimization.md),
+[storage and quantization](storage.md), [model optimization and compression](optimization.md),
 and [code generation](code-generation.md).
 
 Next: [supported models and operations](supported-models.md) or the full

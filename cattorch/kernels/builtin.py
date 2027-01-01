@@ -13,15 +13,18 @@ from functools import partial
 import torch
 
 from cattorch import interface
+from cattorch.kernels import numerics
 from cattorch.kernels.api import Kernel, KernelContext
 from cattorch.kernels.generic import _reduction_layout
 from cattorch.kernels.common import (
+    _batched_sum_statements,
     _broadcast_index,
     _static_unrolled_repeat,
     _unrolled_offset_dot_statements,
     sigmoid_of,
     tanh_of,
 )
+from cattorch.scratch.dsl import current_unroll_limit
 from cattorch.scratch import (
     add,
     append,
@@ -32,12 +35,15 @@ from cattorch.scratch import (
     for_each,
     gt,
     if_,
+    if_else,
     item,
     length,
     lt,
     mathop,
+    mod,
     mul,
     repeat,
+    repeat_until,
     replace,
     set_var,
     static_unrolled_repeat,
@@ -61,6 +67,30 @@ def _validate_rotary_embedding(ctx: KernelContext) -> str | None:
     return None
 
 
+def _rotary_trig_indices(
+    ctx: KernelContext,
+    cosine,
+    sine,
+    output_shape: tuple[int, ...],
+    first_index,
+    second_index,
+):
+    """Build cosine/sine index expressions and share one table when shapes match."""
+    same_shape = tuple(cosine.shape) == tuple(sine.shape)
+    shared_table = False
+    indices = {}
+    for name, tensor in (("cos", cosine), ("sin", sine)):
+        map_name = "_rope index map" if same_shape else f"_rope {name} map"
+        low, low_table = _broadcast_index(tensor.shape, output_shape, map_name, first_index)
+        high, high_table = _broadcast_index(tensor.shape, output_shape, map_name, second_index)
+        table = low_table if low_table is not None else high_table
+        if table is not None and not (same_shape and shared_table):
+            ctx.static_list(map_name, table)
+            shared_table = same_shape
+        indices[name] = (low, high)
+    return indices["cos"], indices["sin"]
+
+
 def _emit_rotary_embedding(ctx: KernelContext):
     """Fused exact pairwise rotary embedding application."""
     value, cosine, sine = ctx.inputs["value"], ctx.inputs["cosine"], ctx.inputs["sine"]
@@ -71,26 +101,13 @@ def _emit_rotary_embedding(ctx: KernelContext):
     out = ctx.output.list
     even = var(index)
     odd = add(var(index), 1)
-    cos_even, cos_even_map = _broadcast_index(
-        cosine.shape, output_shape, "_rope cos map", even,
+    (cos_even, cos_odd), (sin_even, sin_odd) = _rotary_trig_indices(
+        ctx, cosine, sine, output_shape, even, odd,
     )
-    cos_odd, cos_odd_map = _broadcast_index(
-        cosine.shape, output_shape, "_rope cos map", odd,
-    )
-    sin_even, sin_even_map = _broadcast_index(
-        sine.shape, output_shape, "_rope sin map", even,
-    )
-    sin_odd, sin_odd_map = _broadcast_index(
-        sine.shape, output_shape, "_rope sin map", odd,
-    )
-    if cos_even_map is not None or cos_odd_map is not None:
-        ctx.static_list("_rope cos map", cos_even_map or cos_odd_map)
-    if sin_even_map is not None or sin_odd_map is not None:
-        ctx.static_list("_rope sin map", sin_even_map or sin_odd_map)
     pair = (
-        append(out, add(
+        append(out, sub(
             mul(item(value.list, even), item(cosine.list, cos_even)),
-            mul(mul(-1, item(value.list, odd)), item(sine.list, sin_even)),
+            mul(item(value.list, odd), item(sine.list, sin_even)),
         )),
         append(out, add(
             mul(item(value.list, odd), item(cosine.list, cos_odd)),
@@ -122,15 +139,9 @@ def _emit_rotary_half(ctx: KernelContext):
     out = ctx.output.list
     first = var(index)
     second = add(var(index), half)
-    indices = {}
-    for name, tensor in (("cos", cosine), ("sin", sine)):
-        map_name = f"_rope {name} map"
-        low, table = _broadcast_index(tensor.shape, output_shape, map_name, first)
-        high, _ = _broadcast_index(tensor.shape, output_shape, map_name, second)
-        if table is not None:
-            ctx.static_list(map_name, table)
-        indices[name] = (low, high)
-    (cos_low, cos_high), (sin_low, sin_high) = indices["cos"], indices["sin"]
+    (cos_low, cos_high), (sin_low, sin_high) = _rotary_trig_indices(
+        ctx, cosine, sine, output_shape, first, second,
+    )
     low_half = _static_unrolled_repeat(half, (
         append(out, sub(
             mul(item(value.list, first), item(cosine.list, cos_low)),
@@ -157,25 +168,32 @@ def _emit_rotary_half(ctx: KernelContext):
 def _emit_topk(ctx: KernelContext, *, values: bool):
     """Select the ``k`` largest or smallest entries along one dimension.
 
-    Each group is scanned ``k`` times, marking chosen positions in a scratch
-    list, so the cost is ``k`` passes over the dimension. That suits the small
-    ``k`` of MoE routers and sampling. Ties keep the lower position. The
-    ``cattorch.topk_values`` target writes values and ``cattorch.topk_indices``
-    writes zero-based positions.
+    Each group runs in one pass: ``k == 1`` tracks the best item in scalar
+    variables, and ``k > 1`` maintains a sorted length-``k`` buffer whose
+    threshold filters out non-candidates in a single comparison. Ties keep the
+    lower position. The ``cattorch.topk_values`` target writes values and
+    ``cattorch.topk_indices`` writes zero-based positions.
     """
     source = ctx.inputs["value"]
     shape = source.shape
     k = int(ctx.scalars["k"])
-    dim = int(ctx.scalars["dim"]) % len(shape)
+    dim = int(ctx.scalars["dim"]) % max(len(shape), 1)
     compare = gt if ctx.scalars["largest"] else lt
-    extent = shape[dim]
+    extent = shape[dim] if shape else 1
+    if not 0 <= k <= extent:
+        raise ValueError(f"topk: selected index k out of range (k={k}, extent={extent})")
+    out = ctx.output.list
+    if not shape:
+        # PyTorch returns a scalar even for topk(scalar, k=0).
+        return (clear(out), append(out, item(source.list, 1) if values else 0))
     stride = math.prod(shape[dim + 1:])
-    groups = math.prod(shape) // extent
+    groups = math.prod(shape) // extent if extent else 0
+    if k <= 0 or extent <= 0 or groups <= 0:
+        return (clear(out),)
     _, _, bases, _ = _reduction_layout(shape, (dim,))
-    for name in ("group", "base", "index", "position", "best", "acc"):
-        ctx.temp_var(name)
-    bases_list = ctx.static_list("topk_bases", [base + 1 for base in bases])
-    taken = ctx.temp_list("topk_taken", extent)
+    bases_list = ctx.static_list("topk_bases", [base + 1 for base in bases]) if groups > 1 else None
+    if groups > 1:
+        ctx.temp_var("group")
     order_list = scratch = None
     order = []
     if stride != 1:
@@ -188,38 +206,126 @@ def _emit_topk(ctx: KernelContext, *, values: bool):
                     order.append(group * k + rank + 1)
         order_list = ctx.static_list("topk_order", order)
         scratch = ctx.temp_list("topk_scratch", len(order))
-    out = ctx.output.list
 
+    base_expr = item(bases_list, var("group")) if bases_list is not None else bases[0] + 1
     candidate = item(source.list, var("index"))
-    scan = (
-        set_var("best", 0),
-        set_var("index", var("base")),
-        set_var("position", 1),
-        repeat(extent, (
-            if_(eq(item(taken, var("position")), 0), (
-                if_(
-                    # The first untaken position always becomes the best.
-                    eq(var("best"), 0),
-                    (set_var("best", var("position")), set_var("acc", candidate)),
-                ),
+    if k == 1:
+        for name in ("base", "index", "position", "best", "acc"):
+            ctx.temp_var(name)
+        body = (
+            set_var("base", base_expr),
+            set_var("best", 1),
+            set_var("acc", item(source.list, var("base"))),
+            set_var("index", add(var("base"), stride) if stride != 1 else add(var("base"), 1)),
+            set_var("position", 2),
+            repeat(extent - 1, (
                 if_(compare(candidate, var("acc")), (
                     set_var("best", var("position")), set_var("acc", candidate),
                 )),
+                change_var("index", stride),
+                change_var("position", 1),
             )),
-            change_var("index", stride),
-            change_var("position", 1),
-        )),
-        replace(taken, var("best"), 1),
-        append(out, var("acc") if values else sub(var("best"), 1)),
-    )
-    body = (
-        clear(taken),
-        repeat(extent, (append(taken, 0),)),
-        set_var("base", item(bases_list, var("group"))),
-        repeat(k, scan),
-        change_var("group", 1),
-    )
-    program_body = [clear(out), set_var("group", 1), repeat(groups, body)]
+            append(out, var("acc") if values else sub(var("best"), 1)),
+            *((change_var("group", 1),) if groups > 1 else ()),
+        )
+    else:
+        initial = k
+        rest = extent - initial
+        direct_out = groups == 1 and stride == 1
+        vals = out if direct_out and values else ctx.temp_list("topk_vals", initial)
+        ids = (
+            None if values
+            else (out if direct_out else ctx.temp_list("topk_ids", initial))
+        )
+        for name in ("index", "position", "cand", "pos", "probe", "done"):
+            ctx.temp_var(name)
+        if initial > 1:
+            ctx.temp_var("filled")
+        if rest > 0:
+            ctx.temp_var("threshold")
+
+        def insert_sorted(start_pos):
+            shift_body = [
+                replace(vals, add(var("pos"), 1), var("probe")),
+                *((replace(ids, add(var("pos"), 1), item(ids, var("pos"))),) if not values else ()),
+                change_var("pos", -1),
+            ]
+            return (
+                set_var("pos", start_pos),
+                set_var("done", 0),
+                repeat_until(eq(var("done"), 1), (
+                    if_else(
+                        gt(var("pos"), 0),
+                        (
+                            set_var("probe", item(vals, var("pos"))),
+                            if_else(
+                                compare(var("cand"), var("probe")),
+                                tuple(shift_body),
+                                (set_var("done", 1),),
+                            ),
+                        ),
+                        (set_var("done", 1),),
+                    ),
+                )),
+                replace(vals, add(var("pos"), 1), var("cand")),
+                *((replace(ids, add(var("pos"), 1), sub(var("position"), 1)),) if not values else ()),
+            )
+
+        body_steps: list = []
+        if vals != out:
+            body_steps.append(clear(vals))
+        if ids is not None and ids != out:
+            body_steps.append(clear(ids))
+        body_steps.extend((
+            set_var("index", base_expr),
+            set_var("position", 1),
+            append(vals, candidate),
+            *((append(ids, 0),) if not values else ()),
+        ))
+        if initial > 1:
+            body_steps.extend((
+                change_var("index", stride),
+                set_var("position", 2),
+                set_var("filled", 1),
+                repeat(initial - 1, (
+                    append(vals, 0),
+                    *((append(ids, 0),) if not values else ()),
+                    set_var("cand", candidate),
+                    *insert_sorted(var("filled")),
+                    change_var("filled", 1),
+                    change_var("index", stride),
+                    change_var("position", 1),
+                )),
+            ))
+        if rest > 0:
+            body_steps.extend((
+                set_var("threshold", item(vals, initial)),
+                repeat(rest, (
+                    set_var("cand", candidate),
+                    if_(compare(var("cand"), var("threshold")), (
+                        *insert_sorted(initial - 1),
+                        set_var("threshold", item(vals, initial)),
+                    )),
+                    change_var("index", stride),
+                    change_var("position", 1),
+                )),
+            ))
+        if not direct_out:
+            src_list = vals if values else ids
+            body_steps.extend((
+                set_var("pos", 1),
+                repeat(initial, (
+                    append(out, item(src_list, var("pos"))),
+                    change_var("pos", 1),
+                )),
+            ))
+        if groups > 1:
+            body_steps.append(change_var("group", 1))
+        body = tuple(body_steps)
+    if groups == 1:
+        program_body = [clear(out), *body]
+    else:
+        program_body = [clear(out), set_var("group", 1), repeat(groups, body)]
     if stride != 1:
         program_body += [
             clear(scratch),
@@ -278,14 +384,13 @@ def _validate_cached_attention(ctx: KernelContext) -> str | None:
     return None
 
 
-def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
+def _emit_cached_attention(ctx: KernelContext):
     """One causal attention step over the generation K/V cache lists.
 
     Appends the new key and value rows to their caches, then for each query
     head scores it against every cached key (``cache_tokens`` of them),
     softmaxes and applies the cached values. Grouped-query heads share the key
-    and value head ``head // kv_groups``. The exact kernel subtracts the row
-    maximum; the fast kernel (``softmax`` flag) skips it.
+    and value head ``head // kv_groups``.
 
     A positive ``window`` attends only to the last ``window`` cached tokens.
     ``slopes`` adds ``slope * (key - query)`` per head (ALiBi), and ``sinks``
@@ -305,6 +410,24 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
     stride = int(ctx.options.get("cache_stride", 0))
     key_stride = stride or key_row
     value_stride = stride or value_row
+    k_cache_shards = tuple(ctx.options.get("k_cache_shards", ()))
+    v_cache_shards = tuple(ctx.options.get("v_cache_shards", ()))
+    tokens_per_shard = int(ctx.options.get("cache_tokens_per_shard", 0))
+    sharded_cache = tokens_per_shard > 0 and len(k_cache_shards) > 1 and len(v_cache_shards) == len(k_cache_shards)
+    if sharded_cache:
+        k_shard_lists = (k_cache.list, *k_cache_shards[1:])
+        v_shard_lists = (v_cache.list, *v_cache_shards[1:])
+        for extra_list in (*k_cache_shards[1:], *v_cache_shards[1:]):
+            if extra_list not in ctx._lists:
+                ctx._lists.append(extra_list)
+        shard_slices = tuple(
+            (idx * tokens_per_shard, min((idx + 1) * tokens_per_shard, capacity), k_list, v_list)
+            for idx, (k_list, v_list) in enumerate(zip(k_shard_lists, v_shard_lists))
+        )
+    else:
+        k_shard_lists = (k_cache.list,)
+        v_shard_lists = (v_cache.list,)
+        shard_slices = ((0, capacity, k_cache.list, v_cache.list),)
     base_name = ctx.options.get("cache_base_variable")
     base = 0
     if base_name:
@@ -313,8 +436,10 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
     for name in (
         "copy_index", "cache_tokens", "query_start", "left_index", "key_offset",
         "key_head", "value_head", "heads_on_key", "feature", "value_index",
-        "score_index", "sum", "denominator", "score", *(() if fast else ("maximum",)),
+        "score_index", "sum", "denominator", "score", "maximum",
         *(("attend_tokens", "first_token") if window else ()),
+        *(("shard_tok",) if sharded_cache else ()),
+        *(("shard_start", "shard_end") if sharded_cache and window else ()),
         *(("head_number",) if slopes is not None or sinks is not None else ()),
         *(("key_distance",) if slopes is not None else ()),
     ):
@@ -331,12 +456,54 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
             )),
         )
 
+    def _for_each_cache_shard(build_body):
+        statements = []
+        for s_start, s_end, k_list, v_list in shard_slices:
+            if window:
+                start_setup = (
+                    set_var("shard_start", s_start),
+                    if_(gt(var("first_token"), s_start), (set_var("shard_start", var("first_token")),)),
+                    set_var("shard_end", s_end),
+                    if_(lt(var("cache_tokens"), s_end), (set_var("shard_end", var("cache_tokens")),)),
+                    set_var("shard_tok", sub(var("shard_end"), var("shard_start"))),
+                )
+                guard = gt(var("shard_tok"), 0)
+                offset_from_shard = lambda expr, st: add(expr, mul(sub(var("shard_start"), s_start), st))
+                statements.extend((
+                    *start_setup,
+                    if_(guard, build_body(k_list, v_list, var("shard_tok"), offset_from_shard)),
+                ))
+            else:
+                tok_setup = (
+                    set_var("shard_tok", s_end - s_start),
+                    if_(lt(var("cache_tokens"), s_end), (set_var("shard_tok", sub(var("cache_tokens"), s_start)),)),
+                )
+                statements.append(if_(
+                    gt(var("cache_tokens"), s_start),
+                    (*tok_setup, *build_body(k_list, v_list, var("shard_tok"), lambda expr, _st: expr)),
+                ))
+        return tuple(statements)
+
+    def _append_dispatch(slices):
+        if len(slices) == 1:
+            _s_start, _s_end, k_list, v_list = slices[0]
+            return (*append_row(k.list, k_list, key_row), *append_row(v.list, v_list, value_row))
+        mid = len(slices) // 2
+        split = slices[mid][0]
+        return (if_else(
+            lt(var(position), split),
+            _append_dispatch(slices[:mid]),
+            _append_dispatch(slices[mid:]),
+        ),)
+
     dot = _unrolled_offset_dot_statements(
         width, left_list=q.list, right_list=k_cache.list, right_offset="key_offset",
     )
+    if slopes is not None:
+        ctx.temp_var("slope")
     logit = mul(var("sum"), scale)
     if slopes is not None:
-        logit = add(logit, mul(item(slopes.list, var("head_number")), var("key_distance")))
+        logit = add(logit, mul(var("slope"), var("key_distance")))
     sink = None if sinks is None else item(sinks.list, var("head_number"))
     # Without a window every cached token is attended, from the first.
     tokens = var("attend_tokens") if window else var("cache_tokens")
@@ -344,57 +511,299 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
     def from_first(start, stride):
         return add(start, mul(var("first_token"), stride)) if window else start
 
-    if fast:
-        score_step = (
-            set_var("score", mathop("e ^", logit)),
-            append(scores, var("score")),
-            change_var("denominator", var("score")),
-        )
-    else:
-        score_step = (
-            set_var("score", logit),
-            append(scores, var("score")),
-            if_(gt(var("score"), var("maximum")), (set_var("maximum", var("score")),)),
-        )
+    score_step = (
+        set_var("score", logit),
+        append(scores, var("score")),
+        if_(gt(var("score"), var("maximum")), (set_var("maximum", var("score")),)),
+    )
     if slopes is not None:
         score_step += (change_var("key_distance", 1),)
     sink_term = () if sink is None else (
-        change_var("denominator", mathop("e ^", sink if fast else sub(sink, var("maximum")))),
+        change_var("denominator", mathop("e ^", sub(sink, var("maximum")))),
     )
-    normalize = sink_term if fast else (
-        set_var("denominator", 0),
-        set_var("score_index", 1),
-        repeat(tokens, (
-            set_var("score", mathop("e ^", sub(item(scores, var("score_index")), var("maximum")))),
-            replace(scores, var("score_index"), var("score")),
-            change_var("denominator", var("score")),
-            change_var("score_index", 1),
-        )),
-        *sink_term,
-    )
-    head = (
-        clear(scores),
-        # A sink takes part in the maximum, so the shifted exponents stay small.
-        *(() if fast else (set_var("maximum", -1e300 if sink is None else sink),)),
-        set_var("denominator", 0),
-        set_var("key_offset", from_first(
-            sub(var("key_head"), var("query_start")), key_stride,
-        )),
-        *(() if slopes is None else (
-            set_var("key_distance", sub(
-                var("first_token") if window else 0, var(position),
+    limit = current_unroll_limit()
+    if sharded_cache:
+        def _build_score_shard(k_list, _v_list, tok_expr, shift_offset):
+            shard_dot = _unrolled_offset_dot_statements(
+                width, left_list=q.list, right_list=k_list, right_offset="key_offset",
+            )
+            return (
+                set_var("key_offset", shift_offset(sub(var("key_head"), var("query_start")), key_stride)),
+                repeat(tok_expr, (
+                    set_var("sum", 0),
+                    set_var("left_index", var("query_start")),
+                    *shard_dot,
+                    *score_step,
+                    change_var("key_offset", key_stride),
+                )),
+            )
+
+        score_loop = _for_each_cache_shard(_build_score_shard)
+    else:
+        score_loop = (
+            repeat(tokens, (
+                set_var("sum", 0),
+                set_var("left_index", var("query_start")),
+                *dot,
+                *score_step,
+                change_var("key_offset", key_stride),
             )),
-        )),
-        repeat(tokens, (
+        )
+    if limit >= 4:
+        for name in ("tokens4", "tokens_rem"):
+            ctx.temp_var(name)
+        tokens4 = var("tokens4")
+        tokens_rem = var("tokens_rem")
+        norm_step = lambda off: (
+            set_var(
+                "score",
+                mathop("e ^", sub(
+                    item(scores, add(var("score_index"), off) if off else var("score_index")),
+                    var("maximum"),
+                )),
+            ),
+            replace(scores, add(var("score_index"), off) if off else var("score_index"), var("score")),
+            change_var("denominator", var("score")),
+        )
+        normalize = (
+            set_var("denominator", 0),
+            set_var("score_index", 1),
+            repeat(tokens4, (
+                *(stmt for off in range(4) for stmt in norm_step(off)),
+                change_var("score_index", 4),
+            )),
+            repeat(tokens_rem, (
+                *norm_step(0),
+                change_var("score_index", 1),
+            )),
+            *sink_term,
+        )
+    else:
+        normalize = (
+            set_var("denominator", 0),
+            set_var("score_index", 1),
+            repeat(tokens, (
+                set_var("score", mathop("e ^", sub(item(scores, var("score_index")), var("maximum")))),
+                replace(scores, var("score_index"), var("score")),
+                change_var("denominator", var("score")),
+                change_var("score_index", 1),
+            )),
+            *sink_term,
+        )
+    if limit >= 4:
+        for name in ("tokens4", "tokens_rem", *(("shard_tokens4", "shard_tokens_rem") if sharded_cache else ())):
+            ctx.temp_var(name)
+        tokens4 = var("tokens4")
+        tokens_rem = var("tokens_rem")
+        if sharded_cache:
+            shard_tokens4 = var("shard_tokens4")
+            shard_tokens_rem = var("shard_tokens_rem")
+
+            def _build_single_value_shard(_k_list, v_list, tok_expr, shift_offset):
+                return (
+                    set_var("shard_tokens4", mathop("floor", div(tok_expr, 4))),
+                    set_var("shard_tokens_rem", mod(tok_expr, 4)),
+                    set_var("value_index", shift_offset(add(var("value_head"), var("feature")), value_stride)),
+                    repeat(shard_tokens4, (
+                        set_var("sum", add(
+                            add(
+                                add(
+                                    add(
+                                        var("sum"),
+                                        mul(item(scores, var("score_index")), item(v_list, var("value_index"))),
+                                    ),
+                                    mul(item(scores, add(var("score_index"), 1)), item(v_list, add(var("value_index"), value_stride))),
+                                ),
+                                mul(item(scores, add(var("score_index"), 2)), item(v_list, add(var("value_index"), 2 * value_stride))),
+                            ),
+                            mul(item(scores, add(var("score_index"), 3)), item(v_list, add(var("value_index"), 3 * value_stride))),
+                        )),
+                        change_var("score_index", 4),
+                        change_var("value_index", 4 * value_stride),
+                    )),
+                    repeat(shard_tokens_rem, (
+                        change_var("sum", mul(
+                            item(scores, var("score_index")),
+                            item(v_list, var("value_index")),
+                        )),
+                        change_var("score_index", 1),
+                        change_var("value_index", value_stride),
+                    )),
+                )
+
+            single_value_loop = (
+                set_var("sum", 0),
+                set_var("score_index", 1),
+                *_for_each_cache_shard(_build_single_value_shard),
+                append(out, div(var("sum"), var("denominator"))),
+                change_var("feature", 1),
+            )
+        else:
+            single_value_loop = (
+                set_var("sum", 0),
+                set_var("score_index", 1),
+                set_var("value_index", from_first(
+                    add(var("value_head"), var("feature")), value_stride,
+                )),
+                repeat(tokens4, (
+                    set_var("sum", add(
+                        add(
+                            add(
+                                add(
+                                    var("sum"),
+                                    mul(item(scores, var("score_index")), item(v_cache.list, var("value_index"))),
+                                ),
+                                mul(item(scores, add(var("score_index"), 1)), item(v_cache.list, add(var("value_index"), value_stride))),
+                            ),
+                            mul(item(scores, add(var("score_index"), 2)), item(v_cache.list, add(var("value_index"), 2 * value_stride))),
+                        ),
+                        mul(item(scores, add(var("score_index"), 3)), item(v_cache.list, add(var("value_index"), 3 * value_stride))),
+                    )),
+                    change_var("score_index", 4),
+                    change_var("value_index", 4 * value_stride),
+                )),
+                repeat(tokens_rem, (
+                    change_var("sum", mul(
+                        item(scores, var("score_index")),
+                        item(v_cache.list, var("value_index")),
+                    )),
+                    change_var("score_index", 1),
+                    change_var("value_index", value_stride),
+                )),
+                append(out, div(var("sum"), var("denominator"))),
+                change_var("feature", 1),
+            )
+        def make_grouped_value(group_width: int):
+            sum_names = tuple(f"sum {chr(ord('a') + i)}" for i in range(group_width))
+            for name in (*sum_names, "p0", "p1", "p2", "p3"):
+                ctx.temp_var(name)
+
+            def v_expr(v_list: str, svar: str, f_off: int):
+                expr = var(svar)
+                for t in range(4):
+                    off = t * value_stride + f_off
+                    vi = add(var("value_index"), off) if off else var("value_index")
+                    expr = add(expr, mul(var(f"p{t}"), item(v_list, vi)))
+                return set_var(svar, expr)
+
+            if sharded_cache:
+                def _build_grouped_shard(_k_list, v_list, tok_expr, shift_offset):
+                    return (
+                        set_var("shard_tokens4", mathop("floor", div(tok_expr, 4))),
+                        set_var("shard_tokens_rem", mod(tok_expr, 4)),
+                        set_var("value_index", shift_offset(add(var("value_head"), var("feature")), value_stride)),
+                        repeat(shard_tokens4, (
+                            *(
+                                set_var(
+                                    f"p{t}",
+                                    item(scores, add(var("score_index"), t) if t else var("score_index")),
+                                )
+                                for t in range(4)
+                            ),
+                            *(v_expr(v_list, sum_names[c], c) for c in range(group_width)),
+                            change_var("score_index", 4),
+                            change_var("value_index", 4 * value_stride),
+                        )),
+                        repeat(shard_tokens_rem, (
+                            set_var("p0", item(scores, var("score_index"))),
+                            *(
+                                change_var(
+                                    sum_names[c],
+                                    mul(var("p0"), item(v_list, add(var("value_index"), c) if c else var("value_index"))),
+                                )
+                                for c in range(group_width)
+                            ),
+                            change_var("score_index", 1),
+                            change_var("value_index", value_stride),
+                        )),
+                    )
+
+                return (
+                    *(set_var(name, 0) for name in sum_names),
+                    set_var("score_index", 1),
+                    *_for_each_cache_shard(_build_grouped_shard),
+                    *(append(out, div(var(name), var("denominator"))) for name in sum_names),
+                    change_var("feature", group_width),
+                )
+
+            return (
+                *(set_var(name, 0) for name in sum_names),
+                set_var("score_index", 1),
+                set_var("value_index", from_first(
+                    add(var("value_head"), var("feature")), value_stride,
+                )),
+                repeat(tokens4, (
+                    *(
+                        set_var(
+                            f"p{t}",
+                            item(scores, add(var("score_index"), t) if t else var("score_index")),
+                        )
+                        for t in range(4)
+                    ),
+                    *(v_expr(v_cache.list, sum_names[c], c) for c in range(group_width)),
+                    change_var("score_index", 4),
+                    change_var("value_index", 4 * value_stride),
+                )),
+                repeat(tokens_rem, (
+                    set_var("p0", item(scores, var("score_index"))),
+                    *(
+                        change_var(
+                            sum_names[c],
+                            mul(var("p0"), item(v_cache.list, add(var("value_index"), c) if c else var("value_index"))),
+                        )
+                        for c in range(group_width)
+                    ),
+                    change_var("score_index", 1),
+                    change_var("value_index", value_stride),
+                )),
+                *(append(out, div(var(name), var("denominator"))) for name in sum_names),
+                change_var("feature", group_width),
+            )
+
+        value_loop = []
+        remaining = value_width
+        if limit >= 8 and remaining >= 8:
+            groups8, remaining = divmod(remaining, 8)
+            grouped8 = make_grouped_value(8)
+            if groups8 == 1:
+                value_loop.extend(grouped8)
+            else:
+                value_loop.append(repeat(groups8, grouped8))
+        if remaining >= 4:
+            groups4, remaining = divmod(remaining, 4)
+            grouped4 = make_grouped_value(4)
+            if groups4 == 1:
+                value_loop.extend(grouped4)
+            else:
+                value_loop.append(repeat(groups4, grouped4))
+        if remaining == 1:
+            value_loop.extend(single_value_loop)
+        elif remaining > 1:
+            value_loop.append(repeat(remaining, single_value_loop))
+        value_projection = tuple(value_loop)
+    elif sharded_cache:
+        def _build_compact_value_shard(_k_list, v_list, tok_expr, shift_offset):
+            return (
+                set_var("value_index", shift_offset(add(var("value_head"), var("feature")), value_stride)),
+                repeat(tok_expr, (
+                    change_var("sum", mul(
+                        item(scores, var("score_index")),
+                        item(v_list, var("value_index")),
+                    )),
+                    change_var("score_index", 1),
+                    change_var("value_index", value_stride),
+                )),
+            )
+
+        value_projection = (repeat(value_width, (
             set_var("sum", 0),
-            set_var("left_index", var("query_start")),
-            *dot,
-            *score_step,
-            change_var("key_offset", key_stride),
-        )),
-        *normalize,
-        set_var("feature", 0),
-        repeat(value_width, (
+            set_var("score_index", 1),
+            *_for_each_cache_shard(_build_compact_value_shard),
+            append(out, div(var("sum"), var("denominator"))),
+            change_var("feature", 1),
+        )),)
+    else:
+        value_projection = (repeat(value_width, (
             set_var("sum", 0),
             set_var("score_index", 1),
             set_var("value_index", from_first(
@@ -410,7 +819,25 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
             )),
             append(out, div(var("sum"), var("denominator"))),
             change_var("feature", 1),
+        )),)
+    head = (
+        clear(scores),
+        # A sink takes part in the maximum, so the shifted exponents stay small.
+        set_var("maximum", "-Infinity" if sink is None else sink),
+        set_var("key_offset", from_first(
+            sub(var("key_head"), var("query_start")), key_stride,
         )),
+        *(() if slopes is None else (
+            set_var("slope", item(slopes.list, var("head_number"))),
+            set_var("key_distance", sub(
+                var("first_token") if window else 0, var(position),
+            )),
+        )),
+        *score_loop,
+        *normalize,
+        set_var("feature", 0),
+        if_else(numerics.finite(var("maximum")), tuple(value_projection),
+                (repeat(width, (append(out, numerics.nan()),)),)),
         change_var("query_start", width),
         *(() if slopes is None and sinks is None else (change_var("head_number", 1),)),
         change_var("heads_on_key", 1),
@@ -430,6 +857,14 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
             )),
             set_var("attend_tokens", sub(var("cache_tokens"), var("first_token"))),
         )),
+        *(
+            (
+                set_var("tokens4", mathop("floor", div(tokens, 4))),
+                set_var("tokens_rem", mod(tokens, 4)),
+            )
+            if limit >= 4
+            else ()
+        ),
         *(() if slopes is None and sinks is None else (set_var("head_number", 1),)),
         set_var("query_start", 1),
         set_var("key_head", add(base, 1)),
@@ -443,8 +878,10 @@ def _emit_cached_attention(ctx: KernelContext, *, fast: bool):
         # hidden prefill token never reads: keep the cache append, skip the rest.
         attend = (if_(eq(var(ctx.temp_var(str(gate))), 1), attend),)
     return (
-        *append_row(k.list, k_cache.list, key_row),
-        *append_row(v.list, v_cache.list, value_row),
+        *(_append_dispatch(shard_slices) if sharded_cache else (
+            *append_row(k.list, k_cache.list, key_row),
+            *append_row(v.list, v_cache.list, value_row),
+        )),
         *attend,
     )
 
@@ -484,6 +921,92 @@ def _emit_sequence_row(ctx: KernelContext):
     )
 
 
+def _validate_anchored_rope_pair(ctx: KernelContext) -> str | None:
+    anchor_cos = ctx.inputs["anchor_cos"].shape
+    anchor_sin = ctx.inputs["anchor_sin"].shape
+    if len(anchor_cos) != 2 or anchor_cos != anchor_sin:
+        return "anchored_rope_pair anchors must be matching 2D tables"
+    freqs = anchor_cos[-1]
+    if freqs < 1:
+        return "anchored_rope_pair requires at least one frequency"
+    if int(ctx.scalars["stride"]) < 1:
+        return "anchored_rope_pair stride must be positive"
+    if int(ctx.scalars["layout"]) not in (0, 1):
+        return "anchored_rope_pair layout must be 0 (half) or 1 (pair)"
+    if len(ctx.scalars["delta_cos"]) != freqs or len(ctx.scalars["delta_sin"]) != freqs:
+        return "anchored_rope_pair delta vectors must match the anchor width"
+    return None
+
+
+def _emit_anchored_rope_pair(ctx: KernelContext):
+    """Reconstruct a ``(cos, sin)`` RoPE row pair via bounded angle-addition steps."""
+    anchor_cos = ctx.inputs["anchor_cos"]
+    anchor_sin = ctx.inputs["anchor_sin"]
+    freqs = anchor_cos.shape[-1]
+    stride = int(ctx.scalars["stride"])
+    layout = int(ctx.scalars["layout"])
+    delta_cos = [float(value) for value in ctx.scalars["delta_cos"]]
+    delta_sin = [float(value) for value in ctx.scalars["delta_sin"]]
+    dc_list = ctx.static_list("rope delta cos", delta_cos)
+    ds_list = ctx.static_list("rope delta sin", delta_sin)
+    sin_buf = ctx.temp_list("rope sin row", freqs if layout == 0 else freqs * 2)
+    position = ctx.temp_var(_POSITION)
+    anchor_idx = ctx.temp_var("anchor_index")
+    steps = ctx.temp_var("steps")
+    freq_i = ctx.temp_var("freq")
+    c = ctx.temp_var("cos")
+    s = ctx.temp_var("sin")
+    dc = ctx.temp_var("dc")
+    ds = ctx.temp_var("ds")
+    nc = ctx.temp_var("nc")
+    out = ctx.output.list
+
+    if layout == 0:
+        emit_pair = (
+            append(out, var(c)),
+            append(sin_buf, var(s)),
+        )
+        finish = (
+            for_each(freq_i, freqs, (append(out, item(out, var(freq_i))),)),
+            repeat(2, (
+                for_each(freq_i, freqs, (append(out, item(sin_buf, var(freq_i))),)),
+            )),
+        )
+    else:
+        emit_pair = (
+            append(out, var(c)),
+            append(out, var(c)),
+            append(sin_buf, var(s)),
+            append(sin_buf, var(s)),
+        )
+        finish = (
+            for_each(freq_i, freqs * 2, (append(out, item(sin_buf, var(freq_i))),)),
+        )
+
+    return (
+        clear(out),
+        clear(sin_buf),
+        set_var(anchor_idx, add(mul(mathop("floor", div(var(position), stride)), freqs), 1)),
+        set_var(steps, mod(var(position), stride)),
+        for_each(freq_i, freqs, (
+            set_var(c, item(anchor_cos.list, var(anchor_idx))),
+            set_var(s, item(anchor_sin.list, var(anchor_idx))),
+            set_var(dc, item(dc_list, var(freq_i))),
+            set_var(ds, item(ds_list, var(freq_i))),
+            if_(gt(var(steps), 0), (
+                repeat(var(steps), (
+                    set_var(nc, sub(mul(var(c), var(dc)), mul(var(s), var(ds)))),
+                    set_var(s, add(mul(var(s), var(dc)), mul(var(c), var(ds)))),
+                    set_var(c, var(nc)),
+                )),
+            )),
+            *emit_pair,
+            change_var(anchor_idx, 1),
+        )),
+        *finish,
+    )
+
+
 def _index_bases(index_shape, target_shape, dim: int) -> list[int]:
     """One-based flat positions in ``target_shape`` of each index entry, with
     the ``dim`` coordinate set to zero."""
@@ -502,19 +1025,23 @@ def _index_bases(index_shape, target_shape, dim: int) -> list[int]:
 
 def _validate_runtime_index(ctx: KernelContext) -> str | None:
     source, index = ctx.inputs["self"], ctx.inputs["index"]
-    if len(index.shape) != len(source.shape):
+    # PyTorch treats a scalar as a length-one vector for indexing.
+    source_shape, index_shape = source.shape or (1,), index.shape or (1,)
+    if len(index_shape) != len(source_shape):
         return "index must have as many dimensions as the input"
-    dim = int(ctx.scalars["dim"]) % max(len(source.shape), 1)
+    dim = int(ctx.scalars["dim"]) % len(source_shape)
     if any(
-        index.shape[axis] > source.shape[axis]
-        for axis in range(len(source.shape)) if axis != dim
+        index_shape[axis] > source_shape[axis]
+        for axis in range(len(source_shape)) if axis != dim
     ):
         return "index may not be larger than the input outside dim"
     src = ctx.inputs.get("src")
-    if src is not None and any(
-        index.shape[axis] > src.shape[axis] for axis in range(len(src.shape))
-    ):
-        return "index may not be larger than src"
+    if src is not None:
+        src_shape = src.shape or (1,)
+        if len(index_shape) != len(src_shape) or any(
+            size > available for size, available in zip(index_shape, src_shape)
+        ):
+            return "index may not be larger than src"
     return None
 
 
@@ -549,14 +1076,15 @@ def _emit_check_index(ctx: KernelContext):
     low, high = int(ctx.scalars["low"]), int(ctx.scalars["high"])
     status = ctx.temp_var(interface.STATUS_VARIABLE)
     position = ctx.temp_var("index")
+    count = ctx.temp_var("index count")
     invalid = interface.invalid_item(interface.input_name(int(ctx.scalars["position"])))
     value = item(index.list, var(position))
     out = ctx.output.list
     return (
         clear(out),
-        for_each(position, length(index.list), (
-            # Negative exactly when the index is outside low to high - 1.
-            if_(lt(mul(sub(value, low), sub(high - 1, value)), 0), (
+        set_var(count, length(index.list)),
+        for_each(position, var(count), (
+            *interface._index_checks(value, low, high, (
                 if_(eq(var(status), interface.OK), (set_var(status, invalid),)),
             )),
             append(out, value),
@@ -567,7 +1095,7 @@ def _emit_check_index(ctx: KernelContext):
 def _emit_gather(ctx: KernelContext):
     """``gather`` whose indices are computed at run time: one read per output."""
     source, index = ctx.inputs["self"], ctx.inputs["index"]
-    dim = int(ctx.scalars["dim"]) % len(source.shape)
+    dim = int(ctx.scalars["dim"]) % max(len(source.shape), 1)
     stride = math.prod(source.shape[dim + 1:])
     bases = ctx.static_list("gather_bases", _index_bases(index.shape, source.shape, dim))
     position = ctx.temp_var("index")
@@ -591,7 +1119,7 @@ def _emit_scatter_reduce(ctx: KernelContext, *, scalar: bool, default: str | Non
     ``include_self``. A mean also counts the values reaching each position.
     """
     source, index = ctx.inputs["self"], ctx.inputs["index"]
-    dim = int(ctx.scalars["dim"]) % len(source.shape)
+    dim = int(ctx.scalars["dim"]) % max(len(source.shape), 1)
     stride = math.prod(source.shape[dim + 1:])
     reduce = default or ctx.scalars.get("reduce") or "sum"
     include_self = bool(ctx.scalars.get("include_self", True))
@@ -609,7 +1137,7 @@ def _emit_scatter_reduce(ctx: KernelContext, *, scalar: bool, default: str | Non
     out = ctx.output.list
     current = item(out, var(target))
     if reduce in {"amax", "amin"}:
-        better = gt if reduce == "amax" else lt
+        better = gt if reduce == "amax" else numerics.smaller
         combine = (if_(better(written, current), (replace(out, var(target), written),)),)
     elif reduce in {"prod", "multiply"}:
         combine = (replace(out, var(target), mul(current, written)),)
@@ -666,7 +1194,7 @@ def _emit_scatter_reduce(ctx: KernelContext, *, scalar: bool, default: str | Non
 def _emit_scatter(ctx: KernelContext, *, scalar: bool):
     """``scatter`` whose indices are computed at run time: copy, then write."""
     source, index = ctx.inputs["self"], ctx.inputs["index"]
-    dim = int(ctx.scalars["dim"]) % len(source.shape)
+    dim = int(ctx.scalars["dim"]) % max(len(source.shape), 1)
     stride = math.prod(source.shape[dim + 1:])
     targets = ctx.static_list("scatter_targets", _index_bases(index.shape, source.shape, dim))
     position = ctx.temp_var("index")
@@ -741,16 +1269,30 @@ def _emit_recurrent_scan(ctx: KernelContext):
     def state_at(offset):
         return add(var("scan_state"), offset)
 
-    product = (
-        set_var("scan_acc", 0 if bias is None else item(bias.list, var("scan_unit"))),
-        set_var("scan_index", 1),
-        static_unrolled_repeat(previous, (
+    scan_batch = min(current_unroll_limit(), 8)
+    if scan_batch >= 2 and previous >= 2:
+        product_dot = _batched_sum_statements(
+            previous,
+            lambda offset: mul(
+                item(weight.list, add(var("scan_weight"), add(var("scan_index"), offset) if offset else var("scan_index"))),
+                item(state, state_at(add(var("scan_index"), offset) if offset else var("scan_index"))),
+            ),
+            accumulator="scan_acc",
+            advances=lambda step: (change_var("scan_index", step),),
+            batch=min(scan_batch, previous),
+        )
+    else:
+        product_dot = (static_unrolled_repeat(previous, (
             change_var("scan_acc", mul(
                 item(weight.list, add(var("scan_weight"), var("scan_index"))),
                 item(state, state_at(var("scan_index"))),
             )),
             change_var("scan_index", 1),
-        ), max_factor=4, priority=3),
+        ), max_factor=4, priority=3),)
+    product = (
+        set_var("scan_acc", 0 if bias is None else item(bias.list, var("scan_unit"))),
+        set_var("scan_index", 1),
+        *product_dot,
         append(recurrent, var("scan_acc")),
         change_var("scan_weight", previous),
         change_var("scan_unit", 1),
@@ -785,10 +1327,31 @@ def _emit_recurrent_scan(ctx: KernelContext):
     else:
         update = (
             set_var("scan_acc", gate(0)),
-            replace(state, state_at(unit), mul(var("scan_acc"), gt(var("scan_acc"), 0))),
+            if_else(gt(var("scan_acc"), 0), (
+                replace(state, state_at(unit), var("scan_acc")),
+            ), (replace(state, state_at(unit), 0),)),
         )
     project = ()
     if raw is not None:
+        if scan_batch >= 2 and hidden >= 2:
+            project_dot = _batched_sum_statements(
+                hidden,
+                lambda offset: mul(
+                    item(projection.list, add(var("scan_weight"), add(var("scan_index"), offset) if offset else var("scan_index"))),
+                    item(raw, add(var("scan_index"), offset) if offset else var("scan_index")),
+                ),
+                accumulator="scan_acc",
+                advances=lambda step: (change_var("scan_index", step),),
+                batch=min(scan_batch, hidden),
+            )
+        else:
+            project_dot = (static_unrolled_repeat(hidden, (
+                change_var("scan_acc", mul(
+                    item(projection.list, add(var("scan_weight"), var("scan_index"))),
+                    item(raw, var("scan_index")),
+                )),
+                change_var("scan_index", 1),
+            ), max_factor=4, priority=3),)
         # The projected hidden state replaces the first ``previous`` entries.
         project = (
             set_var("scan_weight", 0),
@@ -796,13 +1359,7 @@ def _emit_recurrent_scan(ctx: KernelContext):
             repeat(previous, (
                 set_var("scan_acc", 0),
                 set_var("scan_index", 1),
-                static_unrolled_repeat(hidden, (
-                    change_var("scan_acc", mul(
-                        item(projection.list, add(var("scan_weight"), var("scan_index"))),
-                        item(raw, var("scan_index")),
-                    )),
-                    change_var("scan_index", 1),
-                ), max_factor=4, priority=3),
+                *project_dot,
                 replace(state, state_at(unit), var("scan_acc")),
                 change_var("scan_weight", hidden),
                 change_var("scan_unit", 1),
@@ -1021,6 +1578,7 @@ def _emit_runtime_softmax(ctx: KernelContext):
     # Positions along the axis are ``inner`` apart, so with ``inner > 1`` the
     # output is filled first and written in place.
     write = append(out, result) if inner == 1 else replace(out, var(position), result)
+    invalid = append(out, numerics.nan()) if inner == 1 else replace(out, var(position), numerics.nan())
     prefill = () if inner == 1 else (repeat(length(value.list), (append(out, 0),)),)
     return (
         clear(out),
@@ -1044,7 +1602,9 @@ def _emit_runtime_softmax(ctx: KernelContext):
                     change_var(position, inner),
                 )),
                 set_var(position, var(start)),
-                repeat(var(count), (write, change_var(position, inner))),
+                if_else(numerics.finite(var(peak)),
+                        (repeat(var(count), (write, change_var(position, inner))),),
+                        (repeat(var(count), (invalid, change_var(position, inner))),)),
                 change_var(column, 1),
             )),
             change_var(base, mul(var(count), inner)),
@@ -1285,16 +1845,15 @@ BUILTIN_KERNELS = (
         validator=_validate_sequence_row,
     ),
     Kernel(
-        "cattorch.cached_attention.default",
-        partial(_emit_cached_attention, fast=False),
-        name="cached_attention",
-        validator=_validate_cached_attention,
+        "cattorch.anchored_rope_pair.default",
+        _emit_anchored_rope_pair,
+        name="anchored_rope_pair",
+        validator=_validate_anchored_rope_pair,
     ),
     Kernel(
         "cattorch.cached_attention.default",
-        partial(_emit_cached_attention, fast=True),
-        name="cached_attention_fast",
+        _emit_cached_attention,
+        name="cached_attention",
         validator=_validate_cached_attention,
-        fast_flag="softmax",
     ),
 )
