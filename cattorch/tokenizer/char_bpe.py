@@ -489,7 +489,9 @@ def _build_character_tokenizer_sprite(
             repeat_until(eq(var("merging"), 0), merge_once),
         )
 
-    encode_lists, encode_variables, encode_values = lists, variables, values
+    encode_lists: tuple[str, ...] = lists
+    encode_variables: tuple[str, ...] = variables
+    encode_values = values
     if added:
         encode_lists = (*lists, *added_tables, *_ADDED_LISTS)
         encode_variables = (*variables, *_ADDED_VARIABLES)

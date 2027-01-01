@@ -323,10 +323,11 @@ def _length_limited_huffman_lengths(
             if remaining <= slots:
                 return (depth * (prefix[-1] - prefix[assigned]), (remaining,))
             return None
-        best = None
+        best: tuple[int, tuple[int, ...]] | None = None
         for leaves in range(min(slots, remaining) + 1):
             after = remaining - leaves
             local = depth * (prefix[assigned + leaves] - prefix[assigned])
+            candidate: tuple[int, tuple[int, ...]]
             if after == 0:
                 candidate = (local, (leaves,))
             else:

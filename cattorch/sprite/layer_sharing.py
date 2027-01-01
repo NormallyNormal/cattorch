@@ -492,7 +492,7 @@ def _share_repeated_transformer_layers(
         if 0 in op_members:
             first_reads = inputs_read(0, None)
             matched_group = None
-            for idx, (expected, members) in enumerate(flow_groups):
+            for idx, (expected, _group_members) in enumerate(flow_groups):
                 if len(first_reads) != len(expected):
                     continue
                 entering = {
@@ -621,16 +621,16 @@ def _share_repeated_transformer_layers(
     candidate_classes: list[list[int]] = []
     for expected, flow_members in flow_candidates:
         # Now split by weight role count & per-role storage format/size/dtype.
-        by_weights: dict[tuple, list[int]] = {}
+        by_weights: dict[int, list[int]] = {}
         size_mismatch = False
         format_diff_note: str | None = None
         dtype_mismatch = False
         for layer in flow_members:
-            names = role_names[layer]
-            if not names:
+            layer_role_names = role_names[layer]
+            if not layer_role_names:
                 note_reason("its layers have no weights")
                 continue
-            count_key = len(names)
+            count_key = len(layer_role_names)
             by_weights.setdefault(count_key, []).append(layer)
         if len(by_weights) > 1:
             log.info("Repeated layer static roles: %s", [role_names[l] for l in flow_members])
@@ -725,9 +725,9 @@ def _share_repeated_transformer_layers(
     accepted: list[dict] = []
     claimed_banked: set[str] = set()
 
-    for members in candidate_classes:
-        rep = members[0]
-        class_role_names = [role_names[layer] for layer in members]
+    for class_members in candidate_classes:
+        rep = class_members[0]
+        class_role_names = [role_names[layer] for layer in class_members]
         bank_roles = []
         for role, names in enumerate(zip(*class_role_names)):
             if len(set(names)) == 1:
@@ -748,7 +748,7 @@ def _share_repeated_transformer_layers(
             continue
 
         rep_owned = [identifier for identifier in blocks if identifier in owned_groups[rep]]
-        class_owned = set().union(*(owned_groups[layer] for layer in members))
+        class_owned = set().union(*(owned_groups[layer] for layer in class_members))
         bad_rep_use = False
         for _, names, _ in bank_roles:
             winner_id = list_ids[names[0]]
@@ -788,8 +788,8 @@ def _share_repeated_transformer_layers(
         for _, names, _ in bank_roles:
             alignments = [compiler.statics.shard_alignments.get(name, 1) for name in names]
             for name in names:
-                segments = compiler.statics.interleaved_layouts.get(name.removeprefix("W_"), ())
-                alignments.extend(4 * inner for _, _, inner in segments)
+                layout_segments = compiler.statics.interleaved_layouts.get(name.removeprefix("W_"), ())
+                alignments.extend(4 * inner for _, _, inner in layout_segments)
             if math.lcm(*alignments) > SCRATCH_LIST_LIMIT:
                 bad_alignment = True
                 break
@@ -799,7 +799,7 @@ def _share_repeated_transformer_layers(
                 if index == 0:
                     bad_outside = (
                         f"code outside the layers uses "
-                        f"{_weight_label(nodes, name, members[0])} in a way other than "
+                        f"{_weight_label(nodes, name, class_members[0])} in a way other than "
                         "reading it item by item, so it can't read it from a bank"
                     )
                     break
@@ -815,7 +815,7 @@ def _share_repeated_transformer_layers(
 
         # Identify the representative's input tensor and list.
         if rep == 0:
-            flow = inputs_read(members[1], output_nodes[members[1] - 1])
+            flow = inputs_read(class_members[1], output_nodes[class_members[1] - 1])
             first_reads = inputs_read(0, None)
             entering = {
                 role for role, wanted in zip(first_reads, flow) if wanted == "carried"
@@ -843,7 +843,7 @@ def _share_repeated_transformer_layers(
 
         claimed_banked.update(banked)
         accepted.append({
-            "members": members,
+            "members": class_members,
             "rep": rep,
             "rep_input_node": rep_input_node,
             "input_list": input_list,
@@ -1098,15 +1098,15 @@ def _share_repeated_transformer_layers(
         pending_body.extend(copy_list(src, dst, copy_index))
 
     for layer in layers:
-        info = layer_class.get(layer)
-        if info is not None:
+        class_info = layer_class.get(layer)
+        if class_info is not None:
             if layer == 0:
-                current_list = info["input_list"]
+                current_list = class_info["input_list"]
             assert current_list is not None
-            add_copy(current_list, info["carried"])
-            pending_lists.append(info["carried"])
-            slot = info["slot_of"][layer]
-            for name, size in info["base_variables"]:
+            add_copy(current_list, class_info["carried"])
+            pending_lists.append(class_info["carried"])
+            slot = class_info["slot_of"][layer]
+            for name, size in class_info["base_variables"]:
                 pending_vars.append(name)
                 pending_body.append(set_var(name, slot * size))
             if layer_tail is not None:
@@ -1119,9 +1119,9 @@ def _share_repeated_transformer_layers(
                     cache_base,
                     layer * compiler.graph.generation.cache_layer_width,
                 ))
-            pending_body.append(call(info["procedure_name"]))
-            pending_lists.append(info["output_list"])
-            current_list = info["output_list"]
+            pending_body.append(call(class_info["procedure_name"]))
+            pending_lists.append(class_info["output_list"])
+            current_list = class_info["output_list"]
         else:
             # Singleton layer stays in place; copy into its expected input list
             # and set banked cache/tail variables before it runs.

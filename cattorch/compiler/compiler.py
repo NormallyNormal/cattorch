@@ -63,7 +63,7 @@ class _Compiler:
         self._compiled_output_lists: tuple[str, ...] = ()
         self._unroll_budget_blocks = unroll_budget_blocks
         self._unroll_max_factor = unroll_max_factor
-        self._pending_emissions: list[tuple[str | None, Program | None, object, list[str], str]] = []
+        self._pending_emissions: list[tuple[str | None, Program | None, dict | None, list[str], str]] = []
 
     def _mark_full_slice_aliases(self) -> None:
         """Promote no-op full slices to aliases before lifetime analysis."""
@@ -272,7 +272,11 @@ class _Compiler:
                 for _node, program, data, _inputs, _target in self._pending_emissions
                 if program is None and isinstance(data, dict)
             )
-            bodies = [self._pending_emissions[i][1].body for i in program_indices]
+            bodies = []
+            for i in program_indices:
+                program = self._pending_emissions[i][1]
+                assert program is not None
+                bodies.append(program.body)
             rewritten = select_unroll_factors(
                 bodies,
                 budget_blocks=max(0, self._unroll_budget_blocks - used_blocks),
@@ -296,6 +300,7 @@ class _Compiler:
                 )
         for node_name, program, data, input_lists, target_list in self._pending_emissions:
             compiled = program.compile() if program is not None else data
+            assert compiled is not None
             self._merge_compiled(compiled, input_lists, target_list, node_name)
         self._pending_emissions.clear()
 
